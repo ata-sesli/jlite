@@ -17,8 +17,6 @@ var (
 	ErrNotApplied  = errors.New("local state has not reached the requested sequence")
 )
 
-const readPollWait = 5 * time.Millisecond
-
 // NodeOptions configures one hosted namespace and its reconnect/poll interval.
 // Replica.Connection is also used by an owner's publisher.
 type NodeOptions struct {
@@ -61,6 +59,7 @@ type Node struct {
 	replica   *Replica
 	options   NodeOptions
 	status    NodeStatus
+	changed   chan struct{} // closed and replaced whenever a waiting Read should look again
 	cancel    context.CancelFunc
 	done      chan struct{}
 	closeDone chan struct{}
@@ -83,7 +82,7 @@ func OpenNode(path, namespace string, cfg Config, o NodeOptions) (*Node, error) 
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{options: o, done: make(chan struct{}), closeDone: make(chan struct{}), status: NodeStatus{NodeID: cfg.NodeID, Namespace: namespace}}
+	n := &Node{options: o, changed: make(chan struct{}), done: make(chan struct{}), closeDone: make(chan struct{}), status: NodeStatus{NodeID: cfg.NodeID, Namespace: namespace}}
 	if a.Owner == cfg.NodeID {
 		n.writer, err = OpenWriter(path, namespace, cfg, o.Writer)
 		n.status.Role = "owner"
@@ -137,13 +136,19 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 // A nonzero r.MinSequence returns ErrNotApplied with the current position when
 // local state is older, so a caller can read its own write on a replica.
 func (n *Node) Get(r ReadRequest) (ReadResult, error) {
+	result, _, err := n.get(r)
+	return result, err
+}
+
+// get also returns the channel that closes on the next change after this read.
+func (n *Node) get(r ReadRequest) (ReadResult, <-chan struct{}, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.status.Closing {
-		return ReadResult{}, ErrNodeClosed
+		return ReadResult{}, nil, ErrNodeClosed
 	}
 	if n.status.Blocked != "" {
-		return ReadResult{}, ErrNodeBlocked
+		return ReadResult{}, nil, ErrNodeBlocked
 	}
 	var result ReadResult
 	var err error
@@ -153,25 +158,30 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 		result, err = n.replica.Get(r)
 	}
 	if err == nil && result.AppliedSequence < r.MinSequence {
-		return ReadResult{AppliedSequence: result.AppliedSequence}, ErrNotApplied
+		return ReadResult{AppliedSequence: result.AppliedSequence}, n.changed, ErrNotApplied
 	}
-	return result, err
+	return result, n.changed, err
+}
+
+func (n *Node) notifyLocked() {
+	close(n.changed)
+	n.changed = make(chan struct{})
 }
 
 // Read is Get that waits, until ctx ends, for a replica to finish bootstrap and
-// for local state to reach r.MinSequence. Other errors return immediately.
+// for local state to reach r.MinSequence. Other errors return immediately. It
+// rechecks after every replication pass, so a replica answers as soon as the
+// change is applied; an idle owner rechecks once per RetryWait.
 func (n *Node) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
 	for {
-		result, err := n.Get(r)
+		result, changed, err := n.get(r)
 		if !errors.Is(err, ErrNotApplied) && !errors.Is(err, ErrReplicaNotReady) {
 			return result, err
 		}
-		timer := time.NewTimer(readPollWait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return result, errors.Join(err, ctx.Err())
-		case <-timer.C:
+		case <-changed:
 		}
 	}
 }
@@ -239,6 +249,7 @@ func (n *Node) Close() error {
 	}
 	n.status.Closing = true
 	n.status.Ready = false
+	n.notifyLocked()
 	n.cancel()
 	n.mu.Unlock()
 	<-n.done
@@ -274,6 +285,7 @@ func (n *Node) Close() error {
 func (n *Node) observe(connected bool, err error, blocked bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.notifyLocked()
 	n.status.Connected = connected
 	if err == nil {
 		n.status.LastError = ""

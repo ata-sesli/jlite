@@ -129,7 +129,22 @@ func TestRuntimeIsolatesNamespaceThatFailsToOpen(t *testing.T) {
 	if len(statuses) != 2 || statuses[0].Blocked != "" || statuses[0].LocalSequence != 1 || statuses[1].Namespace != "project:beta" || statuses[1].Blocked == "" || statuses[1].Ready {
 		t.Fatalf("statuses: %+v", statuses)
 	}
+	// A reader waiting for a position that never arrives is released by Close.
+	waiting := make(chan error, 1)
+	go func() {
+		_, err := r.Read(context.Background(), ReadRequest{Namespace: "project:alpha", Key: "document", MinSequence: 99})
+		waiting <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, ErrNodeClosed) {
+			t.Fatalf("waiting read after close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waiting read was not released")
 	}
 }

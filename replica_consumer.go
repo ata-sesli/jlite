@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -26,6 +27,10 @@ func DefaultReplicaOptions() ReplicaOptions {
 	return ReplicaOptions{Connection: DefaultPublisherOptions(), FetchWait: 100 * time.Millisecond, AckWait: 30 * time.Second, MaxFetchBytes: 2 << 20}
 }
 
+// errHistoryTruncated sends a lagging replica back through connection, where
+// it restores a snapshot. It is not a blocking failure.
+var errHistoryTruncated = errors.New("replica is behind retained history")
+
 // ReplicaConsumer owns the authenticated pull connection for one replica.
 // Calls to ConsumeNext are serialized; no background catch-up loop is hidden.
 type ReplicaConsumer struct {
@@ -37,6 +42,7 @@ type ReplicaConsumer struct {
 	name     string
 	options  ReplicaOptions
 	count    int
+	first    uint64 // stream floor the local ledger was last pruned to
 	closed   bool
 }
 
@@ -68,7 +74,7 @@ func ConnectReplicaConsumer(ctx context.Context, r *Replica, o ReplicaOptions) (
 	c.name, _ = ConsumerName(r.namespace, r.cfg.NodeID)
 	defer func() {
 		if err != nil {
-			if errors.Is(err, ErrStreamIdentity) || errors.Is(err, ErrStreamPolicy) || errors.Is(err, ErrSequenceGap) || errors.Is(err, ErrInvalidChange) || errors.Is(err, ErrUnsupportedVersion) || errors.Is(err, ErrIdentityMismatch) {
+			if errors.Is(err, ErrSnapshot) || errors.Is(err, ErrStreamIdentity) || errors.Is(err, ErrStreamPolicy) || errors.Is(err, ErrSequenceGap) || errors.Is(err, ErrInvalidChange) || errors.Is(err, ErrUnsupportedVersion) || errors.Is(err, ErrIdentityMismatch) {
 				r.mu.Lock()
 				r.blocked = err
 				r.mu.Unlock()
@@ -81,6 +87,7 @@ func ConnectReplicaConsumer(ctx context.Context, r *Replica, o ReplicaOptions) (
 	if err != nil {
 		return nil, err
 	}
+	callerCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, o.Connection.RequestTimeout)
 	defer cancel()
 	name, _ := StreamName(r.namespace)
@@ -101,6 +108,22 @@ func ConnectReplicaConsumer(ctx context.Context, r *Replica, o ReplicaOptions) (
 	}
 	if err := c.checkStream(ctx, info, state); err != nil {
 		return nil, err
+	}
+	// An empty replica starts from a snapshot when one exists; a replica behind
+	// the retained history has no other way forward.
+	if truncated := state.LogSequence+1 < info.State.FirstSeq; truncated || state.LogSequence == 0 {
+		restored, err := c.bootstrap(callerCtx, js, info, state)
+		if err != nil {
+			return nil, err
+		}
+		if restored {
+			// Reconnect so the restored position is verified against the stream.
+			c.Close()
+			return ConnectReplicaConsumer(callerCtx, r, o)
+		}
+		if truncated {
+			return nil, fmt.Errorf("%w: history before stream sequence %d is gone and no snapshot exists", ErrStreamIdentity, info.State.FirstSeq)
+		}
 	}
 	target := uint64(0)
 	if info.State.LastSeq > 0 {
@@ -168,7 +191,9 @@ func (c *ReplicaConsumer) checkStream(ctx context.Context, info *jetstream.Strea
 	if info.State.LastSeq < s.LogSequence || info.State.LastSeq > maxSequence {
 		return ErrStreamIdentity
 	}
-	if s.LogSequence > 0 {
+	// The checkpoint's own message proves the local position while it is
+	// retained; after truncation the next delivery must still be contiguous.
+	if s.LogSequence > 0 && s.LogSequence >= info.State.FirstSeq {
 		anchor, err := c.stream.GetMsg(ctx, s.LogSequence)
 		if err != nil {
 			return errors.Join(ErrStreamIdentity, err)
@@ -271,6 +296,12 @@ func (c *ReplicaConsumer) ConsumeNext(ctx context.Context) (int, error) {
 		}
 		return 0, c.block(err)
 	}
+	if s.LogSequence+1 < info.State.FirstSeq {
+		return 0, errHistoryTruncated
+	}
+	if err := c.pruneLedger(rpc, info); err != nil {
+		return 0, err
+	}
 	batch, err := c.consumer.Fetch(c.count, jetstream.FetchMaxWait(c.options.FetchWait))
 	if err != nil {
 		return 0, errors.Join(err, c.nc.LastError())
@@ -297,6 +328,10 @@ fetched:
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	// The stream can be truncated between the check above and this delivery.
+	if meta, err := messages[0].Metadata(); err == nil && meta.Sequence.Stream > s.LogSequence+1 {
+		return 0, errHistoryTruncated
+	}
 	applied, err := c.r.applyMessages(messages, c.name)
 	if err != nil {
 		return 0, err
@@ -309,6 +344,30 @@ fetched:
 		}
 	}
 	return applied, nil
+}
+
+// pruneLedger follows the stream's floor: once the owner truncates history, the
+// ledger rows for the removed changes are dropped too.
+func (c *ReplicaConsumer) pruneLedger(ctx context.Context, info *jetstream.StreamInfo) error {
+	if info.State.FirstSeq <= c.first || info.State.FirstSeq <= 1 || info.State.FirstSeq > info.State.LastSeq {
+		return nil
+	}
+	msg, err := c.stream.GetMsg(ctx, info.State.FirstSeq)
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return nil // truncated again; the next pass sees the new floor
+	}
+	if err != nil {
+		return fmt.Errorf("replica history floor: %w", err)
+	}
+	change, err := c.decodeRaw(msg)
+	if err != nil {
+		return c.block(err)
+	}
+	if err := c.r.pruneApplied(change.Sequence); err != nil {
+		return err
+	}
+	c.first = info.State.FirstSeq
+	return nil
 }
 
 func (c *ReplicaConsumer) block(err error) error {
@@ -332,4 +391,62 @@ func (c *ReplicaConsumer) Close() {
 	c.r.mu.Lock()
 	c.r.consumerAttached = false
 	c.r.mu.Unlock()
+}
+
+// bootstrap restores the newest usable snapshot, falling back to the one
+// before it. It reports false when the namespace has no snapshot.
+func (c *ReplicaConsumer) bootstrap(ctx context.Context, js jetstream.JetStream, info *jetstream.StreamInfo, s ReplicaState) (bool, error) {
+	timeout := c.options.Connection.RequestTimeout
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	name, _ := SnapshotStreamName(c.r.namespace)
+	stream, err := js.Stream(opCtx, name)
+	if errors.Is(err, jetstream.ErrStreamNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	latest, err := readManifest(opCtx, stream, snapshotManifests(c.r.namespace))
+	if err != nil || latest == nil {
+		return false, err
+	}
+	candidates := []*snapshotManifest{latest}
+	if latest.Previous != nil {
+		previous, err := readManifest(opCtx, stream, snapshotSubject(c.r.namespace, latest.Previous.Sequence, "m"))
+		if err != nil && !errors.Is(err, ErrSnapshot) {
+			return false, err
+		}
+		if previous != nil {
+			candidates = append(candidates, previous)
+		}
+	}
+	path := c.r.path + ".snapshot.zova"
+	defer os.Remove(path)
+	var failure error
+	for _, m := range candidates {
+		if m.Namespace != c.r.namespace || m.Owner != s.Owner || m.OwnerDatabaseID != info.Config.Metadata["jlite_database_id"] || m.StreamID != info.Config.Metadata["jlite_stream_id"] ||
+			m.LogSequence < info.State.FirstSeq || m.LogSequence > info.State.LastSeq {
+			failure = errors.Join(failure, fmt.Errorf("%w: snapshot %d does not belong to the retained stream", ErrSnapshot, m.Sequence))
+			continue
+		}
+		err := fetchSnapshot(ctx, stream, m, path, c.options.Connection)
+		if err == nil {
+			err = c.r.restoreSnapshot(path, m, info.Created.UTC().Format(time.RFC3339Nano))
+		}
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, ErrSnapshot) || c.r.blockedNow() {
+			return false, err
+		}
+		failure = errors.Join(failure, err)
+	}
+	return false, failure
+}
+
+func (r *Replica) blockedNow() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.blocked != nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 
 	zova "github.com/ata-sesli/zova/bindings/go"
@@ -46,6 +47,7 @@ type ReplicaState struct {
 type Replica struct {
 	mu               sync.Mutex
 	db               *zova.DB
+	path             string
 	lock             *os.File
 	cfg              Config
 	namespace        string
@@ -54,14 +56,17 @@ type Replica struct {
 	consumerAttached bool
 }
 
+const recordsSchema = `CREATE TABLE jlite_records(key TEXT PRIMARY KEY,value BLOB NOT NULL);`
+
+// replicaSchema is everything a replica adds to namespace data, so that a
+// restored snapshot becomes a replica database by adding only these tables.
 const replicaSchema = `CREATE TABLE jlite_replica (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
  database_id TEXT NOT NULL, namespace TEXT NOT NULL, node TEXT NOT NULL, owner TEXT NOT NULL,
  owner_database_id TEXT NOT NULL, stream_id TEXT NOT NULL, stream_created TEXT NOT NULL,
  applied INTEGER NOT NULL CHECK(applied>=0), log_sequence INTEGER NOT NULL CHECK(log_sequence>=applied), last_change_id TEXT NOT NULL,
  target INTEGER NOT NULL CHECK(target>=0), log_target INTEGER NOT NULL CHECK(log_target>=target), ready INTEGER NOT NULL CHECK(ready IN(0,1)));
-CREATE TABLE jlite_records(key TEXT PRIMARY KEY,value BLOB NOT NULL);
-CREATE TABLE jlite_applied(sequence INTEGER PRIMARY KEY CHECK(sequence>0),id TEXT NOT NULL UNIQUE,request_id TEXT NOT NULL UNIQUE);`
+CREATE TABLE jlite_applied(sequence INTEGER PRIMARY KEY CHECK(sequence>0),id TEXT NOT NULL UNIQUE,request_id TEXT NOT NULL);`
 
 // ConsumerName is stable and distinct for every node/namespace assignment.
 func ConsumerName(namespace, node string) (string, error) {
@@ -101,7 +106,7 @@ func OpenReplica(path, namespace string, cfg Config) (*Replica, error) {
 	} else {
 		db, err = zova.Open(absolute)
 	}
-	r := &Replica{db: db, lock: lock, cfg: cfg, namespace: namespace}
+	r := &Replica{db: db, path: absolute, lock: lock, cfg: cfg, namespace: namespace}
 	if err == nil {
 		err = db.SetBusyTimeout(1000)
 	}
@@ -115,7 +120,7 @@ func OpenReplica(path, namespace string, cfg Config) (*Replica, error) {
 			err = db.BeginImmediate()
 		}
 		if err == nil {
-			err = db.Exec(replicaSchema)
+			err = db.Exec(recordsSchema + replicaSchema)
 		}
 		if err == nil {
 			err = executeSQL(db, "INSERT INTO jlite_replica VALUES(1,1,?,?,?,?,'','','',0,0,'',0,0,0)", hex.EncodeToString(id[:]), namespace, cfg.NodeID, a.Owner)
@@ -211,7 +216,7 @@ func (r *Replica) readState() (state ReplicaState, err error) {
 }
 
 func (r *Replica) verifyLedger(state ReplicaState) (err error) {
-	s, err := prepareSQL(r.db, "SELECT count(*),coalesce(max(sequence),0) FROM jlite_applied")
+	s, err := prepareSQL(r.db, "SELECT count(*),coalesce(max(sequence),0),coalesce(min(sequence),0) FROM jlite_applied")
 	if err != nil {
 		return err
 	}
@@ -231,7 +236,13 @@ func (r *Replica) verifyLedger(state ReplicaState) (err error) {
 	if err != nil {
 		return err
 	}
-	if uint64(count) != state.AppliedSequence || uint64(max) != state.AppliedSequence {
+	min, err := s.ColumnInt64(2)
+	if err != nil {
+		return err
+	}
+	// The ledger is a contiguous suffix: a restored snapshot starts it at its
+	// own position instead of sequence one.
+	if uint64(max) != state.AppliedSequence || count > 0 && count != max-min+1 {
 		return ErrIdentityMismatch
 	}
 	return nil
@@ -318,6 +329,18 @@ func (r *Replica) Close() error {
 	}
 	r.closed = true
 	return errors.Join(r.db.Close(), r.lock.Close())
+}
+
+// pruneApplied drops ledger rows before sequence, always keeping the row at the
+// applied position. Rows below the stream's first change can never be compared
+// with a delivery again.
+func (r *Replica) pruneApplied(sequence uint64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.available(); err != nil {
+		return err
+	}
+	return executeSQL(r.db, "DELETE FROM jlite_applied WHERE sequence<? AND sequence<(SELECT applied FROM jlite_replica)", int64(sequence))
 }
 
 func (r *Replica) appliedID(sequence uint64) (id string, found bool, err error) {
@@ -432,4 +455,82 @@ func (r *Replica) mutateMessages(messages []jetstream.Msg, consumer string) (app
 		err = executeSQL(r.db, "UPDATE jlite_replica SET applied=?,log_sequence=?,last_change_id=?,ready=? WHERE singleton=1", int64(state.AppliedSequence), int64(state.LogSequence), state.LastChangeID, ready)
 	}
 	return applied, err
+}
+
+// restoreSnapshot replaces local state with a verified snapshot file, keeping
+// this replica's identity. The swap is a rename of a closed, complete database,
+// so a crash leaves either the old state or the new one.
+func (r *Replica) restoreSnapshot(source string, m *snapshotManifest, streamCreated string) (err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.available(); err != nil {
+		return err
+	}
+	state, err := r.readState()
+	if err != nil {
+		return err
+	}
+	if m.Sequence <= state.AppliedSequence || m.LogSequence <= state.LogSequence {
+		return fmt.Errorf("%w: position %d is not ahead of local position %d", ErrSnapshot, m.Sequence, state.AppliedSequence)
+	}
+	staged := r.path + ".restore.zova"
+	for _, stale := range []string{staged, staged + "-wal", staged + "-shm"} {
+		if err := os.Remove(stale); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := zova.RestoreBackup(source, staged); err != nil {
+		return fmt.Errorf("%w: %v", ErrSnapshot, err)
+	}
+	db, err := zova.Open(staged)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSnapshot, err)
+	}
+	if err = db.BeginImmediate(); err == nil {
+		err = db.Exec(replicaSchema)
+	}
+	if err == nil {
+		err = executeSQL(db, "INSERT INTO jlite_replica VALUES(1,1,?,?,?,?,?,?,?,?,?,?,0,0,0)", state.DatabaseID, state.Namespace, state.NodeID, state.Owner,
+			m.OwnerDatabaseID, m.StreamID, streamCreated, int64(m.Sequence), int64(m.LogSequence), m.ChangeID)
+	}
+	if err == nil {
+		err = executeSQL(db, "INSERT INTO jlite_applied VALUES(?,?,?)", int64(m.Sequence), m.ChangeID, m.RequestID)
+	}
+	if err == nil {
+		err = db.Commit()
+	} else {
+		_ = db.Rollback()
+	}
+	if err = errors.Join(err, db.Close()); err != nil {
+		return fmt.Errorf("%w: %v", ErrSnapshot, err)
+	}
+	// From here the old database is closed; any failure blocks the replica
+	// until it is reopened.
+	if err = r.db.Close(); err == nil {
+		err = os.Rename(staged, r.path)
+	}
+	if err == nil {
+		err = syncDir(filepath.Dir(r.path))
+	}
+	if err == nil {
+		r.db, err = zova.Open(r.path)
+	}
+	if err == nil {
+		err = r.db.SetBusyTimeout(1000)
+	}
+	if err == nil {
+		err = r.db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
+	}
+	if err != nil {
+		r.blocked = err
+	}
+	return err
+}
+
+func syncDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }

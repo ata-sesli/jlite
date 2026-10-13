@@ -12,7 +12,7 @@ import (
 
 func validateConnectionOptions(o PublisherOptions) error {
 	u, e := url.Parse(o.URL)
-	if e != nil || u.Hostname() == "" || u.User != nil || o.Username == "" || o.Password == "" || o.MaxStreamBytes <= 0 || o.Replicas < 1 || o.Replicas > 5 || o.DuplicateWindow < 100*time.Millisecond || o.RequestTimeout <= 0 {
+	if e != nil || u.Hostname() == "" || u.User != nil || o.Username == "" || o.Password == "" || o.MaxStreamBytes <= 0 || o.SnapshotBytes <= 0 || o.MaxSnapshotBytes <= 0 || o.Replicas < 1 || o.Replicas > 5 || o.DuplicateWindow < 100*time.Millisecond || o.RequestTimeout <= 0 {
 		return ErrInvalidConfig
 	}
 	ip := net.ParseIP(u.Hostname())

@@ -17,6 +17,10 @@ var (
 	ErrNotApplied  = errors.New("local state has not reached the requested sequence")
 )
 
+// snapshotRetryWait spaces out snapshot attempts after a failed one, which
+// would otherwise copy the database again on every retry.
+const snapshotRetryWait = 5 * time.Second
+
 // NodeOptions configures one hosted namespace and its reconnect/poll interval.
 // Replica.Connection is also used by an owner's publisher.
 type NodeOptions struct {
@@ -41,6 +45,7 @@ type NodeStatus struct {
 	PublishedSequence uint64
 	AppliedSequence   uint64
 	BootstrapTarget   uint64
+	SnapshotSequence  uint64 // owner: position of the newest snapshot it published
 	OutboxCount       int64
 	OutboxBytes       int64
 	PendingOperations int
@@ -305,7 +310,7 @@ func permanentNodeError(err error) bool {
 	if transientNodeError(err) {
 		return false
 	}
-	for _, target := range []error{ErrStreamIdentity, ErrStreamPolicy, ErrIdentityMismatch, ErrInvalidChange, ErrUnsupportedVersion, ErrSequenceGap, ErrWriterFailed, ErrReplicaBlocked, ErrPublisherAuth, nats.ErrAuthorization, nats.ErrPermissionViolation} {
+	for _, target := range []error{ErrSnapshot, ErrStreamIdentity, ErrStreamPolicy, ErrIdentityMismatch, ErrInvalidChange, ErrUnsupportedVersion, ErrSequenceGap, ErrWriterFailed, ErrReplicaBlocked, ErrPublisherAuth, nats.ErrAuthorization, nats.ErrPermissionViolation} {
 		if errors.Is(err, target) {
 			return true
 		}
@@ -322,6 +327,7 @@ func (n *Node) run(ctx context.Context) {
 	defer close(n.done)
 	var p *Publisher
 	var c *ReplicaConsumer
+	var snapshotAfter time.Time
 	defer func() {
 		if p != nil {
 			p.Close()
@@ -341,6 +347,16 @@ func (n *Node) run(ctx context.Context) {
 				var count int
 				count, err = p.PublishBatch(ctx)
 				work = count > 0
+			}
+			if err == nil && !time.Now().Before(snapshotAfter) {
+				var made bool
+				if made, err = p.MaintainSnapshot(ctx); err != nil {
+					snapshotAfter = time.Now().Add(snapshotRetryWait)
+				}
+				work = work || made
+				n.mu.Lock()
+				n.status.SnapshotSequence = max(n.status.SnapshotSequence, p.SnapshotSequence())
+				n.mu.Unlock()
 			}
 		} else {
 			if c == nil {

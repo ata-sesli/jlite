@@ -38,6 +38,7 @@ func DefaultWriterOptions() WriterOptions {
 type Writer struct {
 	mu                sync.Mutex
 	db                *zova.DB
+	path              string
 	lock              *os.File
 	cfg               Config
 	namespace         string
@@ -87,7 +88,7 @@ func OpenWriter(path, namespace string, cfg Config, options WriterOptions) (*Wri
 	if err != nil {
 		return nil, err
 	}
-	w := &Writer{db: db, lock: lock, cfg: cfg, namespace: namespace, options: options,
+	w := &Writer{db: db, path: path, lock: lock, cfg: cfg, namespace: namespace, options: options,
 		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{})}
 	go w.run()
 	return w, nil
@@ -305,9 +306,10 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 		}
 		state.Sequence++
 		state.OutboxBytes += int64(len(payload))
+		state.WrittenBytes += int64(len(payload))
 		outcomes[i].result = WriteResult{Namespace: w.namespace, Sequence: state.Sequence}
 	}
-	return executeSQL(w.db, "UPDATE jlite_state SET sequence=?,outbox_bytes=? WHERE singleton=1", int64(state.Sequence), state.OutboxBytes)
+	return executeSQL(w.db, "UPDATE jlite_state SET sequence=?,outbox_bytes=?,written_bytes=? WHERE singleton=1", int64(state.Sequence), state.OutboxBytes, state.WrittenBytes)
 }
 
 // Get reads a record and its applied position in one SQL snapshot.

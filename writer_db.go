@@ -17,7 +17,7 @@ CREATE TABLE jlite_state (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
  namespace TEXT NOT NULL, node TEXT NOT NULL, owner TEXT NOT NULL, database_id TEXT NOT NULL,
  sequence INTEGER NOT NULL CHECK(sequence>=0), published INTEGER NOT NULL CHECK(published>=0 AND published<=sequence),
- outbox_bytes INTEGER NOT NULL CHECK(outbox_bytes>=0));
+ outbox_bytes INTEGER NOT NULL CHECK(outbox_bytes>=0), written_bytes INTEGER NOT NULL CHECK(written_bytes>=0));
 CREATE TABLE jlite_records (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE jlite_requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>0));
 CREATE TABLE jlite_outbox (sequence INTEGER PRIMARY KEY CHECK(sequence>0), id TEXT NOT NULL UNIQUE, payload BLOB NOT NULL);`
@@ -32,6 +32,8 @@ type WriterState struct {
 	PublishedSequence uint64
 	OutboxBytes       int64
 	OutboxCount       int64
+	// WrittenBytes is the lifetime total of encoded change bytes; it only grows.
+	WrittenBytes      int64
 	PendingOperations int
 	PendingBytes      int
 }
@@ -98,7 +100,7 @@ func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error
 			err = db.Exec(writerSchema)
 		}
 		if err == nil {
-			err = executeSQL(db, "INSERT INTO jlite_state VALUES(1,1,?,?,?,?,0,0,0)", namespace, cfg.NodeID, cfg.NodeID, hex.EncodeToString(id[:]))
+			err = executeSQL(db, "INSERT INTO jlite_state VALUES(1,1,?,?,?,?,0,0,0,0)", namespace, cfg.NodeID, cfg.NodeID, hex.EncodeToString(id[:]))
 		}
 		if err == nil {
 			err = db.Commit()
@@ -168,7 +170,7 @@ func executeSQL(db *zova.DB, sql string, args ...any) (err error) {
 }
 
 func readWriterState(db *zova.DB) (state WriterState, err error) {
-	s, err := prepareSQL(db, `SELECT version,namespace,node,owner,database_id,sequence,published,outbox_bytes
+	s, err := prepareSQL(db, `SELECT version,namespace,node,owner,database_id,sequence,published,outbox_bytes,written_bytes
  FROM jlite_state WHERE singleton=1`)
 	if err != nil {
 		return state, fmt.Errorf("%w: %v", ErrIdentityMismatch, err)
@@ -198,7 +200,7 @@ func readWriterState(db *zova.DB) (state WriterState, err error) {
 		}
 		*target = value
 	}
-	var values [3]int64
+	var values [4]int64
 	for i := range values {
 		values[i], err = s.ColumnInt64(i + 5)
 		if err != nil {
@@ -212,7 +214,7 @@ func readWriterState(db *zova.DB) (state WriterState, err error) {
 		return state, ErrIdentityMismatch
 	}
 	state.Sequence, state.PublishedSequence = uint64(values[0]), uint64(values[1])
-	state.OutboxBytes, state.OutboxCount = values[2], values[0]-values[1]
+	state.OutboxBytes, state.OutboxCount, state.WrittenBytes = values[2], values[0]-values[1], values[3]
 	return state, nil
 }
 

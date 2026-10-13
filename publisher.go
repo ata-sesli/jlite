@@ -43,8 +43,9 @@ func StreamName(namespace string) (string, error) {
 	return fmt.Sprintf("JLITE_%x", digest[:16]), nil
 }
 
-// PermissionsFor permits only the owner to publish changes or provision its
-// stream. Replicas can operate only their own namespace consumer and acknowledgements.
+// PermissionsFor permits only the owner to publish changes and snapshots,
+// provision their streams and truncate them. Replicas can read snapshots and
+// operate only their own namespace consumer and acknowledgements.
 func PermissionsFor(c Config, namespace string) (SubjectPermissions, error) {
 	a, err := c.assignment(namespace)
 	if err != nil {
@@ -54,11 +55,13 @@ func PermissionsFor(c Config, namespace string) (SubjectPermissions, error) {
 		return SubjectPermissions{}, ErrNotAssigned
 	}
 	name, _ := StreamName(namespace)
+	snapshots, _ := SnapshotStreamName(namespace)
 	subject, _ := ChangeSubject(namespace)
 	prefix := "_JLITE_REPLY." + c.NodeID + "." + name
-	p := SubjectPermissions{Publish: []string{"$JS.API.STREAM.INFO." + name, "$JS.API.STREAM.MSG.GET." + name}, Subscribe: []string{prefix + ".>"}, InboxPrefix: prefix}
+	p := SubjectPermissions{Publish: []string{"$JS.API.STREAM.INFO." + name, "$JS.API.STREAM.MSG.GET." + name, "$JS.API.STREAM.INFO." + snapshots, "$JS.API.STREAM.MSG.GET." + snapshots}, Subscribe: []string{prefix + ".>"}, InboxPrefix: prefix}
 	if a.Owner == c.NodeID {
-		p.Publish = append(p.Publish, subject, "$JS.API.STREAM.CREATE."+name)
+		p.Publish = append(p.Publish, subject, "$JS.API.STREAM.CREATE."+name, "$JS.API.STREAM.PURGE."+name,
+			snapshotSubjects(namespace), "$JS.API.STREAM.CREATE."+snapshots, "$JS.API.STREAM.PURGE."+snapshots)
 	} else {
 		consumer, _ := ConsumerName(namespace, c.NodeID)
 		p.Publish = append(p.Publish, "$JS.API.CONSUMER.INFO."+name+"."+consumer,
@@ -94,20 +97,26 @@ func NodePermissions(c Config) (SubjectPermissions, error) {
 // PublisherOptions selects explicit stream policy and authenticated connection
 // settings. Supply URL, Username and Password; use TLS outside loopback.
 type PublisherOptions struct {
-	URL             string
-	Username        string
-	Password        string
-	TLSConfig       *tls.Config
-	MaxStreamBytes  int64
-	Replicas        int
-	DuplicateWindow time.Duration
-	RequestTimeout  time.Duration
+	URL            string
+	Username       string
+	Password       string
+	TLSConfig      *tls.Config
+	MaxStreamBytes int64
+	// SnapshotBytes is how many encoded change bytes the owner writes between
+	// snapshots. The change stream retains about two such intervals.
+	SnapshotBytes int64
+	// MaxSnapshotBytes caps the snapshot stream, which holds the two newest
+	// snapshots and briefly a third while one is uploaded.
+	MaxSnapshotBytes int64
+	Replicas         int
+	DuplicateWindow  time.Duration
+	RequestTimeout   time.Duration
 }
 
 // DefaultPublisherOptions uses one file-backed replica and finite retention
 // capacity. Server fsync settings remain operator-managed.
 func DefaultPublisherOptions() PublisherOptions {
-	return PublisherOptions{MaxStreamBytes: 64 << 20, Replicas: 1, DuplicateWindow: 2 * time.Minute, RequestTimeout: 2 * time.Second}
+	return PublisherOptions{MaxStreamBytes: 64 << 20, SnapshotBytes: 16 << 20, MaxSnapshotBytes: 1 << 30, Replicas: 1, DuplicateWindow: 2 * time.Minute, RequestTimeout: 2 * time.Second}
 }
 
 // Publisher publishes one namespace's durable outbox in ordered, bounded groups.
@@ -120,6 +129,11 @@ type Publisher struct {
 	stream  jetstream.Stream
 	options PublisherOptions
 	closed  bool
+
+	// Snapshot state is loaded on first use and lost with the connection.
+	snapshots jetstream.Stream
+	latest    *snapshotManifest
+	pending   *pendingSnapshot
 }
 
 // ConnectPublisher validates or provisions retained history, then persists its
@@ -204,7 +218,7 @@ func namespaceStreamConfig(state WriterState, id string, limits Limits, o Publis
 	subject, _ := ChangeSubject(state.Namespace)
 	return jetstream.StreamConfig{Name: name, Subjects: []string{subject}, Storage: jetstream.FileStorage, Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew,
 		MaxBytes: o.MaxStreamBytes, MaxMsgs: -1, MaxMsgsPerSubject: -1, MaxMsgSize: int32(limits.MaxChangeBytes + 4096), Replicas: o.Replicas,
-		Duplicates: o.DuplicateWindow, DenyDelete: true, DenyPurge: true,
+		Duplicates: o.DuplicateWindow, DenyDelete: true,
 		Metadata: map[string]string{"jlite_database_id": state.DatabaseID, "jlite_namespace": state.Namespace, "jlite_owner": state.Owner, "jlite_protocol": strconv.Itoa(ProtocolVersion), "jlite_stream_id": id}}
 }
 
@@ -217,7 +231,7 @@ func checkNamespaceStream(info *jetstream.StreamInfo, state WriterState, b strea
 	expected := namespaceStreamConfig(state, c.Metadata["jlite_stream_id"], limits, o)
 	if c.Name != expected.Name || len(c.Subjects) != 1 || c.Subjects[0] != expected.Subjects[0] || c.Storage != expected.Storage || c.Retention != expected.Retention || c.Discard != expected.Discard ||
 		c.MaxBytes != expected.MaxBytes || c.Replicas != expected.Replicas || c.MaxMsgSize != expected.MaxMsgSize || c.MaxAge != 0 || c.MaxMsgs != -1 || c.MaxMsgsPerSubject != -1 || c.Duplicates != expected.Duplicates ||
-		c.NoAck || c.Sealed || !c.DenyDelete || !c.DenyPurge || c.AllowRollup || c.AllowMsgTTL || c.DiscardNewPerSubject || c.Mirror != nil || len(c.Sources) > 0 || c.SubjectTransform != nil || c.RePublish != nil || c.Template != "" || c.AllowMsgCounter || c.AllowMsgSchedules || c.AllowAtomicPublish || c.AllowBatchPublish || c.SubjectDeleteMarkerTTL != 0 {
+		c.NoAck || c.Sealed || !c.DenyDelete || c.DenyPurge || c.AllowRollup || c.AllowMsgTTL || c.DiscardNewPerSubject || c.Mirror != nil || len(c.Sources) > 0 || c.SubjectTransform != nil || c.RePublish != nil || c.Template != "" || c.AllowMsgCounter || c.AllowMsgSchedules || c.AllowAtomicPublish || c.AllowBatchPublish || c.SubjectDeleteMarkerTTL != 0 {
 		return ErrStreamPolicy
 	}
 	for key, value := range expected.Metadata {
@@ -228,7 +242,8 @@ func checkNamespaceStream(info *jetstream.StreamInfo, state WriterState, b strea
 	if bound && (b.Name != c.Name || b.ID != c.Metadata["jlite_stream_id"] || b.Created != info.Created.UTC().Format(time.RFC3339Nano)) {
 		return ErrStreamIdentity
 	}
-	if info.State.Msgs != info.State.LastSeq || info.State.NumDeleted != 0 || (info.State.Msgs > 0 && info.State.FirstSeq != 1) {
+	// Only a prefix may be missing: the owner truncates behind a snapshot.
+	if info.State.NumDeleted != 0 || info.State.FirstSeq > info.State.LastSeq+1 || (info.State.Msgs > 0 && info.State.Msgs != info.State.LastSeq-info.State.FirstSeq+1) {
 		return ErrStreamIdentity
 	}
 	return nil

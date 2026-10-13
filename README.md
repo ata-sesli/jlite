@@ -16,9 +16,9 @@ Zova + JetStream. That constraint keeps the project focused and gives it a clear
 storage and coordination model.
 
 **Development status:** the working v0 prototype implements local-first,
-single-owner record replication. The broader design includes richer Zova state,
-placement policies, consistency choices, and snapshot-based recovery; those
-capabilities are separated from the implemented v0 scope below.
+single-owner record replication with snapshot bootstrap and bounded history.
+The broader design includes richer Zova state, placement policies, and
+consistency choices; those capabilities are separated from the implemented v0 scope below.
 
 ## Contents
 
@@ -164,9 +164,9 @@ flowchart LR
     Log -->|jlite replay| C
 ```
 
-The prototype implements static assignments and log replay. Dynamic membership,
-placement changes, additional consistency policies, and snapshot synchronization
-are parts of the broader design.
+The prototype implements static assignments, log replay, and snapshot
+synchronization. Dynamic membership, placement changes, and additional
+consistency policies are parts of the broader design.
 
 ### Durable changes and replay
 
@@ -176,11 +176,10 @@ Mutation data and deduplication progress therefore commit in the same local
 transaction, followed by delivery acknowledgement.
 
 Replay is part of normal operation: a late node rebuilds its materialization,
-and a returning node catches up from its durable position. The design also
-calls for snapshot bootstrap followed by changes after the snapshot position,
-so long-lived namespaces need not retain their entire history forever.
-Snapshot bootstrap is not implemented in v0; it currently requires complete
-retained history.
+and a returning node catches up from its durable position. A node with no
+state, or one that has fallen behind the retained history, restores a snapshot
+and then replays the changes after the snapshot position, so a long-lived
+namespace does not retain its entire history.
 
 ### Batching and backpressure
 
@@ -205,7 +204,8 @@ The v0 implementation establishes the first complete path through this design:
 | Local storage | One transactional Zova database per hosted namespace. |
 | Mutations and retries | Put, delete, and get for small keyed records; durable request IDs and conflict rejection. |
 | Propagation | Atomic local outbox, authenticated ordered publication, and independent durable replica consumers. |
-| Recovery | Full replay, checkpoint-based catch-up, and duplicate recognition after reconnect or process crash. |
+| Recovery | Snapshot bootstrap, replay, checkpoint-based catch-up, and duplicate recognition after reconnect or process crash. |
+| History | Owner-produced snapshots; the change stream is truncated behind the previous snapshot. |
 | Capacity | Bounded admission, transaction batches, outbox payloads, and retained stream storage. |
 | Lifecycle and visibility | Clean shutdown, local progress, readiness, connection observations, backlog, and blocking errors. |
 
@@ -278,16 +278,21 @@ of up to 500 operations or 1 MiB with a 10 ms collection window, 1,024 admitted
 operations or 4 MiB of estimated wire bytes, and 64 MiB each for unpublished
 outbox payloads and retained namespace stream storage. A full stream rejects
 publication while retaining pending outbox work. These are payload and operation
-limits, not total-process memory or physical SQLite-file ceilings. Retry
-metadata is retained indefinitely in v0.
+limits, not total-process memory or physical SQLite-file ceilings.
 
 Request IDs are scoped to a namespace. An identical retry returns the original
 committed sequence even if a later write changed or deleted that key. A new
-operation needs a new ID. Owner request fingerprints/results and replica
-change-ID ledgers grow with the number of logical writes; deletion of a record
-does not remove its retry metadata. Outbox entries disappear after publication
-checkpoint commit, but historical retry and replay metadata have no v0 pruning
-policy. Budget disk for records, indexes, ledgers, WAL and retained stream data.
+operation needs a new ID.
+
+**Retries are deduplicated inside an idempotency window.** The owner keeps a
+request's result until the change stream is truncated past that change, which
+happens two snapshots later: at least one `SnapshotBytes` interval of writes,
+usually closer to two. Inside the window a retry returns the original result.
+After it the owner no longer knows the ID, and the same request is committed as
+a new write. Retry promptly, and do not reuse an ID for a different operation.
+Replica change-ID ledgers are trimmed to the retained stream in the same way,
+so both ledgers stay proportional to the snapshot interval. Budget disk for
+records, indexes, ledgers, WAL and retained stream data.
 
 Batch collection limits preserve ordering and each request's atomic boundary.
 Validation, request conflicts and capacity errors reject individual requests;
@@ -318,12 +323,36 @@ after mutation and checkpoint commit. Invalid changes, gaps, incompatible
 versions, and missing pinned history block the namespace visibly. The system
 refuses to skip changes or silently substitute a new database or stream.
 
-Full retained history is required for both fresh replay and checkpoint recovery.
+**History is bounded by snapshots.** After every `SnapshotBytes` of encoded
+changes (16 MiB by default) the owner copies its database with Zova's backup,
+removes owner-only state, and publishes the file in chunks to a per-namespace
+snapshot stream, followed by a manifest. The manifest fixes the snapshot's
+logical sequence, the stream sequence and ID of its last change, its size and
+its SHA-256. The owner keeps the two newest snapshots and truncates the change
+stream behind the older one, so the stream holds about two intervals of changes
+instead of the whole history.
+
+A replica restores a snapshot when it is empty and one exists, or when the
+changes it needs are no longer retained. It verifies the file against its
+manifest, replaces its database with it in one rename while keeping its own
+identity, and reconnects. The restored position is then checked against the
+retained message it names before any later change is applied. If the newest
+snapshot is damaged it uses the previous one. A replica that needs a snapshot
+and finds none usable blocks visibly. A replica that is only slightly behind
+replays the log as before.
+
+Writes are held while the owner copies its database, and replica reads are held
+while a restore replaces the file. A snapshot is published only once its last
+change is in the stream; if the stream fills first, publication stalls as it
+does for any full stream. Budget the change stream for two snapshot intervals
+plus the outbox backlog, and the snapshot stream (`MaxSnapshotBytes`, 1 GiB by
+default) for three database copies.
+
 Namespace streams use finite byte capacity, discard-new retention, no automatic
-age/message expiry, and disabled deletion/purge. Removing required history or
-replacing the stream is a blocking failure; v0 has no snapshot fallback. Stop
-publication before explicit stream maintenance. Any changed stream policy must
-match the connection options; jlite does not silently resize or reset it.
+age/message expiry, and disabled per-message deletion. Only the owner may
+truncate, and only a prefix: a hole in the stream, a replaced stream, or missing
+history that no snapshot covers is a blocking failure. Any changed stream policy
+must match the connection options; jlite does not silently resize or reset it.
 
 **Identity and authorization are storage boundaries.** Broker authentication
 and namespace-level subject permissions enforce who can publish. Message owner
@@ -434,7 +463,7 @@ Interchangeable storage backends belong to the broader JOAT idea. Global SQL
 serializability, transparent transactions across nodes, cluster scheduling,
 and distributed computation are outside jlite's intended scope.
 
-Within jlite's design, rich-state replication, snapshot bootstrap, dynamic
+Within jlite's design, rich-state replication, dynamic
 placement and membership, ownership changes, and additional consistency policies
 remain future work. The prototype also has no HTTP/gRPC gateway, accepted-only
 ingestion mode, RAM-only ingestion, arbitrary SQL replication, automatic

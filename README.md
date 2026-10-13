@@ -90,6 +90,9 @@ sh scripts/podman-demo.sh stop
 replica reads, and checks convergence after restart. It updates the `document`
 record. `stop` preserves storage and credentials; `up` restarts the same
 containers. A rebuilt image does not replace existing containers automatically.
+Demo volumes created before per-namespace database files (`namespace.zova`) are
+not picked up: the owner reports a stream identity mismatch. Remove the demo
+containers and volumes and run `up` again.
 
 ## The storage model
 
@@ -207,10 +210,49 @@ The v0 implementation establishes the first complete path through this design:
 | Lifecycle and visibility | Clean shutdown, local progress, readiness, connection observations, backlog, and blocking errors. |
 
 The runtime and demo are written in Go. The Go API is an integration surface
-for the storage system: `OpenNode`, `Write`, `Get`, `Status`, and `Close` manage
-one hosted namespace. Lower-level writer, publisher, replica, and consumer
-interfaces support explicit scheduling. General assignments use `Config`;
-the executable demo uses `project:alpha` with the three node IDs above.
+for the storage system: `OpenNode`, `Write`, `Get`, `Read`, `Status`, and `Close`
+manage one hosted namespace. `OpenRuntime` opens every namespace assigned to the
+local node, one database file per namespace in a data directory, and routes
+requests by namespace. Lower-level writer, publisher, replica, and consumer
+interfaces support explicit scheduling.
+
+### Cluster configuration
+
+Assignments are a `Config`, built in code or loaded with `LoadConfig` from one
+JSON file shared by every node. Each process names itself with `--node`:
+
+```json
+{
+  "nodes": ["a", "b", "c"],
+  "namespaces": [
+    {"namespace": "project:alpha", "owner": "a", "replicas": ["b", "c"]},
+    {"namespace": "project:beta", "owner": "b", "replicas": ["a"]}
+  ],
+  "limits": {"max_value_bytes": 65536, "batch_wait": "10ms"}
+}
+```
+
+`limits` and each of its fields are optional and default to the values below.
+Unknown fields are rejected. The file is read once at startup; assignments do
+not change while a process runs.
+
+```sh
+jlite serve --config cluster.json --node a --data /data
+jlite ctl --namespace project:beta get greeting
+jlite ctl namespaces
+```
+
+`serve` stores each namespace in `<data>/<namespace>.zova`. `ctl` needs
+`--namespace` only when the node hosts more than one. The bundled `broker` also
+accepts `--config`: it creates one user per node with that node's permissions
+and reads its password from `<NODE>_PASSWORD`, with the node ID upper-cased and
+other characters replaced by `_`. Without `--config`, all three commands use
+the demo's `project:alpha` assignments.
+
+Namespaces fail independently. One that cannot open, or that blocks later, is
+reported by `status` and `namespaces` and rejects its own requests while the
+others keep serving. A namespace that failed to open stays down until the
+process restarts.
 
 ## Operating the prototype
 
@@ -223,6 +265,13 @@ unknown outcome; retry the identical request ID and payload to resolve it.
 stale data during an outage. `Ready` means it reached its captured bootstrap
 target, and `Connected` is its latest transport observation. Neither promises
 that it matches the owner's current head. Status describes local knowledge.
+
+**A read can require a minimum position.** Pass a write's returned sequence as
+`ReadRequest.MinSequence` to read that write, or anything later, from any host.
+`Get` answers immediately and returns `ErrNotApplied` with the current applied
+position when the node is behind. `Read` waits until the node catches up or its
+context ends. `ctl get key 42` waits up to three seconds. This bounds staleness
+from below; it does not make the read current with the owner's head.
 
 **Capacity exhaustion is explicit.** Defaults include 64 KiB values, batches
 of up to 500 operations or 1 MiB with a 10 ms collection window, 1,024 admitted

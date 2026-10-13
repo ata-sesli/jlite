@@ -14,7 +14,10 @@ import (
 var (
 	ErrNodeClosed  = errors.New("node is closed")
 	ErrNodeBlocked = errors.New("namespace is blocked")
+	ErrNotApplied  = errors.New("local state has not reached the requested sequence")
 )
+
+const readPollWait = 5 * time.Millisecond
 
 // NodeOptions configures one hosted namespace and its reconnect/poll interval.
 // Replica.Connection is also used by an owner's publisher.
@@ -131,6 +134,8 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 
 // Get returns local data and applied position; replicas may be stale while
 // disconnected. Readiness does not assert equality with the owner's current head.
+// A nonzero r.MinSequence returns ErrNotApplied with the current position when
+// local state is older, so a caller can read its own write on a replica.
 func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -140,10 +145,35 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 	if n.status.Blocked != "" {
 		return ReadResult{}, ErrNodeBlocked
 	}
+	var result ReadResult
+	var err error
 	if n.writer != nil {
-		return n.writer.Get(r)
+		result, err = n.writer.Get(r)
+	} else {
+		result, err = n.replica.Get(r)
 	}
-	return n.replica.Get(r)
+	if err == nil && result.AppliedSequence < r.MinSequence {
+		return ReadResult{AppliedSequence: result.AppliedSequence}, ErrNotApplied
+	}
+	return result, err
+}
+
+// Read is Get that waits, until ctx ends, for a replica to finish bootstrap and
+// for local state to reach r.MinSequence. Other errors return immediately.
+func (n *Node) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
+	for {
+		result, err := n.Get(r)
+		if !errors.Is(err, ErrNotApplied) && !errors.Is(err, ErrReplicaNotReady) {
+			return result, err
+		}
+		timer := time.NewTimer(readPollWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return result, errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 // Status remains inspectable during blocking and after shutdown. Durable fields

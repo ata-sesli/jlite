@@ -69,6 +69,28 @@ func PermissionsFor(c Config, namespace string) (SubjectPermissions, error) {
 	return p, nil
 }
 
+// NodePermissions merges PermissionsFor over every namespace the local node
+// hosts, for one broker user per node. InboxPrefix is empty: each namespace
+// connection keeps its own prefix.
+func NodePermissions(c Config) (SubjectPermissions, error) {
+	if err := c.Validate(); err != nil {
+		return SubjectPermissions{}, err
+	}
+	var merged SubjectPermissions
+	for _, a := range c.Namespaces {
+		if !a.hosts(c.NodeID) {
+			continue
+		}
+		p, err := PermissionsFor(c, a.Namespace)
+		if err != nil {
+			return SubjectPermissions{}, err
+		}
+		merged.Publish = append(merged.Publish, p.Publish...)
+		merged.Subscribe = append(merged.Subscribe, p.Subscribe...)
+	}
+	return merged, nil
+}
+
 // PublisherOptions selects explicit stream policy and authenticated connection
 // settings. Supply URL, Username and Password; use TLS outside loopback.
 type PublisherOptions struct {

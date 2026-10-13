@@ -119,10 +119,12 @@ func normalizedValue(value []byte) []byte {
 	return bytes.Clone(value)
 }
 
-// ReadRequest addresses a local keyed record.
+// ReadRequest addresses a local keyed record. MinSequence, when nonzero, is the
+// lowest applied position the read may be served from, typically a WriteResult's.
 type ReadRequest struct {
-	Namespace string
-	Key       string
+	Namespace   string
+	Key         string
+	MinSequence uint64
 }
 
 // ReadResult is the record and contiguous applied position from one local read

@@ -184,7 +184,7 @@ func (r *Runtime) WaitApplied(ctx context.Context, namespace, token string) erro
 }
 
 func (r *Runtime) waitStandby(ctx context.Context, namespace, encoded string, which zova.StandbyPosition) error {
-	n, err := r.node(namespace)
+	n, err := r.assignedNode(ctx, namespace)
 	if err != nil {
 		return err
 	}

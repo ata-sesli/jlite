@@ -16,6 +16,7 @@ import (
 // The broker ACL grants each standby only its own subject. A transport
 // publish acknowledgement never enters the native retention calculation.
 type standbyAck struct {
+	Revision                         uint64 `json:",omitempty"`
 	Repair                           bool
 	Cut                              uint64
 	Node, History, Database, Created string
@@ -54,7 +55,7 @@ func (l *replicationLink) report(ctx context.Context) error {
 	if p.Received.HistoryID != l.base.history || p.Applied.HistoryID != l.base.history {
 		return ErrIdentityMismatch
 	}
-	a := standbyAck{Node: l.cfg.NodeID, History: l.base.history, Database: l.binding.Database, Created: l.binding.Created, Epoch: l.base.epoch, Received: p.Received.K, Applied: p.Applied.K}
+	a := standbyAck{Revision: l.revision, Node: l.cfg.NodeID, History: l.base.history, Database: l.binding.Database, Created: l.binding.Created, Epoch: l.base.epoch, Received: p.Received.K, Applied: p.Applied.K}
 	if a == l.reported && time.Since(l.lastReport) < 5*time.Second {
 		return nil
 	}
@@ -70,7 +71,7 @@ func (l *replicationLink) report(ctx context.Context) error {
 }
 
 func (l *replicationLink) acceptAck(w *Writer, node string, a standbyAck) error {
-	if !slices.Contains(l.replicas, node) || node != a.Node || a.History != l.base.history || a.Created != l.binding.Created || a.Database != l.binding.Database || a.Epoch != l.base.epoch || a.Applied > a.Received || a.Received > l.number {
+	if a.Revision != l.revision || !slices.Contains(l.replicas, node) || node != a.Node || a.History != l.base.history || a.Created != l.binding.Created || a.Database != l.binding.Database || a.Epoch != l.base.epoch || a.Applied > a.Received || a.Received > l.number {
 		return ErrIdentityMismatch
 	}
 	if a.Repair {
@@ -85,6 +86,13 @@ func (l *replicationLink) acceptAck(w *Writer, node string, a standbyAck) error 
 	prev, ok := l.acks[node]
 	if ok && (a == prev || a.Received < prev.Received || a.Applied < prev.Applied) {
 		return nil
+	}
+	// Journal the registration before native retention can start. A crash
+	// between Acknowledge and the progress update must leave a removal key.
+	if !ok && l.revision != 0 {
+		if err := executeSQL(l.ctl.db, "INSERT OR IGNORE INTO standby_progress VALUES(?,?,?,0,0)", l.base.namespace, node, a.History); err != nil {
+			return err
+		}
 	}
 	w.mu.Lock()
 	err := w.db.Acknowledge(registration(node), zova.ReplicationPosition{HistoryID: a.History, K: a.Received}, zova.ReplicationPosition{HistoryID: a.History, K: a.Applied})
@@ -134,7 +142,7 @@ func (l *replicationLink) collect(ctx context.Context, w *Writer) error {
 func (l *replicationLink) requestRefresh(ctx context.Context, b replicationBinding) error {
 	id := l.base
 	id.history = b.History
-	a := standbyAck{Node: l.cfg.NodeID, History: b.History, Database: b.Database, Created: b.Created, Epoch: id.epoch, Repair: true, Cut: b.Cut}
+	a := standbyAck{Revision: l.revision, Node: l.cfg.NodeID, History: b.History, Database: b.Database, Created: b.Created, Epoch: id.epoch, Repair: true, Cut: b.Cut}
 	data, err := json.Marshal(a)
 	if err != nil {
 		return err
@@ -143,7 +151,7 @@ func (l *replicationLink) requestRefresh(ctx context.Context, b replicationBindi
 	return err
 }
 
-// Only an explicit static assignment change retires a removed node. Never
+// Only an explicit assignment change retires a removed node. Never
 // infer removal from silence. The active export still pins its suffix.
 func (l *replicationLink) retireRemoved(w *Writer) (err error) {
 	s, err := prepareSQL(l.ctl.db, "SELECT node FROM standby_progress WHERE namespace=?", l.base.namespace)

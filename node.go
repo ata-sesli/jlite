@@ -29,27 +29,29 @@ func DefaultNodeOptions() NodeOptions {
 
 // Ready describes the local database only.
 type NodeStatus struct {
-	RequestEpoch      uint64
-	Standbys          []StandbyProgress `json:",omitempty"`
-	SkippedThrough    uint64            `json:",omitempty"`
-	NodeID            string
-	Namespace         string
-	Role              string
-	DatabaseID        string
-	LocalSequence     uint64
-	PendingOperations int
-	PendingBytes      int
-	Ready             bool
-	Closing           bool
-	BootstrapCut      uint64
-	RetainedBytes     uint64
-	CopyLagBytes      uint64
-	HistoryID         string
-	Published         uint64
-	Received          uint64
-	Applied           uint64
-	LastError         string
-	Blocked           string
+	PlacementError     string `json:",omitempty"`
+	AssignmentRevision uint64 `json:",omitempty"`
+	RequestEpoch       uint64
+	Standbys           []StandbyProgress `json:",omitempty"`
+	SkippedThrough     uint64            `json:",omitempty"`
+	NodeID             string
+	Namespace          string
+	Role               string
+	DatabaseID         string
+	LocalSequence      uint64
+	PendingOperations  int
+	PendingBytes       int
+	Ready              bool
+	Closing            bool
+	BootstrapCut       uint64
+	RetainedBytes      uint64
+	CopyLagBytes       uint64
+	HistoryID          string
+	Published          uint64
+	Received           uint64
+	Applied            uint64
+	LastError          string
+	Blocked            string
 }
 
 // Node hosts a local namespace. Replicated nodes are opened by Runtime.

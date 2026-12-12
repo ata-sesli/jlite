@@ -46,7 +46,10 @@ func (id transferID) connect(c Config, o ConnectionOptions) (*nats.Conn, jetstre
 	if err != nil {
 		return nil, nil, err
 	}
-	options := []nats.Option{nats.UserInfo(o.Username, o.Password), nats.CustomInboxPrefix(permissions.InboxPrefix), nats.Timeout(o.RequestTimeout), nats.NoReconnect(), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {})}
+	return connectBroker(o, permissions.InboxPrefix)
+}
+func connectBroker(o ConnectionOptions, inbox string) (*nats.Conn, jetstream.JetStream, error) {
+	options := []nats.Option{nats.UserInfo(o.Username, o.Password), nats.CustomInboxPrefix(inbox), nats.Timeout(o.RequestTimeout), nats.NoReconnect(), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {})}
 	if o.TLSConfig != nil {
 		options = append(options, nats.Secure(o.TLSConfig.Clone()))
 	}

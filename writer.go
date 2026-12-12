@@ -81,7 +81,7 @@ func openWriter(path, namespace string, cfg Config, options WriterOptions, manag
 	if options.MaxPendingOperations <= 0 || options.MaxPendingBytes < cfg.Limits.MaxRequestBytes {
 		return nil, fmt.Errorf("%w: invalid writer capacities", ErrInvalidConfig)
 	}
-	if !managed && len(a.Replicas) != 0 {
+	if !managed && (len(a.Replicas) != 0 || cfg.ClusterID != "") {
 		return nil, ErrReplicationUnavailable
 	}
 	cfg = cfg.normalized()

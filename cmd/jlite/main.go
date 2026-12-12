@@ -37,6 +37,8 @@ func loadConfig(path, node string) (jlite.Config, error) {
 }
 
 type command struct {
+	Standby      string `json:"standby,omitempty"`
+	Revision     uint64 `json:"revision,omitempty"`
 	CommitToken  string `json:"commit_token,omitempty"`
 	RequestEpoch uint64 `json:"request_epoch,omitempty"`
 	Operation    string `json:"operation"`
@@ -47,10 +49,11 @@ type command struct {
 	MinSequence  uint64 `json:"min_sequence,omitempty"`
 }
 type response struct {
-	Error  string             `json:"error,omitempty"`
-	Write  *jlite.WriteResult `json:"write,omitempty"`
-	Read   *jlite.ReadResult  `json:"read,omitempty"`
-	Status *jlite.NodeStatus  `json:"status,omitempty"`
+	Placement *jlite.Placement   `json:"placement,omitempty"`
+	Error     string             `json:"error,omitempty"`
+	Write     *jlite.WriteResult `json:"write,omitempty"`
+	Read      *jlite.ReadResult  `json:"read,omitempty"`
+	Status    *jlite.NodeStatus  `json:"status,omitempty"`
 	// Namespaces is set only by the "namespaces" operation.
 	Namespaces []jlite.NodeStatus `json:"namespaces,omitempty"`
 }
@@ -73,6 +76,19 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	}
 	var err error
 	switch c.Operation {
+	case "placement", "add-standby", "remove-standby":
+		var p jlite.Placement
+		switch c.Operation {
+		case "placement":
+			p, err = n.Placement(ctx, c.Namespace)
+		case "add-standby":
+			p, err = n.AddStandby(ctx, c.Namespace, c.Standby, c.Revision)
+		case "remove-standby":
+			p, err = n.RemoveStandby(ctx, c.Namespace, c.Standby, c.Revision)
+		}
+		if p.Revision != 0 {
+			r.Placement = &p
+		}
 	case "status", "retry-open":
 		if c.Operation == "retry-open" {
 			if err := n.RetryOpen(c.Namespace); err != nil {
@@ -112,7 +128,7 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 		err = errors.New("unsupported command")
 	}
 	if err != nil {
-		if r.Write == nil {
+		if r.Write == nil && r.Placement == nil {
 			return response{Error: err.Error()}
 		}
 		r.Error = err.Error()
@@ -173,7 +189,7 @@ func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
 			if err != nil {
 				reply.Error = "invalid command JSON"
 			} else {
-				if c.Operation == "put" || c.Operation == "delete" {
+				if c.Operation == "put" || c.Operation == "delete" || c.Operation == "add-standby" || c.Operation == "remove-standby" {
 					_ = conn.SetDeadline(time.Now().Add(65 * time.Second))
 				}
 				reply = applyCommand(ctx, n, c)
@@ -190,7 +206,7 @@ func requestSocket(path string, c command) (response, error) {
 	}
 	defer conn.Close()
 	timeout := 6 * time.Second
-	if c.Operation == "put" || c.Operation == "delete" {
+	if c.Operation == "put" || c.Operation == "delete" || c.Operation == "add-standby" || c.Operation == "remove-standby" {
 		timeout = 66 * time.Second
 	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
@@ -247,7 +263,7 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|status|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|status|placement|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
 		}
 		c := command{Operation: a[0], Namespace: *namespace, CommitToken: *token, RequestEpoch: *epoch}
 		if *token != "" && a[0] != "get" {
@@ -258,7 +274,13 @@ func run(ctx context.Context, args []string) error {
 		}
 		switch {
 		case a[0] == "namespaces" && len(a) == 1:
-		case (a[0] == "status" || a[0] == "retry-open") && len(a) == 1:
+		case (a[0] == "add-standby" || a[0] == "remove-standby") && len(a) == 3:
+			rev, err := strconv.ParseUint(a[2], 10, 64)
+			if err != nil || rev == 0 {
+				return errors.New("invalid assignment revision")
+			}
+			c.Standby, c.Revision = a[1], rev
+		case (a[0] == "status" || a[0] == "placement" || a[0] == "retry-open") && len(a) == 1:
 		case (a[0] == "wait-received" || a[0] == "wait-applied") && len(a) == 2:
 			c.CommitToken = a[1]
 		case a[0] == "get" && len(a) == 2:

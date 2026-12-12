@@ -10,7 +10,7 @@ import (
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
-// The static file supplies authority. This database records the accepted plan
+// The file or JetStream supplies authority. This database records the accepted plan
 // and local work, never grants ownership or decides distributed transactions.
 const controllerSchema = `
 CREATE TABLE controller (
@@ -23,8 +23,9 @@ CREATE TABLE namespace_work (
  initialized INTEGER NOT NULL CHECK(initialized IN (0,1)), failure TEXT NOT NULL);`
 
 type controller struct {
-	db   *zova.DB
-	lock *os.File
+	identity, streamCreated string
+	db                      *zova.DB
+	lock                    *os.File
 }
 
 func (c *controller) close() error {
@@ -109,7 +110,12 @@ func (c *controller) plan(cfg Config) (err error) {
 	if err = c.checkIdentity(cfg.NodeID); err != nil {
 		return err
 	}
-	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS bootstrap_refresh (
+	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS cluster_identity (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),cluster TEXT NOT NULL,identity TEXT NOT NULL,created TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS placements (
+ namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, assignment TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','active','removed')));
+ CREATE TABLE IF NOT EXISTS bootstrap_refresh (
  namespace TEXT PRIMARY KEY,work TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS standby_progress (
  namespace TEXT NOT NULL,node TEXT NOT NULL,history TEXT NOT NULL,received INTEGER NOT NULL,
@@ -122,9 +128,15 @@ func (c *controller) plan(cfg Config) (err error) {
  envelope INTEGER NOT NULL CHECK(envelope>=0), cursor INTEGER NOT NULL CHECK(cursor>=0))`); err != nil {
 		return err
 	}
+	if err = c.bindCluster(cfg); err != nil {
+		return err
+	}
 	if err = executeSQL(c.db, `UPDATE controller SET config=?,revision=revision+1 WHERE config<>?`,
 		string(data), string(data)); err != nil {
 		return err
+	}
+	if cfg.ClusterID != "" {
+		return c.db.Commit()
 	}
 	for _, a := range cfg.Namespaces {
 		if !a.hosts(cfg.NodeID) {

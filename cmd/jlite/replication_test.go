@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -13,6 +14,14 @@ import (
 )
 
 func TestReplicatedService(t *testing.T) {
+	if os.Getenv("JLITE_TEST_SERVICE_CHILD") == "" {
+		t.Run("static", func(t *testing.T) { replicatedService(t, false) })
+		t.Run("managed", func(t *testing.T) { replicatedService(t, true) })
+		return
+	}
+	replicatedService(t, false)
+}
+func replicatedService(t *testing.T, managed bool) {
 	if node := os.Getenv("JLITE_TEST_SERVICE_CHILD"); node != "" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer cancel()
@@ -24,6 +33,9 @@ func TestReplicatedService(t *testing.T) {
 	standbyPerms := &server.Permissions{
 		Publish:   &server.SubjectPermission{Allow: []string{"$JS.API.STREAM.INFO.*", "$JS.API.STREAM.MSG.GET.*", "jlite.v3.ack.test.*.b"}},
 		Subscribe: &server.SubjectPermission{Allow: []string{"_JLITE_REPLY.b.>"}},
+	}
+	if managed {
+		standbyPerms.Publish.Allow = append(standbyPerms.Publish.Allow, "jlite.v3.control.node.b")
 	}
 	s, err := server.NewServer(&server.Options{
 		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
@@ -43,6 +55,9 @@ func TestReplicatedService(t *testing.T) {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	config := []byte(`{"nodes":["a","b"],"namespaces":[{"namespace":"test","owner":"a","replicas":["b"],"policy":{"read":"at_least","write":"applied","required_standbys":1}}]}`)
+	if managed {
+		config = append([]byte(`{"cluster_id":"service",`), config[1:]...)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "cluster.json"), config, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +98,19 @@ func TestReplicatedService(t *testing.T) {
 		t.Fatalf("timeout: %+v %v", first, err)
 	}
 	standby := start("b", "reader-test")
+	if managed {
+		p, err := requestSocket(owner, command{Operation: "placement"})
+		if err != nil || p.Placement == nil || p.Placement.Revision == 0 {
+			t.Fatalf("placement: %+v %v", p, err)
+		}
+		rev := strconv.FormatUint(p.Placement.Revision, 10)
+		if err = run(t.Context(), []string{"ctl", "--socket", owner, "add-standby", "b", rev}); err == nil {
+			t.Fatal("duplicate standby accepted")
+		}
+		if err = run(t.Context(), []string{"ctl", "--socket", owner, "remove-standby", "b", rev}); err == nil {
+			t.Fatal("required standby removed")
+		}
+	}
 	res, err := requestSocket(owner, command{Operation: "put", Key: "hello", RequestID: "one", Value: "world"})
 	if err != nil || res.Write == nil {
 		t.Fatalf("owner write: %+v %v", res, err)

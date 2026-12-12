@@ -4,7 +4,7 @@ JLite is a programmable distributed storage orchestration layer for Zova.
 The fixed stack is Go, Zova, and NATS JetStream. The first distribution
 strategy is owner–standby. See the [implementation plan](IMPLEMENTATION_PLAN.md).
 
-**Experimental Zova 2.0 integration.** A static owner can serve local writes
+**Experimental Zova 2.0 integration.** A fixed owner can serve local writes
 and replicate asynchronously to read-only standbys through JetStream.
 Writes default to local commit. Each namespace can require publication, standby
 receipt or standby application. Standby reads can lag unless given a token.
@@ -131,6 +131,59 @@ sequence as the last argument to wait for local application on the standby.
 .local/jlite ctl --socket .local/b.sock status
 ```
 
+### Managed standby placement
+
+Leave `cluster_id` out for static assignments. To experiment with live changes,
+start with a dedicated JetStream account, fresh directories and the same seed
+file on every node. For example, start `a` and then `b` as above with this file.
+
+```json
+{
+  "cluster_id": "east",
+  "nodes": ["a", "b"],
+  "namespaces": [{"namespace": "project:alpha", "owner": "a"}]
+}
+```
+
+The node list is an allowlist. Each node registers a random identity persisted
+in its controller. A second directory cannot claim an existing name. Never
+clone a controller or run two copies of a node. Keep the seed unchanged,
+including the original replica lists, policies, limits and ordering. The
+owner initializes each namespace once. Subsequent placement comes from
+JetStream. Managed owners maintain native history even with zero standbys.
+
+Run these commands against the owner. Set `REV` to the `placement.revision`
+returned by the first command. Use the new revision from the addition as
+`NEXT` when removing the standby.
+
+```sh
+.local/jlite ctl --socket .local/a.sock --namespace project:alpha placement
+.local/jlite ctl --socket .local/a.sock --namespace project:alpha add-standby b "$REV"
+.local/jlite ctl --socket .local/b.sock namespaces
+.local/jlite ctl --socket .local/a.sock --namespace project:alpha remove-standby b "$NEXT"
+```
+
+Go callers use `Runtime.Placement`, `AddStandby` and `RemoveStandby`. A change
+requires the current revision. After a conflict, timeout or lost reply, check
+`placement` before deciding whether another change is needed. The owner drains
+and reopens just the affected namespace during a change. Requests can fail
+briefly. Use the original request identity when retrying a write.
+
+A successful change records desired membership. Nodes reconcile at startup
+and poll every second. Check `AssignmentRevision`, `Ready`, `PlacementError`
+and the owner's `Standbys` reports for local progress. Use a token wait to
+verify catch-up. Only reports for the current revision count. Removal must
+preserve the configured acknowledgement count. Removed nodes stop serving
+the namespace and retain their local files for possible rejoining. Revoke
+broker access separately when retiring a node.
+
+Managed data requests check JetStream at admission and fail if authority
+cannot be verified. Controller Zova records the accepted assignment and
+pending work. A restart reads current authority before resuming. A missing
+or replaced control stream blocks an initialized controller. This experiment
+assumes trusted operators, a single owner process and a dedicated account.
+It provides no ownership transfer, promotion or distributed fencing.
+
 ### Consistency and acknowledgement policies
 
 Set `policy` on each namespace. For example, these two assignments can share
@@ -156,7 +209,7 @@ one runtime and controller.
 | `applied` | The requested number reported application through the token. |
 
 For `replicated` and `applied`, set `required_standbys` to a positive count
-within the static replica list. Any distinct assigned standbys can satisfy it.
+within the current replica list. Any distinct assigned standbys can satisfy it.
 An offline node never lowers that count. All nonlocal policies require a
 replicated namespace. Their wait starts after commit and defaults to 3 seconds.
 Set `timeout_ms` to 1–60000 to override it. A shorter client deadline wins.
@@ -204,7 +257,7 @@ identity and can execute the operation again.
 
 These modes are experimental. JetStream confirmation depends on broker storage,
 sync and replication settings. Standby evidence assumes trusted node credentials,
-correct ACLs and static membership. The tests do not qualify power-loss survival,
+correct ACLs and a fixed owner. The tests do not qualify power-loss survival,
 automatic promotion or stable Zova 2.0 guarantees.
 
 ### Broker permissions
@@ -222,6 +275,14 @@ JLite does not install ACLs.
 - A standby publishes only to `jlite.v3.ack.<namespace>.<history>.<node>` with
   its own node ID. An account with just the old read permissions cannot report
   progress. Never grant a standby another node's acknowledgement subject.
+
+Managed nodes also need info and message get for `JLITEV3_CONTROL` and
+publish access to their own `jlite.v3.control.node.<node>`. Only the fixed
+owner of a namespace may publish `jlite.v3.control.assignment.<namespace>`.
+Let a trusted initial node create the control stream. Deny ordinary nodes
+permission to delete, purge or reconfigure it. The stream keeps the latest
+record per subject on disk. Registration identifies a node across restarts
+and does not establish liveness or promotion eligibility.
 
 ### Recovery and retention
 

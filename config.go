@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	ErrReplicationUnavailable = errors.New("standbys require a runtime with authenticated JetStream options")
+	ErrReplicationUnavailable = errors.New("replication and managed placement require a runtime with authenticated JetStream options")
 	ErrInvalidConfig          = errors.New("invalid configuration")
 	ErrUnknownNamespace       = errors.New("unknown namespace")
 	ErrNotOwner               = errors.New("local node is not the namespace owner")
@@ -52,7 +52,7 @@ type Assignment struct {
 	Policy    NamespacePolicy `json:"policy"`
 }
 
-// NamespacePolicy selects behavior for one static placement. Zero values use
+// NamespacePolicy selects behavior for one namespace. Zero values use
 // the prototype's guarantees. Never silently downgrade a requested guarantee.
 type NamespacePolicy struct {
 	RequiredStandbys int    `json:"required_standbys,omitempty"`
@@ -98,10 +98,11 @@ func (a Assignment) validatePolicy() error {
 	return nil
 }
 
-// Config describes static cluster assignments from the local node's viewpoint.
+// Config describes static assignments or the immutable seed for managed placement.
 // Treat a validated Config as immutable while it is in use. There is no ownership
 // transfer; deployments must prevent simultaneous instances of one owner.
 type Config struct {
+	ClusterID  string `json:",omitempty"` // Opt in to managed standby placement.
 	NodeID     string
 	Nodes      []string
 	Namespaces []Assignment
@@ -121,6 +122,9 @@ func (c Config) normalized() Config {
 // Validate rejects unknown identities, unsafe subject tokens, duplicate
 // assignments, and invalid limits. It does not authenticate NATS publishers.
 func (c Config) Validate() error {
+	if c.ClusterID != "" && !validID(c.ClusterID) {
+		return ErrInvalidConfig
+	}
 	if err := c.Limits.validate(); err != nil {
 		return err
 	}
@@ -198,7 +202,7 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	if a.Policy.Read == "at_least" && r.CommitToken == "" {
 		return fmt.Errorf("%w: commit token required", ErrInvalidRequest)
 	}
-	if r.CommitToken != "" && len(a.Replicas) == 0 {
+	if r.CommitToken != "" && c.ClusterID == "" && len(a.Replicas) == 0 {
 		return ErrObsoleteHistory
 	}
 	return validateKey(r.Key, c.Limits)

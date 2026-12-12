@@ -8,7 +8,7 @@
 
 The approved scope covers one concrete strategy, owner–standby. Keep **v0.4** as the first major engineering checkpoint. Implement the existing phases without adding strategies, speculative abstractions, or features.
 
-**Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The experimental runtime uses the [Zova Gate A revision](https://github.com/ata-sesli/zova/issues/369) for local namespaces and static owner–standby operation. It transfers a native bootstrap and opaque envelopes through authenticated JetStream. Controller Zova stores the history binding and transfer checkpoints. Reads on standbys see applied data. Writes default to local commit. The Phase 4 experiment adds native acknowledgements, bounded history, online bootstrap refresh and automatic recovery of expired standbys. Phase 5 adds experimental per-namespace acknowledgements, token reads and a bounded retry window. Stable qualification and distributed correctness gates remain open.
+**Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The experimental runtime uses the [Zova Gate A revision](https://github.com/ata-sesli/zova/issues/369) for local namespaces and static owner–standby operation. It transfers a native bootstrap and opaque envelopes through authenticated JetStream. Controller Zova stores the history binding and transfer checkpoints. Reads on standbys see applied data. Writes default to local commit. The Phase 4 experiment adds native acknowledgements, bounded history, online bootstrap refresh and automatic recovery of expired standbys. Phase 5 adds experimental per-namespace acknowledgements, token reads and a bounded retry window. Phase 6 adds opt-in managed standby placement under a fixed owner. Stable qualification and distributed correctness gates remain open.
 
 Use fresh development storage. The runtime rejects incompatible controller and namespace formats and provides no in-place upgrade. Bootstrap existing compatible state from a consistent export. There is no historical JLite log to replay. The experimental integration does not qualify the stable-release milestones.
 
@@ -444,6 +444,10 @@ stateDiagram-v2
     Standby --> Removing
     Removing --> Unassigned
 ```
+
+**Gate A implementation status.** [Managed standby placement](README.md#managed-standby-placement) implements registration, conditional assignment revisions, controller reconciliation, standby changes and interrupted placement recovery. JetStream is authoritative. Controller Zova stores the stable local identity, accepted revision and pending work. A placement revision never grants ownership or promotion eligibility.
+
+`TestManagedRegistration`, `TestManagedConditionalPlacement` and `TestManagedReconcile` cover identity and authority. `TestManagedStandbyChanges` and `TestManagedPreservePolicy` exercise membership changes. `TestManagedInterruptedPlacement` exits a process after broker acceptance and after local journaling. `TestManagedInterruptedRetirement` checks cleanup after native registration loss. `TestManagedAuthorityLoss` checks stream loss and replacement. These experiments leave the stable qualification checklist and enablement gates open.
 
 - [ ] Register stable node identities.
 - [ ] Store versioned namespace assignments and reconcile them with local state.

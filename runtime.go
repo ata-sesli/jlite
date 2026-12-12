@@ -12,10 +12,11 @@ import (
 // Runtime hosts every namespace assigned to the local node, one Node and one
 // database per namespace, with a separate persistent controller.
 type Runtime struct {
+	cluster    *cluster
 	dir        string
 	options    NodeOptions
 	reconcile  sync.Mutex   // serialize opens and shutdown, never held by requests
-	mu         sync.RWMutex // protects nodes and failed
+	mu         sync.RWMutex // protects hosted, nodes and failed
 	closed     bool
 	stop       chan struct{}
 	retries    sync.WaitGroup
@@ -28,7 +29,7 @@ type Runtime struct {
 	failed     map[string]error
 }
 
-// OpenRuntime reconciles static assignments and reopens each hosted namespace. A namespace
+// OpenRuntime reconciles file or JetStream assignments and reopens each hosted namespace. A namespace
 // that fails to open is reported by Status and rejects requests; it does not
 // prevent the others from starting and can be retried with RetryOpen.
 func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
@@ -36,6 +37,11 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 		return nil, err
 	}
 	cfg = cfg.normalized()
+	if cfg.ClusterID != "" {
+		if err := validateConnectionOptions(o.Broker); err != nil {
+			return nil, err
+		}
+	}
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -55,12 +61,19 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("open controller: %w", err)
 	}
 	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
+	if cfg.ClusterID != "" {
+		r.cluster = &cluster{}
+		if err = r.startManaged(); err != nil {
+			return nil, errors.Join(err, r.Close())
+		}
+		return r, nil
+	}
 	for _, a := range cfg.Namespaces {
 		if !a.hosts(cfg.NodeID) {
 			continue
 		}
 		r.hosted = append(r.hosted, a.Namespace)
-		if err := r.open(a); err != nil {
+		if err := r.open(a, 0); err != nil {
 			return nil, errors.Join(err, r.Close())
 		}
 	}
@@ -99,15 +112,15 @@ func (r *Runtime) retryReplication(name string) {
 
 // open returns controller failures directly and isolates storage failures
 // to the affected namespace. Publish the node only after recording the result.
-func (r *Runtime) open(a Assignment) error {
+func (r *Runtime) open(a Assignment, revision uint64) error {
 	initialized, err := r.controller.initialized(a)
 	if err != nil {
 		return err
 	}
 	path, failure := namespacePath(r.dir, a.Namespace, initialized && a.Owner == r.cfg.NodeID)
 	var n *Node
-	if failure == nil && len(a.Replicas) > 0 {
-		n, failure = r.openReplicated(path, a)
+	if failure == nil && (revision != 0 || len(a.Replicas) > 0) {
+		n, failure = r.openReplicated(path, a, revision)
 	} else if failure == nil {
 		n, failure = OpenNode(path, a.Namespace, r.cfg, r.options)
 	}
@@ -128,13 +141,15 @@ func (r *Runtime) open(a Assignment) error {
 	return nil
 }
 
-// RetryOpen retries a failed local open using the original static assignment.
-// It never restarts a running node.
+// RetryOpen retries a failed local open or reconciles the current managed revision.
 func (r *Runtime) RetryOpen(namespace string) error {
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
 	if r.closed {
 		return ErrNodeClosed
+	}
+	if r.cluster != nil {
+		return r.syncNamespace(namespace)
 	}
 	if r.failed[namespace] == nil {
 		_, err := r.node(namespace)
@@ -144,7 +159,7 @@ func (r *Runtime) RetryOpen(namespace string) error {
 	if err != nil {
 		return err
 	}
-	if err := r.open(a); err != nil {
+	if err := r.open(a, 0); err != nil {
 		return err
 	}
 	_, err = r.node(namespace)
@@ -153,6 +168,8 @@ func (r *Runtime) RetryOpen(namespace string) error {
 
 // Namespaces lists the hosted namespaces in configuration order.
 func (r *Runtime) Namespaces() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return append([]string(nil), r.hosted...)
 }
 
@@ -173,7 +190,7 @@ func (r *Runtime) node(namespace string) (*Node, error) {
 
 // Write routes to the request's namespace; see Node.Write.
 func (r *Runtime) Write(ctx context.Context, request WriteRequest) (WriteResult, error) {
-	n, err := r.node(request.Namespace)
+	n, err := r.assignedNode(ctx, request.Namespace)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -182,7 +199,8 @@ func (r *Runtime) Write(ctx context.Context, request WriteRequest) (WriteResult,
 
 // Get routes to the request's namespace; see Node.Get.
 func (r *Runtime) Get(request ReadRequest) (ReadResult, error) {
-	n, err := r.node(request.Namespace)
+	ctx := context.Background()
+	n, err := r.assignedNode(ctx, request.Namespace)
 	if err != nil {
 		return ReadResult{}, err
 	}
@@ -191,7 +209,7 @@ func (r *Runtime) Get(request ReadRequest) (ReadResult, error) {
 
 // Read routes to the request's namespace; see Node.Read.
 func (r *Runtime) Read(ctx context.Context, request ReadRequest) (ReadResult, error) {
-	n, err := r.node(request.Namespace)
+	n, err := r.assignedNode(ctx, request.Namespace)
 	if err != nil {
 		return ReadResult{}, err
 	}
@@ -217,8 +235,9 @@ func (r *Runtime) Status(namespace string) (NodeStatus, error) {
 // Statuses reports every hosted namespace in configuration order. A status
 // that cannot be sampled carries the sampling error in LastError.
 func (r *Runtime) Statuses() []NodeStatus {
-	statuses := make([]NodeStatus, 0, len(r.hosted))
-	for _, namespace := range r.hosted {
+	hosted := r.Namespaces()
+	statuses := make([]NodeStatus, 0, len(hosted))
+	for _, namespace := range hosted {
 		s, err := r.Status(namespace)
 		if err != nil {
 			s.NodeID, s.Namespace, s.Ready, s.LastError = r.cfg.NodeID, namespace, false, err.Error()
@@ -240,6 +259,13 @@ func (r *Runtime) close() error {
 	close(r.stop)
 	r.reconcile.Unlock()
 	r.retries.Wait()
+	if r.cluster != nil {
+		r.cluster.mu.Lock()
+		if r.cluster.nc != nil {
+			r.cluster.nc.Close()
+		}
+		r.cluster.mu.Unlock()
+	}
 	var wg sync.WaitGroup
 	errs := make([]error, len(r.hosted))
 	for i, namespace := range r.hosted {

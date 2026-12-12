@@ -1,0 +1,215 @@
+package jlite
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// A controller checkpoint is evidence of local work only. Even an active
+// checkpoint must be compared with the broker before a restart can serve.
+func (c *controller) checkpoint(name string) (revision uint64, assignment, state string, err error) {
+	s, err := prepareSQL(c.db, "SELECT revision,assignment,state FROM placements WHERE namespace=?", name)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	step, err := s.Step()
+	if err != nil || step == zova.StepDone {
+		return 0, "", "", err
+	}
+	rev, err := s.ColumnInt64(0)
+	if err != nil || rev <= 0 {
+		return 0, "", "", errors.Join(ErrIdentityMismatch, err)
+	}
+	assignment, ok, err := s.ColumnText(1)
+	if err != nil || !ok {
+		return 0, "", "", errors.Join(ErrIdentityMismatch, err)
+	}
+	state, ok, err = s.ColumnText(2)
+	if err != nil || !ok {
+		return 0, "", "", errors.Join(ErrIdentityMismatch, err)
+	}
+	return uint64(rev), assignment, state, nil
+}
+
+func (r *Runtime) startManaged() error {
+	ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
+	err := r.register(ctx)
+	cancel()
+	if err != nil {
+		return err
+	}
+	for _, a := range r.cfg.Namespaces {
+		if err = r.syncNamespace(a.Namespace); err != nil && !errors.Is(err, ErrNodeBlocked) {
+			return err
+		}
+	}
+	r.retries.Add(1)
+	go func() {
+		defer r.retries.Done()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.stop:
+				return
+			case <-ticker.C:
+				for _, a := range r.cfg.Namespaces {
+					r.reconcile.Lock()
+					if r.closed {
+						r.reconcile.Unlock()
+						return
+					}
+					err := r.syncNamespace(a.Namespace)
+					if err != nil && !errors.Is(err, ErrNodeBlocked) {
+						r.mu.Lock()
+						if n := r.nodes[a.Namespace]; n != nil {
+							n.mu.Lock()
+							n.status.PlacementError = err.Error()
+							n.mu.Unlock()
+						}
+						r.mu.Unlock()
+					}
+					r.reconcile.Unlock()
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+// Serialize placement changes with shutdown and RetryOpen. A file can seed
+// a never-assigned namespace only at its owner.
+func (r *Runtime) syncNamespace(name string) error {
+	seed, err := r.cfg.assignment(name)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
+	defer cancel()
+	s, err := r.control(ctx, false)
+	if err != nil {
+		return err
+	}
+	p, err := r.fetchPlacement(ctx, s, name)
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		rev, _, _, e := r.controller.checkpoint(name)
+		if e != nil {
+			return e
+		}
+		if rev != 0 {
+			return ErrStreamIdentity
+		}
+		if seed.Owner != r.cfg.NodeID {
+			return nil
+		}
+		p, err = r.storePlacement(ctx, s, seed, 0)
+	}
+	if err != nil {
+		return err
+	}
+	return r.applyPlacement(p)
+}
+
+func (r *Runtime) detach(name string) error {
+	r.mu.Lock()
+	n := r.nodes[name]
+	delete(r.nodes, name)
+	delete(r.failed, name)
+	r.mu.Unlock()
+	if n != nil {
+		return n.Close()
+	}
+	return nil
+}
+
+func (r *Runtime) setHosted(name string, host bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hosted = nil
+	for _, a := range r.cfg.Namespaces {
+		if a.Namespace == name && host || a.Namespace != name && (r.nodes[a.Namespace] != nil || r.failed[a.Namespace] != nil) {
+			r.hosted = append(r.hosted, a.Namespace)
+		}
+	}
+}
+
+func (c *controller) recordPending(p Placement, data string) error {
+	return executeSQL(c.db, `INSERT INTO placements VALUES(?,?,?,'pending')
+ ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,assignment=excluded.assignment,state='pending'`, p.Namespace, int64(p.Revision), data)
+}
+
+func (r *Runtime) applyPlacement(p Placement) error {
+	name := p.Namespace
+	c := r.controller
+	rev, old, state, err := c.checkpoint(name)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(p.Assignment)
+	if err != nil {
+		return err
+	}
+	if p.Revision < rev || p.Revision == rev && old != string(data) {
+		return ErrPlacementConflict
+	}
+	host := p.hosts(r.cfg.NodeID)
+	if p.Revision == rev {
+		if !host && state == "removed" {
+			return nil
+		}
+		if n, e := r.node(name); e == nil && n.link.revision == rev && state == "active" {
+			n.mu.Lock()
+			n.status.PlacementError = ""
+			n.mu.Unlock()
+			return nil
+		}
+	}
+	if err = c.recordPending(p, string(data)); err != nil {
+		return err
+	}
+	if err = r.detach(name); err != nil {
+		return err
+	}
+	r.setHosted(name, host)
+	if !host {
+		return executeSQL(c.db, "UPDATE placements SET state='removed' WHERE namespace=?", name)
+	}
+	if err = executeSQL(c.db, `INSERT INTO namespace_work VALUES(?,?,(SELECT revision FROM controller),'pending',0,'')
+ ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,state='pending',failure=''`, name, p.Owner); err != nil {
+		return err
+	}
+	if err = r.open(p.Assignment, p.Revision); err != nil {
+		return err
+	}
+	if _, err = r.node(name); err != nil {
+		return err
+	}
+	return executeSQL(c.db, "UPDATE placements SET state='active' WHERE namespace=?", name)
+}
+
+// An offline standby cannot rely on its old local assignment after removal.
+func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) {
+	n, err := r.node(name)
+	if err != nil || r.cluster == nil {
+		return n, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
+	defer cancel()
+	p, err := r.Placement(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if !p.hosts(r.cfg.NodeID) {
+		return nil, ErrNotAssigned
+	}
+	if n.link.revision != p.Revision {
+		return nil, ErrPlacementConflict
+	}
+	return n, nil
+}

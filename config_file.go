@@ -10,6 +10,7 @@ import (
 )
 
 type configFile struct {
+	ClusterID  string       `json:"cluster_id"`
 	Nodes      []string     `json:"nodes"`
 	Namespaces []Assignment `json:"namespaces"`
 	Limits     struct {
@@ -36,7 +37,7 @@ func ParseConfig(data []byte, node string) (Config, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return Config{}, fmt.Errorf("%w: trailing data", ErrInvalidConfig)
 	}
-	c := Config{NodeID: node, Nodes: f.Nodes, Namespaces: f.Namespaces, Limits: DefaultLimits()}.normalized()
+	c := Config{ClusterID: f.ClusterID, NodeID: node, Nodes: f.Nodes, Namespaces: f.Namespaces, Limits: DefaultLimits()}.normalized()
 	for _, limit := range []struct {
 		from *int
 		to   *int

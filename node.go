@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 var (
@@ -14,10 +15,11 @@ var (
 
 type NodeOptions struct {
 	Writer WriterOptions
+	Broker ConnectionOptions
 }
 
 func DefaultNodeOptions() NodeOptions {
-	return NodeOptions{Writer: DefaultWriterOptions()}
+	return NodeOptions{Writer: DefaultWriterOptions(), Broker: ConnectionOptions{RequestTimeout: 5 * time.Second}}
 }
 
 // Ready describes the local database only.
@@ -31,14 +33,19 @@ type NodeStatus struct {
 	PendingBytes      int
 	Ready             bool
 	Closing           bool
+	HistoryID         string
+	Published         uint64
+	Received          uint64
+	Applied           uint64
 	LastError         string
 	Blocked           string
 }
 
-// Node hosts a local namespace. Native standby support is not available yet.
+// Node hosts a local namespace. Replicated nodes are opened by Runtime.
 type Node struct {
 	mu        sync.Mutex
 	writer    *Writer
+	link      *replicationLink
 	status    NodeStatus
 	closeOnce sync.Once
 	closeErr  error
@@ -63,6 +70,9 @@ func OpenNode(path, namespace string, cfg Config, o NodeOptions) (*Node, error) 
 }
 
 func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
+	if n.writer == nil {
+		return WriteResult{}, ErrNotOwner
+	}
 	result, err := n.writer.Write(ctx, r)
 	if errors.Is(err, ErrWriterClosed) {
 		return WriteResult{}, ErrNodeClosed
@@ -71,7 +81,24 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 }
 
 func (n *Node) Get(r ReadRequest) (ReadResult, error) {
-	result, err := n.writer.Get(r)
+	var result ReadResult
+	var err error
+	if n.writer == nil {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.status.Closing {
+			return result, ErrNodeClosed
+		}
+		if r.Namespace != n.status.Namespace {
+			return result, ErrUnknownNamespace
+		}
+		if err := n.link.cfg.ValidateRead(r); err != nil {
+			return result, err
+		}
+		result, err = readRecord(n.link.reader, r)
+	} else {
+		result, err = n.writer.Get(r)
+	}
 	if errors.Is(err, ErrWriterClosed) {
 		return ReadResult{}, ErrNodeClosed
 	}
@@ -85,16 +112,23 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 // intervening commit can never leave a waiter asleep.
 func (n *Node) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
 	for {
-		n.writer.mu.Lock()
-		changed := n.writer.changed
-		n.writer.mu.Unlock()
+		var changed, stop <-chan struct{}
+		if n.writer != nil {
+			n.writer.mu.Lock()
+			changed, stop = n.writer.changed, n.writer.stop
+			n.writer.mu.Unlock()
+		} else {
+			n.mu.Lock()
+			changed, stop = n.link.changed, n.link.done
+			n.mu.Unlock()
+		}
 		result, err := n.Get(r)
 		if !errors.Is(err, ErrNotApplied) {
 			return result, err
 		}
 		select {
 		case <-changed:
-		case <-n.writer.stop:
+		case <-stop:
 			return ReadResult{}, ErrNodeClosed
 		case <-ctx.Done():
 			return result, errors.Join(ErrNotApplied, ctx.Err())
@@ -112,6 +146,12 @@ func (n *Node) Status() (NodeStatus, error) {
 }
 
 func (n *Node) snapshotLocked() (NodeStatus, error) {
+	if n.writer == nil {
+		state, err := readWriterState(n.link.reader)
+		n.status.DatabaseID, n.status.LocalSequence = state.DatabaseID, state.Sequence
+		n.status.Ready = !n.status.Closing && err == nil
+		return n.status, err
+	}
 	w := n.writer
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -129,13 +169,25 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 // Close stops admission and drains accepted writes before taking final status.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
+		if n.writer != nil {
+			n.writer.stopAdmission()
+			<-n.writer.done
+		}
+		if n.link != nil {
+			n.link.cancel()
+			<-n.link.done
+		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		n.status.Closing = true
-		n.writer.stopAdmission()
-		<-n.writer.done
 		_, err := n.snapshotLocked()
-		n.closeErr = errors.Join(err, n.writer.Close())
+		if n.link != nil {
+			err = errors.Join(err, n.link.close())
+		}
+		if n.writer != nil {
+			err = errors.Join(err, n.writer.Close())
+		}
+		n.closeErr = err
 	})
 	return n.closeErr
 }

@@ -1,3 +1,3 @@
 // Package jlite provides static namespace placement, persistent controller
-// state and bounded transactional writes to local Zova databases.
+// state, local transactional writes and experimental asynchronous standbys.
 package jlite

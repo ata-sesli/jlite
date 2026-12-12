@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	zova "github.com/ata-sesli/zova/bindings/go"
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 func TestZovaTransactionsSurviveReopen(t *testing.T) {
@@ -22,16 +22,14 @@ func TestZovaTransactionsSurviveReopen(t *testing.T) {
 		}
 	})
 	t.Logf("Zova ABI: %s", zova.ABIVersion())
-	if got := zova.ABIVersion(); got != "1.1.0" {
-		t.Fatalf("Zova ABI = %q, want 1.1.0", got)
+	if got := zova.ABIVersion(); got != "2.0.0-alpha.1" {
+		t.Fatalf("Zova ABI = %q, want 2.0.0-alpha.1", got)
 	}
 	info, err := zova.ProbeFormat(path)
-	if err != nil || info.Compatibility != zova.FormatCurrent {
+	if err != nil || info.FormatVersion != 16 || info.Compatibility != zova.FormatCurrent {
 		t.Fatalf("current Zova format: %+v, %v", info, err)
 	}
 	for _, sql := range []string{
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA synchronous = FULL",
 		"CREATE TABLE records (id INTEGER PRIMARY KEY, value BLOB NOT NULL)",
 		"CREATE TABLE progress (sequence INTEGER NOT NULL)",
 		"INSERT INTO progress VALUES (0)",

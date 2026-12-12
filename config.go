@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	ErrReplicationUnavailable = errors.New("standbys require native Zova replication, currently unavailable")
+	ErrReplicationUnavailable = errors.New("standbys require a runtime with authenticated JetStream options")
 	ErrInvalidConfig          = errors.New("invalid configuration")
 	ErrUnknownNamespace       = errors.New("unknown namespace")
 	ErrNotOwner               = errors.New("local node is not the namespace owner")
@@ -171,7 +171,6 @@ func (c Config) ValidateWrite(r WriteRequest) error {
 }
 
 // ValidateRead admits local reads only on hosts assigned to the namespace.
-// Runtime startup rejects standby assignments until native replication is available.
 func (c Config) ValidateRead(r ReadRequest) error {
 	a, err := c.assignment(r.Namespace)
 	if err != nil {

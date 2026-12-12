@@ -39,7 +39,12 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 	}
 	for _, a := range cfg.Namespaces {
 		if a.hosts(cfg.NodeID) && len(a.Replicas) != 0 {
-			return nil, fmt.Errorf("%s: %w", a.Namespace, ErrReplicationUnavailable)
+			if o.Broker.URL == "" {
+				return nil, fmt.Errorf("%s: %w", a.Namespace, ErrReplicationUnavailable)
+			}
+			if err := validateConnectionOptions(o.Broker); err != nil {
+				return nil, err
+			}
 		}
 	}
 	c, err := openController(dir, cfg)
@@ -68,7 +73,9 @@ func (r *Runtime) open(a Assignment) error {
 	}
 	path, failure := namespacePath(r.dir, a.Namespace, initialized)
 	var n *Node
-	if failure == nil {
+	if failure == nil && len(a.Replicas) > 0 {
+		n, failure = r.openReplicated(path, a)
+	} else if failure == nil {
 		n, failure = OpenNode(path, a.Namespace, r.cfg, r.options)
 	}
 	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {

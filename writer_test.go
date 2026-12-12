@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	zova "github.com/ata-sesli/zova/bindings/go"
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 func localConfig() Config {
@@ -455,5 +455,23 @@ func TestWriterRequestBudgetRejectsOversizedBatch(t *testing.T) {
 	}
 	if got, err := w.Write(t.Context(), testWrite()); err != nil || got.Sequence != 1 {
 		t.Fatalf("valid write: %+v %v", got, err)
+	}
+}
+
+func TestWriterRejectsPlainWALNamespace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "plain.zova")
+	db, err := zova.CreateWithOptions(path, zova.CreateOptions{CommitProtocol: zova.CommitProtocolPlainWAL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := OpenWriter(path, "project:alpha", localConfig(), DefaultWriterOptions())
+	if w != nil {
+		_ = w.Close()
+	}
+	if !errors.Is(err, ErrUnsupportedVersion) {
+		t.Fatalf("plain WAL namespace: %v", err)
 	}
 }

@@ -10,7 +10,7 @@ import (
 	"io"
 	"time"
 
-	zova "github.com/ata-sesli/zova/bindings/go"
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -34,6 +34,11 @@ func (id transferID) subject() string {
 }
 
 func (id transferID) streamName() string {
+	// A new standby knows the namespace before it knows its source history.
+	// The bootstrap subject and every frame still bind the actual history.
+	if id.bootstrap {
+		id.history = "initial"
+	}
 	d := sha256.Sum256([]byte(id.subject()))
 	return fmt.Sprintf("JLITEV%d_%x", ProtocolVersion, d[:16])
 }
@@ -237,6 +242,48 @@ func (id transferID) fetch(ctx context.Context, stream jetstream.Stream, previou
 	return cursor, nil
 }
 
+func (id transferID) envelopeStream(ctx context.Context, js jetstream.JetStream) (jetstream.Stream, error) {
+	stream, err := js.Stream(ctx, id.streamName())
+	if err != nil {
+		return nil, err
+	}
+	info := stream.CachedInfo()
+	cfg := info.Config
+	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != id.subject() || cfg.Storage != jetstream.FileStorage ||
+		cfg.Discard != jetstream.DiscardNew || cfg.Retention != jetstream.LimitsPolicy || cfg.MaxBytes <= 0 ||
+		cfg.MaxAge != 0 || cfg.NoAck || cfg.Mirror != nil || len(cfg.Sources) != 0 || cfg.SubjectTransform != nil {
+		return nil, ErrStreamPolicy
+	}
+	return stream, nil
+}
+
+// bindPublication seeds an empty envelope stream from a source export. The
+// first message cannot establish its own baseline or reset an existing one.
+func (c *controller) bindPublication(ctx context.Context, js jetstream.JetStream, id transferID) error {
+	if _, err := id.prefix(); err != nil || !id.bootstrap || id.epoch != OwnershipEpoch || id.number >= maxSequence {
+		return errTransfer
+	}
+	id.bootstrap = false
+	stream, err := id.envelopeStream(ctx, js)
+	if err != nil {
+		return err
+	}
+	info := stream.CachedInfo()
+	if info.State.LastSeq != 0 {
+		return ErrStreamIdentity
+	}
+	created := info.Created.UTC().Format(time.RFC3339Nano)
+	err = executeSQL(c.db, `INSERT OR IGNORE INTO publication_progress
+ SELECT ?,?,?,?,0 FROM namespace_work w JOIN controller c ON w.revision=c.revision
+ WHERE w.namespace=? AND w.owner=c.node AND c.node=?`, id.subject(), created, fmt.Sprint(id.epoch), int64(id.number), id.namespace, id.owner)
+	if err != nil {
+		return err
+	}
+	id.number++
+	_, err = c.publicationPosition(id, created)
+	return err
+}
+
 // publishEnvelope is the controller-side handoff for a single source history.
 // A caller serializes publication per namespace. Never record a broker ack as
 // native standby receipt. A new history gets its own stream and checkpoint.
@@ -244,17 +291,11 @@ func (c *controller) publishEnvelope(ctx context.Context, js jetstream.JetStream
 	if _, err := id.prefix(); err != nil || id.bootstrap || id.epoch != OwnershipEpoch || id.number > maxSequence || limit <= 0 || int64(len(payload)) > limit {
 		return errTransfer
 	}
-	stream, err := js.Stream(ctx, id.streamName())
+	stream, err := id.envelopeStream(ctx, js)
 	if err != nil {
 		return err
 	}
 	info := stream.CachedInfo()
-	cfg := info.Config
-	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != id.subject() || cfg.Storage != jetstream.FileStorage ||
-		cfg.Discard != jetstream.DiscardNew || cfg.Retention != jetstream.LimitsPolicy || cfg.MaxBytes <= 0 ||
-		cfg.MaxAge != 0 || cfg.NoAck || cfg.Mirror != nil || len(cfg.Sources) != 0 || cfg.SubjectTransform != nil {
-		return ErrStreamPolicy
-	}
 	created := info.Created.UTC().Format(time.RFC3339Nano)
 	previous, err := c.publicationPosition(id, created)
 	if err != nil {
@@ -280,14 +321,6 @@ func (c *controller) publishEnvelope(ctx context.Context, js jetstream.JetStream
 
 func (c *controller) publicationPosition(id transferID, created string) (cursor uint64, err error) {
 	epoch := fmt.Sprint(id.epoch)
-	if id.number == 1 {
-		err = executeSQL(c.db, `INSERT OR IGNORE INTO publication_progress
- SELECT ?,?,?,0,0 FROM namespace_work w JOIN controller c ON w.revision=c.revision
- WHERE w.namespace=? AND w.owner=c.node AND c.node=?`, id.subject(), created, epoch, id.namespace, id.owner)
-		if err != nil {
-			return 0, err
-		}
-	}
 	s, err := prepareSQL(c.db, `SELECT p.cursor,p.envelope FROM publication_progress p,namespace_work w,controller c
  WHERE p.subject=? AND p.created=? AND p.epoch=? AND w.namespace=? AND w.owner=c.node
  AND c.node=? AND w.revision=c.revision`, id.subject(), created, epoch, id.namespace, id.owner)
@@ -308,4 +341,38 @@ func (c *controller) publicationPosition(id transferID, created string) (cursor 
 	}
 	position, err := s.ColumnInt64(0)
 	return uint64(position), err
+}
+
+// receiveEnvelope releases a broker cursor only after Zova confirms receipt.
+// A retry after a lost cursor update may repeat the same native envelope.
+func (id transferID) receiveEnvelope(ctx context.Context, stream jetstream.Stream, previous uint64, standby *zova.Standby, limit int64) (uint64, error) {
+	if id.bootstrap || id.epoch != OwnershipEpoch || id.number == 0 {
+		return previous, errTransfer
+	}
+	pos, err := standby.Positions()
+	if err != nil {
+		return previous, err
+	}
+	if pos.Received.HistoryID != id.history {
+		return previous, ErrIdentityMismatch
+	}
+	if pos.Received.K != id.number-1 && pos.Received.K != id.number {
+		return previous, ErrSequenceGap
+	}
+	var dst bytes.Buffer
+	end, err := id.fetch(ctx, stream, previous, &dst, limit)
+	if err != nil {
+		return previous, err
+	}
+	if err := standby.Receive(dst.Bytes()); err != nil {
+		return previous, err
+	}
+	pos, err = standby.Positions()
+	if err != nil {
+		return previous, err
+	}
+	if pos.Received.K != id.number || pos.Received.HistoryID != id.history {
+		return previous, ErrSequenceGap
+	}
+	return end, nil
 }

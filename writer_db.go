@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	zova "github.com/ata-sesli/zova/bindings/go"
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,7 +56,19 @@ func lockDatabase(path string) (string, *os.File, error) {
 	return absolute, lock, nil
 }
 
+const developmentABI = "2.0.0-alpha.1"
+
+func checkZovaABI() error {
+	if version := zova.ABIVersion(); version != developmentABI {
+		return fmt.Errorf("%w: expected Zova ABI %s, got %s", ErrUnsupportedVersion, developmentABI, version)
+	}
+	return nil
+}
+
 func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error) {
+	if err := checkZovaABI(); err != nil {
+		return nil, nil, err
+	}
 	absolute, lock, err := lockDatabase(path)
 	if err != nil {
 		return nil, nil, err
@@ -74,8 +86,12 @@ func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error
 	if err == nil {
 		err = db.SetBusyTimeout(1000)
 	}
-	if err == nil && created {
-		err = db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
+	if err == nil {
+		var protocol zova.CommitProtocol
+		protocol, err = db.CommitProtocol()
+		if err == nil && protocol != zova.CommitProtocolCWAL {
+			err = fmt.Errorf("%w: namespace requires CWAL", ErrUnsupportedVersion)
+		}
 	}
 	if err == nil && created {
 		var id [16]byte
@@ -101,9 +117,6 @@ func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error
 		if err == nil && (s.Namespace != namespace || s.NodeID != cfg.NodeID || s.Owner != cfg.NodeID) {
 			err = ErrIdentityMismatch
 		}
-	}
-	if err == nil && !created {
-		err = db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
 	}
 	if err != nil {
 		if db != nil {

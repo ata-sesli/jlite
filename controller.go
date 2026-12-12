@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	zova "github.com/ata-sesli/zova/bindings/go"
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 // The static file supplies authority. This database records the accepted plan
@@ -32,9 +32,8 @@ func (c *controller) close() error {
 }
 
 func openController(dir string, cfg Config) (*controller, error) {
-	// Temporary development ABI until stable 2.0 is qualified.
-	if version := zova.ABIVersion(); version != "1.1.0" {
-		return nil, fmt.Errorf("%w: expected Zova ABI 1.1.0, got %s", ErrUnsupportedVersion, version)
+	if err := checkZovaABI(); err != nil {
+		return nil, err
 	}
 	nodeDir := filepath.Join(dir, "node")
 	if err := os.MkdirAll(nodeDir, 0700); err != nil {
@@ -75,7 +74,8 @@ func createController(path, node string) error {
 	}
 	defer os.RemoveAll(stage)
 	tmp := filepath.Join(stage, "control.zova")
-	db, err := zova.Create(tmp)
+	// Only the controller uses a single plain-WAL file for staged initialization.
+	db, err := zova.CreateWithOptions(tmp, zova.CreateOptions{CommitProtocol: zova.CommitProtocolPlainWAL})
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,10 @@ func (c *controller) plan(cfg Config) (err error) {
 	if err = c.checkIdentity(cfg.NodeID); err != nil {
 		return err
 	}
-	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS publication_progress (
+	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS replication_work (
+ namespace TEXT PRIMARY KEY, binding TEXT NOT NULL, cursor INTEGER NOT NULL CHECK(cursor>=0),
+ received INTEGER NOT NULL CHECK(received>=0), pending_export TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS publication_progress (
  subject TEXT PRIMARY KEY, created TEXT NOT NULL, epoch TEXT NOT NULL,
  envelope INTEGER NOT NULL CHECK(envelope>=0), cursor INTEGER NOT NULL CHECK(cursor>=0))`); err != nil {
 		return err

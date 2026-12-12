@@ -17,7 +17,7 @@ type SubjectPermissions struct {
 	InboxPrefix        string
 }
 
-type connectionOptions struct {
+type ConnectionOptions struct {
 	URL, Username, Password string
 	RequestTimeout          time.Duration
 	TLSConfig               *tls.Config
@@ -25,7 +25,7 @@ type connectionOptions struct {
 
 var ErrTransferAuth = errors.New("transfer requires authenticated NATS")
 
-func validateConnectionOptions(o connectionOptions) error {
+func validateConnectionOptions(o ConnectionOptions) error {
 	u, e := url.Parse(o.URL)
 	if e != nil || u.Hostname() == "" || u.User != nil || o.Username == "" || o.Password == "" || o.RequestTimeout <= 0 {
 		return ErrInvalidConfig
@@ -38,7 +38,7 @@ func validateConnectionOptions(o connectionOptions) error {
 	return nil
 }
 
-func (id transferID) connect(c Config, o connectionOptions) (*nats.Conn, jetstream.JetStream, error) {
+func (id transferID) connect(c Config, o ConnectionOptions) (*nats.Conn, jetstream.JetStream, error) {
 	if err := validateConnectionOptions(o); err != nil {
 		return nil, nil, err
 	}

@@ -60,7 +60,7 @@ func TestTransferScopedPermissions(t *testing.T) {
 	transferStream(t, js, id)
 	connect := func(node string) jetstream.JetStream {
 		cfg.NodeID = node
-		o := connectionOptions{URL: s.ClientURL(), RequestTimeout: 2 * time.Second}
+		o := ConnectionOptions{URL: s.ClientURL(), RequestTimeout: 2 * time.Second}
 		o.Username, o.Password = node, "test-"+node
 		nc, client, err := id.connect(cfg, o)
 		if err != nil {
@@ -74,7 +74,13 @@ func TestTransferScopedPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.close()
-	if err := c.publishEnvelope(t.Context(), connect("owner"), id, []byte("opaque"), 1024); err != nil {
+	owner := connect("owner")
+	base := id
+	base.number, base.bootstrap = 0, true
+	if err := c.bindPublication(t.Context(), owner, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.publishEnvelope(t.Context(), owner, id, []byte("opaque"), 1024); err != nil {
 		t.Fatal(err)
 	}
 	reader := connect("replica")
@@ -175,14 +181,6 @@ func TestTransferRestartAndUncertainPublication(t *testing.T) {
 	stream := transferStream(t, js, id)
 	data := bytes.Repeat([]byte{0, 1, 0xff}, transferChunk)
 	frames := testFrames(t, id, data)
-	// Simulate a disconnected publisher after the first accepted fragment.
-	if _, err := js.Publish(ctx, id.subject(), frames[0]); err != nil {
-		t.Fatal(err)
-	}
-	const limit = 1 << 20
-	if pos, err := id.fetch(ctx, stream, 0, io.Discard, limit); !errors.Is(err, ErrSequenceGap) || pos != 0 {
-		t.Fatalf("partial delivery: %d %v", pos, err)
-	}
 	open := func() *controller {
 		c, err := openController(dir, testConfig().normalized())
 		if err != nil {
@@ -191,6 +189,19 @@ func TestTransferRestartAndUncertainPublication(t *testing.T) {
 		return c
 	}
 	c := open()
+	base := id
+	base.number, base.bootstrap = 0, true
+	if err := c.bindPublication(ctx, js, base); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a disconnected publisher after the first accepted fragment.
+	if _, err := js.Publish(ctx, id.subject(), frames[0]); err != nil {
+		t.Fatal(err)
+	}
+	const limit = 1 << 20
+	if pos, err := id.fetch(ctx, stream, 0, io.Discard, limit); !errors.Is(err, ErrSequenceGap) || pos != 0 {
+		t.Fatalf("partial delivery: %d %v", pos, err)
+	}
 	if err := c.publishEnvelope(ctx, js, id, []byte("conflict"), limit); !errors.Is(err, ErrStreamIdentity) {
 		t.Fatalf("conflicting prefix: %v", err)
 	}

@@ -49,7 +49,7 @@ func TestRuntimeRoutesNamespacesAndReadsAtSequence(t *testing.T) {
 	}
 }
 
-func TestRuntimeRejectsStandbysBeforeCreatingStorage(t *testing.T) {
+func TestRuntimeRejectsMissingBrokerBeforeCreatingStorage(t *testing.T) {
 	for _, node := range []string{"owner", "replica"} {
 		cfg := testConfig()
 		cfg.NodeID = node

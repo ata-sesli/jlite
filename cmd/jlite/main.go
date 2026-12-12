@@ -197,6 +197,9 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		o := jlite.DefaultNodeOptions()
+		o.Broker.URL = os.Getenv("JLITE_NATS_URL")
+		o.Broker.Username = os.Getenv("JLITE_NATS_USER")
+		o.Broker.Password = os.Getenv("JLITE_NATS_PASSWORD")
 		cfg, err := loadConfig(*config, *node)
 		if err != nil {
 			return err

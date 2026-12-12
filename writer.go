@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	zova "github.com/ata-sesli/zova/bindings/go"
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 var (
@@ -62,10 +62,14 @@ type queuedWrite struct {
 	reply   chan writeOutcome
 }
 
-// OpenWriter creates or reopens a local owner database with WAL/FULL durability.
+// OpenWriter creates or reopens a local owner database using Zova CWAL.
 // Its advisory lock coordinates jlite writers on Unix, not distributed owners
 // or programs bypassing jlite. It never changes persisted ownership.
 func OpenWriter(path, namespace string, cfg Config, options WriterOptions) (*Writer, error) {
+	return openWriter(path, namespace, cfg, options, false)
+}
+
+func openWriter(path, namespace string, cfg Config, options WriterOptions, managed bool) (*Writer, error) {
 	a, err := cfg.assignment(namespace)
 	if err != nil {
 		return nil, err
@@ -76,13 +80,22 @@ func OpenWriter(path, namespace string, cfg Config, options WriterOptions) (*Wri
 	if options.MaxPendingOperations <= 0 || options.MaxPendingBytes < cfg.Limits.MaxRequestBytes {
 		return nil, fmt.Errorf("%w: invalid writer capacities", ErrInvalidConfig)
 	}
-	if len(a.Replicas) != 0 {
+	if !managed && len(a.Replicas) != 0 {
 		return nil, ErrReplicationUnavailable
 	}
 	cfg = cfg.normalized()
 	db, lock, err := openWriterDB(path, namespace, cfg)
 	if err != nil {
 		return nil, err
+	}
+	if !managed {
+		status, err := db.ReplicationStatus()
+		if status.Enabled {
+			err = ErrReplicationUnavailable
+		}
+		if err != nil {
+			return nil, errors.Join(err, db.Close(), lock.Close())
+		}
 	}
 	w := &Writer{db: db, lock: lock, cfg: cfg, namespace: namespace, options: options,
 		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{})}
@@ -305,7 +318,11 @@ func (w *Writer) Get(r ReadRequest) (result ReadResult, err error) {
 	if err := w.available(); err != nil {
 		return result, err
 	}
-	s, err := prepareSQL(w.db, `SELECT s.sequence,r.value,r.key IS NOT NULL FROM jlite_state s LEFT JOIN jlite_records r ON r.key=? WHERE s.singleton=1`, r.Key)
+	return readRecord(w.db, r)
+}
+
+func readRecord(db *zova.DB, r ReadRequest) (result ReadResult, err error) {
+	s, err := prepareSQL(db, `SELECT s.sequence,r.value,r.key IS NOT NULL FROM jlite_state s LEFT JOIN jlite_records r ON r.key=? WHERE s.singleton=1`, r.Key)
 	if err != nil {
 		return result, err
 	}

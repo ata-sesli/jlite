@@ -218,8 +218,8 @@ func readWriterState(db *zova.DB) (state WriterState, err error) {
 	return state, nil
 }
 
-func findStoredWrite(db *zova.DB, namespace, id string) (stored StoredWrite, found bool, err error) {
-	s, err := prepareSQL(db, "SELECT fingerprint,sequence FROM jlite_requests WHERE request_id=?", id)
+func findStoredWrite(db *zova.DB, request WriteRequest) (stored StoredWrite, found bool, err error) {
+	s, err := prepareSQL(db, "SELECT fingerprint,sequence FROM jlite_requests WHERE request_id=?", request.requestKey())
 	if err != nil {
 		return stored, false, err
 	}
@@ -239,7 +239,7 @@ func findStoredWrite(db *zova.DB, namespace, id string) (stored StoredWrite, fou
 	if err != nil {
 		return stored, false, err
 	}
-	return StoredWrite{RequestID: id, Fingerprint: fingerprint, Result: WriteResult{Namespace: namespace, Sequence: uint64(seq)}}, true, nil
+	return StoredWrite{RequestID: request.RequestID, RequestEpoch: request.RequestEpoch, Fingerprint: fingerprint, Result: WriteResult{Namespace: request.Namespace, Sequence: uint64(seq)}}, true, nil
 }
 
 func syncDir(path string) error {

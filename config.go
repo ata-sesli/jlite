@@ -55,10 +55,12 @@ type Assignment struct {
 // NamespacePolicy selects behavior for one static placement. Zero values use
 // the prototype's guarantees. Never silently downgrade a requested guarantee.
 type NamespacePolicy struct {
-	Replication string `json:"replication"`
-	Read        string `json:"read"`
-	Write       string `json:"write"`
-	Recovery    string `json:"recovery"`
+	RequiredStandbys int    `json:"required_standbys,omitempty"`
+	TimeoutMS        int    `json:"timeout_ms,omitempty"`
+	Replication      string `json:"replication"`
+	Read             string `json:"read"`
+	Write            string `json:"write"`
+	Recovery         string `json:"recovery"`
 }
 
 func (p NamespacePolicy) normalized() NamespacePolicy {
@@ -79,11 +81,18 @@ func (p NamespacePolicy) normalized() NamespacePolicy {
 
 func (a Assignment) validatePolicy() error {
 	p := a.Policy.normalized()
-	if (p.Write == "replicated" || p.Write == "applied") && len(a.Replicas) == 0 {
-		return fmt.Errorf("%w: %q requires a standby for %q writes", ErrInvalidConfig, a.Namespace, p.Write)
+	remote := p.Write == "replicated" || p.Write == "applied"
+	if (p.Read == "at_least" || p.Write != "local") && len(a.Replicas) == 0 {
+		return fmt.Errorf("%w: %q needs a native replication history", ErrInvalidConfig, a.Namespace)
 	}
-	if p.Replication != "owner-standby" || (p.Read != "local" && p.Read != "owner") ||
-		p.Write != "local" || p.Recovery != "none" {
+	if remote && (p.RequiredStandbys < 1 || p.RequiredStandbys > len(a.Replicas)) || !remote && p.RequiredStandbys != 0 {
+		return fmt.Errorf("%w: invalid standby requirement for %q", ErrInvalidConfig, a.Namespace)
+	}
+	if p.TimeoutMS < 0 || p.TimeoutMS > 60000 || p.TimeoutMS > 0 && p.Write == "local" {
+		return fmt.Errorf("%w: invalid durability timeout for %q", ErrInvalidConfig, a.Namespace)
+	}
+	if p.Replication != "owner-standby" || (p.Read != "local" && p.Read != "owner" && p.Read != "at_least") ||
+		(!remote && p.Write != "local" && p.Write != "published") || p.Recovery != "none" {
 		return fmt.Errorf("%w: unsupported policy for %q: %+v", ErrInvalidConfig, a.Namespace, p)
 	}
 	return nil
@@ -185,6 +194,12 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	}
 	if a.Policy.Read == "owner" && c.NodeID != a.Owner {
 		return ErrNotOwner
+	}
+	if a.Policy.Read == "at_least" && r.CommitToken == "" {
+		return fmt.Errorf("%w: commit token required", ErrInvalidRequest)
+	}
+	if r.CommitToken != "" && len(a.Replicas) == 0 {
+		return ErrObsoleteHistory
 	}
 	return validateKey(r.Key, c.Limits)
 }

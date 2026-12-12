@@ -231,6 +231,9 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 		}
 	}
 	next.Cursor = cursor
+	if work.Reset || work.Bridge {
+		next.SkippedThrough = next.Cut
+	}
 	boot, err := id.envelopeStream(ctx, l.js)
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
 		// No fragments survived. Persist the new upload offset before recreating.
@@ -301,7 +304,7 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 
 	n.mu.Lock()
 	l.refreshRequested = false
-	n.status.BootstrapCut, n.status.Published = next.Cut, next.Cut
+	n.status.BootstrapCut = next.Cut
 	n.mu.Unlock()
 	return os.RemoveAll(tmp)
 }

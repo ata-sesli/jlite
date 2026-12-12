@@ -10,6 +10,7 @@ import (
 )
 
 var (
+	ErrNotStandby  = errors.New("local node is not a standby")
 	ErrNodeClosed  = errors.New("node is closed")
 	ErrNodeBlocked = errors.New("namespace is blocked")
 	ErrNotApplied  = errors.New("local state has not reached the requested sequence")
@@ -28,6 +29,9 @@ func DefaultNodeOptions() NodeOptions {
 
 // Ready describes the local database only.
 type NodeStatus struct {
+	RequestEpoch      uint64
+	Standbys          []StandbyProgress `json:",omitempty"`
+	SkippedThrough    uint64            `json:",omitempty"`
 	NodeID            string
 	Namespace         string
 	Role              string
@@ -84,7 +88,17 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 	if errors.Is(err, ErrWriterClosed) {
 		return WriteResult{}, ErrNodeClosed
 	}
-	return result, err
+	if err != nil || n.link == nil {
+		return result, err
+	}
+	p := n.link.policy
+	if p.Write != "local" {
+		if err = n.waitDurability(ctx, p, result.CommitToken); err != nil {
+			return result, err
+		}
+		result.Acknowledged = p.Write
+	}
+	return result, nil
 }
 
 func (n *Node) Get(r ReadRequest) (ReadResult, error) {
@@ -101,6 +115,19 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 		}
 		if err := n.link.cfg.ValidateRead(r); err != nil {
 			return result, err
+		}
+		if r.CommitToken != "" {
+			t, err := parseToken(r.CommitToken)
+			if err != nil {
+				return result, err
+			}
+			reached, err := n.link.standby.Wait(t, zova.StandbyApplied, 0)
+			if err != nil {
+				return result, tokenError(err)
+			}
+			if !reached {
+				return result, ErrNotApplied
+			}
 		}
 		result, err = readRecord(n.link.reader, r)
 	} else {
@@ -146,15 +173,18 @@ func (n *Node) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
 func (n *Node) Status() (NodeStatus, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.status.Closing {
-		return n.status, n.closeErr
+	s, err := n.status, n.closeErr
+	if !s.Closing {
+		s, err = n.snapshotLocked()
 	}
-	return n.snapshotLocked()
+	s.Standbys = append([]StandbyProgress(nil), s.Standbys...)
+	return s, err
 }
 
 func (n *Node) snapshotLocked() (NodeStatus, error) {
 	if n.writer == nil {
 		state, err := readWriterState(n.link.reader)
+		n.status.RequestEpoch = state.Sequence / RequestWindow
 		n.status.DatabaseID, n.status.LocalSequence = state.DatabaseID, state.Sequence
 		n.status.Ready = !n.status.Closing && err == nil
 		return n.status, err
@@ -169,6 +199,7 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 		st, err = w.db.ReplicationStatus()
 		s.RetainedBytes, s.CopyLagBytes = st.RetainedBytes, st.CopyLagBytes
 	}
+	s.RequestEpoch = state.Sequence / RequestWindow
 	s.DatabaseID, s.LocalSequence = state.DatabaseID, state.Sequence
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
 	s.Ready = !s.Closing && w.failed == nil && err == nil

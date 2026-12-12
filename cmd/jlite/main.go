@@ -37,12 +37,14 @@ func loadConfig(path, node string) (jlite.Config, error) {
 }
 
 type command struct {
-	Operation   string `json:"operation"`
-	Namespace   string `json:"namespace,omitempty"`
-	RequestID   string `json:"request_id,omitempty"`
-	Key         string `json:"key,omitempty"`
-	Value       string `json:"value,omitempty"`
-	MinSequence uint64 `json:"min_sequence,omitempty"`
+	CommitToken  string `json:"commit_token,omitempty"`
+	RequestEpoch uint64 `json:"request_epoch,omitempty"`
+	Operation    string `json:"operation"`
+	Namespace    string `json:"namespace,omitempty"`
+	RequestID    string `json:"request_id,omitempty"`
+	Key          string `json:"key,omitempty"`
+	Value        string `json:"value,omitempty"`
+	MinSequence  uint64 `json:"min_sequence,omitempty"`
 }
 type response struct {
 	Error  string             `json:"error,omitempty"`
@@ -83,19 +85,37 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	case "get":
 		var s jlite.ReadResult
 		wait, cancel := context.WithTimeout(ctx, readWait)
-		s, err = n.Read(wait, jlite.ReadRequest{Namespace: c.Namespace, Key: c.Key, MinSequence: c.MinSequence})
+		s, err = n.Read(wait, jlite.ReadRequest{Namespace: c.Namespace, Key: c.Key, MinSequence: c.MinSequence, CommitToken: c.CommitToken})
 		cancel()
 		r.Read = &s
+	case "wait-received", "wait-applied":
+		wait, cancel := context.WithTimeout(ctx, readWait)
+		defer cancel()
+		if c.Operation == "wait-received" {
+			err = n.WaitReceived(wait, c.Namespace, c.CommitToken)
+		} else {
+			err = n.WaitApplied(wait, c.Namespace, c.CommitToken)
+		}
+		if err == nil {
+			var s jlite.NodeStatus
+			s, err = n.Status(c.Namespace)
+			r.Status = &s
+		}
 	case "put", "delete":
 		var s jlite.WriteResult
 		value := []byte(c.Value)
-		s, err = n.Write(ctx, jlite.WriteRequest{Namespace: c.Namespace, RequestID: c.RequestID, Mutations: []jlite.Mutation{{Operation: jlite.Operation(c.Operation), Key: c.Key, Value: value}}})
-		r.Write = &s
+		s, err = n.Write(ctx, jlite.WriteRequest{Namespace: c.Namespace, RequestID: c.RequestID, RequestEpoch: c.RequestEpoch, Mutations: []jlite.Mutation{{Operation: jlite.Operation(c.Operation), Key: c.Key, Value: value}}})
+		if s.Sequence > 0 {
+			r.Write = &s
+		}
 	default:
 		err = errors.New("unsupported command")
 	}
 	if err != nil {
-		return response{Error: err.Error()}
+		if r.Write == nil {
+			return response{Error: err.Error()}
+		}
+		r.Error = err.Error()
 	}
 	return r
 }
@@ -153,6 +173,9 @@ func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
 			if err != nil {
 				reply.Error = "invalid command JSON"
 			} else {
+				if c.Operation == "put" || c.Operation == "delete" {
+					_ = conn.SetDeadline(time.Now().Add(65 * time.Second))
+				}
 				reply = applyCommand(ctx, n, c)
 			}
 			_ = json.NewEncoder(conn).Encode(reply)
@@ -166,7 +189,11 @@ func requestSocket(path string, c command) (response, error) {
 		return response{}, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+	timeout := 6 * time.Second
+	if c.Operation == "put" || c.Operation == "delete" {
+		timeout = 66 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if err := json.NewEncoder(conn).Encode(c); err != nil {
 		return response{}, err
 	}
@@ -188,6 +215,8 @@ func run(ctx context.Context, args []string) error {
 	node := f.String("node", "", "local node identity (demo: owner)")
 	config := f.String("config", "", "cluster configuration file; the built-in demo when empty")
 	namespace := f.String("namespace", "", "ctl: target namespace; optional when the node hosts one")
+	token := f.String("token", "", "ctl: minimum native commit token for get")
+	epoch := f.Uint64("request-epoch", 0, "ctl: request epoch for put and delete")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -218,12 +247,20 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|status|retry-open|get key [min-sequence]|put request-id key value|delete request-id key")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|status|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
 		}
-		c := command{Operation: a[0], Namespace: *namespace}
+		c := command{Operation: a[0], Namespace: *namespace, CommitToken: *token, RequestEpoch: *epoch}
+		if *token != "" && a[0] != "get" {
+			return errors.New("--token requires get")
+		}
+		if *epoch != 0 && a[0] != "put" && a[0] != "delete" {
+			return errors.New("--request-epoch requires put or delete")
+		}
 		switch {
 		case a[0] == "namespaces" && len(a) == 1:
 		case (a[0] == "status" || a[0] == "retry-open") && len(a) == 1:
+		case (a[0] == "wait-received" || a[0] == "wait-applied") && len(a) == 2:
+			c.CommitToken = a[1]
 		case a[0] == "get" && len(a) == 2:
 			c.Key = a[1]
 		case a[0] == "get" && len(a) == 3:

@@ -56,9 +56,10 @@ func (m Mutation) validate(l Limits) error {
 // all on the local owner. RequestID is scoped to Namespace and
 // must be reused unchanged when retrying the same write.
 type WriteRequest struct {
-	RequestID string     `json:"request_id"`
-	Namespace string     `json:"namespace"`
-	Mutations []Mutation `json:"mutations"`
+	RequestEpoch uint64     `json:"request_epoch,omitempty"`
+	RequestID    string     `json:"request_id"`
+	Namespace    string     `json:"namespace"`
+	Mutations    []Mutation `json:"mutations"`
 }
 
 // Validate checks request shape and configured record limits. The number of
@@ -100,19 +101,22 @@ func (r WriteRequest) normalized() WriteRequest {
 	return r
 }
 
-// WriteResult describes a locally committed write, not publication or replica
-// application. Return it only after the owner commits data and request metadata.
+// A nonzero Sequence confirms local commit even if a later durability wait
+// fails. CommitToken is a URL-safe, unpadded base64 native Zova token.
 type WriteResult struct {
-	Namespace string
-	Sequence  uint64
+	CommitToken  string `json:",omitempty"`
+	Acknowledged string
+	Namespace    string
+	Sequence     uint64
 }
 
 // StoredWrite is the durable retry metadata committed with a write's data.
 // Writer persists this metadata atomically with the records.
 type StoredWrite struct {
-	RequestID   string
-	Fingerprint string
-	Result      WriteResult
+	RequestEpoch uint64
+	RequestID    string
+	Fingerprint  string
+	Result       WriteResult
 }
 
 // Fingerprint hashes a canonical structured payload, excluding RequestID.
@@ -135,7 +139,7 @@ func (r WriteRequest) Fingerprint(l Limits) (string, error) {
 }
 
 // RetryResult returns the prior locally applied result for an identical retry.
-// Callers must load StoredWrite by namespace and request ID from durable storage.
+// Callers load StoredWrite by namespace, request epoch and request ID.
 func RetryResult(r WriteRequest, stored StoredWrite, l Limits) (WriteResult, error) {
 	fingerprint, err := r.Fingerprint(l)
 	if err != nil {
@@ -144,7 +148,7 @@ func RetryResult(r WriteRequest, stored StoredWrite, l Limits) (WriteResult, err
 	if stored.Result.Sequence == 0 || stored.Result.Sequence > maxSequence {
 		return WriteResult{}, fmt.Errorf("%w: invalid stored result position", ErrInvalidRequest)
 	}
-	if r.RequestID != stored.RequestID || r.Namespace != stored.Result.Namespace || fingerprint != stored.Fingerprint {
+	if r.RequestEpoch != stored.RequestEpoch || r.RequestID != stored.RequestID || r.Namespace != stored.Result.Namespace || fingerprint != stored.Fingerprint {
 		return WriteResult{}, ErrRequestConflict
 	}
 	return stored.Result, nil
@@ -160,6 +164,7 @@ func normalizedValue(value []byte) []byte {
 // ReadRequest addresses a local keyed record. MinSequence, when nonzero, is the
 // lowest applied position the read may be served from, typically a WriteResult's.
 type ReadRequest struct {
+	CommitToken string
 	Namespace   string
 	Key         string
 	MinSequence uint64

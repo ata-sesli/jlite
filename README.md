@@ -1,12 +1,13 @@
 # JLite
 
 JLite is a programmable distributed storage orchestration layer for Zova.
-The fixed stack is Go, Zova, and NATS JetStream. The first planned distribution
+The fixed stack is Go, Zova, and NATS JetStream. The first distribution
 strategy is owner–standby. See the [implementation plan](IMPLEMENTATION_PLAN.md).
 
 **Experimental Zova 2.0 integration.** A static owner can serve local writes
 and replicate asynchronously to read-only standbys through JetStream.
-A successful write confirms only the local commit. Standby reads can lag.
+Writes default to local commit. Each namespace can require publication, standby
+receipt or standby application. Standby reads can lag unless given a token.
 There is no promotion, fencing, failover, or distributed transaction support.
 
 Use a fresh data directory. The controller rejects older protocol versions,
@@ -130,6 +131,82 @@ sequence as the last argument to wait for local application on the standby.
 .local/jlite ctl --socket .local/b.sock status
 ```
 
+### Consistency and acknowledgement policies
+
+Set `policy` on each namespace. For example, these two assignments can share
+one runtime and controller.
+
+```json
+{
+  "nodes": ["a", "b"],
+  "namespaces": [
+    {"namespace": "orders", "owner": "a", "replicas": ["b"],
+     "policy": {"read": "at_least", "write": "applied", "required_standbys": 1, "timeout_ms": 3000}},
+    {"namespace": "events", "owner": "a", "replicas": ["b"],
+     "policy": {"read": "local", "write": "published"}}
+  ]
+}
+```
+
+| Write policy | When JLite returns success |
+|---|---|
+| `local` (default) | The owner committed the transaction. |
+| `published` | The owner confirmed the complete envelope in its file-backed JetStream stream and recorded publication progress. |
+| `replicated` | The requested number of assigned standbys reported native receipt through the commit token. |
+| `applied` | The requested number reported application through the token. |
+
+For `replicated` and `applied`, set `required_standbys` to a positive count
+within the static replica list. Any distinct assigned standbys can satisfy it.
+An offline node never lowers that count. All nonlocal policies require a
+replicated namespace. Their wait starts after commit and defaults to 3 seconds.
+Set `timeout_ms` to 1–60000 to override it. A shorter client deadline wins.
+
+Read mode `local` serves the local snapshot. `owner` requires the caller to
+contact the assigned owner. Either accepts an optional minimum token. Mode
+`at_least` requires a token on every read and a replicated namespace. The Go
+API exposes `WriteResult.CommitToken`, `ReadRequest.CommitToken`, and
+`Runtime.WaitReceived` / `Runtime.WaitApplied` on standbys. A token is an opaque
+base64url string from a write to the same namespace and history. Receipt alone
+does not make the data readable. `Get` checks immediately and `Read` waits
+until both the token and any minimum application sequence are satisfied.
+
+Use the `write.CommitToken` from the first command as `TOKEN` in the others.
+
+```sh
+.local/jlite ctl --socket .local/a.sock --namespace orders put order-1 key value
+.local/jlite ctl --socket .local/b.sock --namespace orders wait-received "$TOKEN"
+.local/jlite ctl --socket .local/b.sock --namespace orders wait-applied "$TOKEN"
+.local/jlite ctl --socket .local/b.sock --namespace orders --token "$TOKEN" get key
+```
+
+The CLI waits up to 3 seconds for reads and standby waits. A different or
+retired history returns `ErrObsoleteHistory`. Owner status includes per-node
+`Standbys` reports. `SkippedThrough` marks a bootstrap boundary below which
+publication of individual envelopes cannot be inferred.
+
+### Retrying writes
+
+A nonzero `WriteResult.Sequence` confirms a local commit even when the call
+also returns an error. The CLI preserves the write result in its error response
+and exits unsuccessfully. On `ErrDurabilityTimeout`, `Acknowledged` remains
+`local` and a remote outcome can still arrive. `ErrTokenUnavailable` means
+token retrieval failed after commit. Retry the same operation to recover the
+original sequence and a potentially later token covering that commit. A
+bootstrap that skipped an envelope cannot satisfy its `published` wait.
+
+Each namespace retains the last 65,536 request results independently of
+bootstrap and stream retention. Use the owner's status field `RequestEpoch`
+for **new** requests (`--request-epoch` on the CLI, initially 0). It advances
+every 65,536 accepted writes. Keep the original epoch on every retry, even
+across restarts. A retained retry returns the original sequence. An expired or
+future identity returns `ErrRequestEpoch`. Changing the epoch creates a new
+identity and can execute the operation again.
+
+These modes are experimental. JetStream confirmation depends on broker storage,
+sync and replication settings. Standby evidence assumes trusted node credentials,
+correct ACLs and static membership. The tests do not qualify power-loss survival,
+automatic promotion or stable Zova 2.0 guarantees.
+
 ### Broker permissions
 
 Use separate authenticated principals. JLite relies on broker ACLs to bind an
@@ -148,8 +225,8 @@ JLite does not install ACLs.
 
 ### Recovery and retention
 
-The owner records native received and applied positions separately. Acknowledgements
-release retention resources only. Writes still complete at local commit.
+The owner records native received and applied positions separately. Reports
+drive retention and the configured standby acknowledgement policy.
 A namespace supports up to 30 standbys, leaving two native registrations for
 overlapping bootstrap exports.
 
@@ -188,9 +265,8 @@ Owner status includes `CopyLagBytes` and `RetainedBytes`.
 
 - A write commits its ordered mutations, sequence, and retry metadata in one
   transaction. Cancellation after admission can leave the outcome unknown.
-- Retry with the same namespace, request ID, and payload to recover the result.
-  Reusing an ID with a different payload fails. Retry metadata currently grows
-  with the number of distinct request IDs.
+- Retry with the original namespace, request epoch, ID and payload. A
+  conflicting payload fails within the retry window.
 - Admission bounds pending operations and bytes. The writer batches requests
   up to the configured operation, byte, and time limits.
 - A minimum sequence on a read waits for local progress. Status reports local

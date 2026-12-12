@@ -35,6 +35,7 @@ func DefaultWriterOptions() WriterOptions {
 // Writer owns one namespace database, its admission queue and batch worker.
 // All transaction calls and local reads are serialized on this handle.
 type Writer struct {
+	managed      bool
 	mu           sync.Mutex
 	db           *zova.DB
 	lock         *os.File
@@ -97,7 +98,10 @@ func openWriter(path, namespace string, cfg Config, options WriterOptions, manag
 			return nil, errors.Join(err, db.Close(), lock.Close())
 		}
 	}
-	w := &Writer{db: db, lock: lock, cfg: cfg, namespace: namespace, options: options,
+	if err = db.Exec("CREATE INDEX IF NOT EXISTS jlite_requests_sequence ON jlite_requests(sequence)"); err != nil {
+		return nil, errors.Join(err, db.Close(), lock.Close())
+	}
+	w := &Writer{managed: managed, db: db, lock: lock, cfg: cfg, namespace: namespace, options: options,
 		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{})}
 	go w.run()
 	return w, nil
@@ -256,27 +260,29 @@ func (w *Writer) applyBatch(batch []*queuedWrite) []writeOutcome {
 	if err == nil {
 		err = w.db.Commit()
 	}
-	if err != nil {
-		if w.failed == nil {
-			var rollback error
-			if began {
-				rollback = w.db.Rollback()
-			}
-			// CWAL can refuse the first mutation after BEGIN succeeds.
-			// Only a cleanly aborted batch is safe to retry on this handle.
-			var ze *zova.Error
-			if rollback == nil && errors.As(err, &ze) && ze.Status == zova.StatusReplicationBackpressure {
-				for i := range outcomes {
-					outcomes[i] = writeOutcome{err: err}
-				}
-				return outcomes
-			}
-			err = errors.Join(err, rollback)
-			w.failed = err
+	if err == nil {
+		w.finishCommit(outcomes)
+		return outcomes
+	}
+	if w.failed == nil {
+		var rollback error
+		if began {
+			rollback = w.db.Rollback()
 		}
-		for i := range outcomes {
-			outcomes[i] = writeOutcome{err: errors.Join(ErrWriterFailed, err)}
+		// CWAL can refuse the first mutation after BEGIN succeeds.
+		// Only a cleanly aborted batch is safe to retry on this handle.
+		var ze *zova.Error
+		if rollback == nil && errors.As(err, &ze) && ze.Status == zova.StatusReplicationBackpressure {
+			for i := range outcomes {
+				outcomes[i] = writeOutcome{err: err}
+			}
+			return outcomes
 		}
+		err = errors.Join(err, rollback)
+		w.failed = err
+	}
+	for i := range outcomes {
+		outcomes[i] = writeOutcome{err: errors.Join(ErrWriterFailed, err)}
 	}
 	return outcomes
 }
@@ -286,14 +292,19 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 	if err != nil {
 		return err
 	}
+	initial := state.Sequence
 	for i, q := range batch {
 		r := q.request
-		stored, found, err := findStoredWrite(w.db, w.namespace, r.RequestID)
+		stored, found, err := findStoredWrite(w.db, r)
 		if err != nil {
 			return err
 		}
 		if found {
 			outcomes[i].result, outcomes[i].err = RetryResult(r, stored, w.cfg.Limits)
+			continue
+		}
+		if r.RequestEpoch != state.Sequence/RequestWindow {
+			outcomes[i].err = ErrRequestEpoch
 			continue
 		}
 		if state.Sequence == maxSequence {
@@ -310,11 +321,19 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 			return err
 		}
 		seq := int64(state.Sequence + 1)
-		if err := executeSQL(w.db, "INSERT INTO jlite_requests VALUES(?,?,?)", r.RequestID, fingerprint, seq); err != nil {
+		if err := executeSQL(w.db, "INSERT INTO jlite_requests VALUES(?,?,?)", r.requestKey(), fingerprint, seq); err != nil {
 			return err
 		}
 		state.Sequence++
 		outcomes[i].result = WriteResult{Namespace: w.namespace, Sequence: state.Sequence}
+	}
+	if initial == state.Sequence {
+		return nil
+	}
+	if state.Sequence > RequestWindow {
+		if err := executeSQL(w.db, "DELETE FROM jlite_requests WHERE sequence<=?", int64(state.Sequence-RequestWindow)); err != nil {
+			return err
+		}
 	}
 	return executeSQL(w.db, "UPDATE jlite_state SET sequence=? WHERE singleton=1", int64(state.Sequence))
 }
@@ -331,6 +350,26 @@ func (w *Writer) Get(r ReadRequest) (result ReadResult, err error) {
 	defer w.mu.Unlock()
 	if err := w.available(); err != nil {
 		return result, err
+	}
+	if r.CommitToken != "" {
+		target, err := decodeToken(r.CommitToken)
+		if err != nil {
+			return result, err
+		}
+		token, err := w.db.CommitToken()
+		if err != nil {
+			return result, tokenError(err)
+		}
+		pos, err := token.Position()
+		if err != nil {
+			return result, err
+		}
+		if pos.HistoryID != target.HistoryID {
+			return result, ErrObsoleteHistory
+		}
+		if pos.K < target.K {
+			return result, ErrNotApplied
+		}
 	}
 	return readRecord(w.db, r)
 }

@@ -27,7 +27,7 @@ func TestNamespacePolicies(t *testing.T) {
 		t.Fatalf("defaults: %+v", got)
 	}
 	for _, p := range []NamespacePolicy{
-		{Replication: "unknown"}, {Read: "at_least"}, {Write: "replicated"}, {Recovery: "unknown"},
+		{Replication: "unknown"}, {Read: "unknown"}, {Write: "replicated"}, {Recovery: "unknown"},
 	} {
 		cfg.Namespaces[0].Policy = p
 		if !errors.Is(cfg.Validate(), ErrInvalidConfig) {

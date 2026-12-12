@@ -42,7 +42,7 @@ func TestReplicatedService(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	config := []byte(`{"nodes":["a","b"],"namespaces":[{"namespace":"test","owner":"a","replicas":["b"]}]}`)
+	config := []byte(`{"nodes":["a","b"],"namespaces":[{"namespace":"test","owner":"a","replicas":["b"],"policy":{"read":"at_least","write":"applied","required_standbys":1}}]}`)
 	if err := os.WriteFile(filepath.Join(dir, "cluster.json"), config, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -77,12 +77,27 @@ func TestReplicatedService(t *testing.T) {
 		return ""
 	}
 	owner := start("a", "owner-test")
+	// Timeout reports local success through the same socket response.
+	first, err := requestSocket(owner, command{Operation: "put", Key: "hello", RequestID: "one", Value: "world"})
+	if err != nil || first.Error == "" || first.Write == nil || first.Write.Sequence != 1 || first.Write.CommitToken == "" || first.Write.Acknowledged != "local" {
+		t.Fatalf("timeout: %+v %v", first, err)
+	}
 	standby := start("b", "reader-test")
 	res, err := requestSocket(owner, command{Operation: "put", Key: "hello", RequestID: "one", Value: "world"})
 	if err != nil || res.Write == nil {
 		t.Fatalf("owner write: %+v %v", res, err)
 	}
-	res, err = requestSocket(standby, command{Operation: "get", Key: "hello", MinSequence: res.Write.Sequence})
+	if res.Error != "" || res.Write.Sequence != first.Write.Sequence || res.Write.CommitToken == "" || res.Write.Acknowledged != "applied" {
+		t.Fatalf("missing proof: %+v", res.Write)
+	}
+	token := res.Write.CommitToken
+	for _, op := range []string{"wait-received", "wait-applied"} {
+		reply, err := requestSocket(standby, command{Operation: op, CommitToken: token})
+		if err != nil || reply.Error != "" || reply.Status == nil {
+			t.Fatalf("%s: %+v %v", op, reply, err)
+		}
+	}
+	res, err = requestSocket(standby, command{Operation: "get", Key: "hello", CommitToken: token})
 	if err != nil || res.Read == nil || string(res.Read.Value) != "world" {
 		t.Fatalf("standby read: %+v %v", res, err)
 	}

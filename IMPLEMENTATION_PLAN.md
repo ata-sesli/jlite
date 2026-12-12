@@ -8,7 +8,7 @@
 
 The approved scope covers one concrete strategy, owner–standby. Keep **v0.4** as the first major engineering checkpoint. Implement the existing phases without adding strategies, speculative abstractions, or features.
 
-**Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The experimental runtime uses the [Zova Gate A revision](https://github.com/ata-sesli/zova/issues/369) for local namespaces and static owner–standby operation. It transfers a native bootstrap and opaque envelopes through authenticated JetStream. Controller Zova stores the history binding and transfer checkpoints. Reads on standbys see applied data. Writes confirm local commit only. The Phase 4 experiment adds native acknowledgements, bounded history, online bootstrap refresh and automatic recovery of expired standbys. Request IDs remain retained. Stable qualification and distributed correctness gates remain open.
+**Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The experimental runtime uses the [Zova Gate A revision](https://github.com/ata-sesli/zova/issues/369) for local namespaces and static owner–standby operation. It transfers a native bootstrap and opaque envelopes through authenticated JetStream. Controller Zova stores the history binding and transfer checkpoints. Reads on standbys see applied data. Writes default to local commit. The Phase 4 experiment adds native acknowledgements, bounded history, online bootstrap refresh and automatic recovery of expired standbys. Phase 5 adds experimental per-namespace acknowledgements, token reads and a bounded retry window. Stable qualification and distributed correctness gates remain open.
 
 Use fresh development storage. The runtime rejects incompatible controller and namespace formats and provides no in-place upgrade. Bootstrap existing compatible state from a consistent export. There is no historical JLite log to replay. The experimental integration does not qualify the stable-release milestones.
 
@@ -402,6 +402,19 @@ sequenceDiagram
     R->>R: Wait for applied position
     R-->>C: Current record
 ```
+
+**Gate A implementation status.** The experimental runtime implements these policies for static assignments. A replicated namespace returns a native covering token after commit. A supplied token constrains reads to its history. The controller counts reports from distinct assigned standbys. Request epochs prevent replay after the 65,536-result retention window expires. See the [runtime guide](README.md#consistency-and-acknowledgement-policies).
+
+| Experimental evidence | Test |
+|---|---|
+| Local outcome survives a token retrieval error and retry | `TestConsistencyTokenFailureAfterCommit` |
+| Publication waits for the broker, then a fresh standby reads with the owner offline | `TestConsistencyPublishedBrokerOutage` |
+| Native receipt precedes visibility and survives standby reopen | `TestConsistencyReceiptBeforeApply` |
+| Application, mixed namespace policies, obsolete history and timeout recovery | `TestConsistencyMixedPolicies`, `TestReplicatedService` |
+| One standby cannot satisfy a two-standby requirement | `TestConsistencyRequiredStandbys` |
+| Expired identities fail after pruning and restart | `TestConsistencyRetryWindow` |
+
+These development checks leave the following stable qualification checklist open. Production durability still requires validating the completed Zova release and the deployment's broker and storage failure model.
 
 - [ ] Return native commit tokens from successful writes.
 - [ ] Support token-aware replica reads.

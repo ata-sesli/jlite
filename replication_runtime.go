@@ -23,6 +23,7 @@ const (
 // One static history per namespace. The bootstrap stream advertises the exact
 // export and envelope stream incarnation. Only the owner may provision it.
 type replicationBinding struct {
+	SkippedThrough                               uint64 `json:",omitempty"`
 	Start, Cursor                                uint64
 	Alternate                                    bool
 	Namespace, Owner, Database, History, Created string
@@ -35,6 +36,7 @@ type localBinding struct {
 }
 
 type replicationLink struct {
+	policy           NamespacePolicy
 	refreshRequested bool
 	set              string
 	refresh          *refreshWork
@@ -145,7 +147,7 @@ func (l *replicationLink) save() error {
 
 func (r *Runtime) openReplicated(path string, a Assignment) (*Node, error) {
 	l := &replicationLink{
-		refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
+		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: r.cfg, broker: r.options.Broker, ctl: r.controller,
 		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: OwnershipEpoch, bootstrap: true},
 		done: make(chan struct{}), changed: make(chan struct{}),
@@ -181,6 +183,7 @@ func (r *Runtime) openReplicated(path string, a Assignment) (*Node, error) {
 			}
 		}
 		n.status.Published = l.number
+		n.status.SkippedThrough = l.binding.SkippedThrough
 	} else {
 		err = l.openStandby(ctx, path, found)
 		if err == nil {
@@ -270,7 +273,7 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 		if stream.CachedInfo().State.LastSeq != 0 {
 			return ErrStreamIdentity
 		}
-		l.binding = replicationBinding{Namespace: w.namespace, Owner: w.cfg.NodeID, Database: state.DatabaseID, History: cut.HistoryID, Cut: cut.K, Created: stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)}
+		l.binding = replicationBinding{Namespace: w.namespace, Owner: w.cfg.NodeID, Database: state.DatabaseID, History: cut.HistoryID, Cut: cut.K, SkippedThrough: cut.K, Created: stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)}
 		if err = syncDir(tmp); err != nil {
 			return err
 		}
@@ -565,7 +568,12 @@ func (n *Node) replicate(ctx context.Context) {
 			if n.writer != nil {
 				more, err = n.maintainSource(step)
 				if err == nil {
+					// Publication does not depend on a responding standby.
+					if l.policy.Write == "published" {
+						n.observeProgress()
+					}
 					err = l.collect(step, n.writer)
+					n.observeProgress()
 				}
 			} else {
 				more, err = n.applyNext(step)
@@ -638,9 +646,6 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	l.number = id.number
-	n.mu.Lock()
-	n.status.Published = l.number
-	n.mu.Unlock()
 	return pos.K > l.number, nil
 }
 
@@ -686,8 +691,19 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	n.status.Received = id.number
+	close(l.changed)
+	l.changed = make(chan struct{})
+	n.mu.Unlock()
+	// Report native receipt independently of application. A failed report
+	// must not stop application or the later cumulative report.
+	if l.policy.Write == "replicated" {
+		reportCtx, cancel := context.WithTimeout(ctx, l.broker.RequestTimeout)
+		_ = l.report(reportCtx)
+		cancel()
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if _, err = l.standby.Apply(0); err != nil {
 		return false, err
 	}

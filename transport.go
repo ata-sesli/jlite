@@ -1,6 +1,8 @@
 package jlite
 
 import (
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -10,9 +12,22 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-func validateConnectionOptions(o PublisherOptions) error {
+type SubjectPermissions struct {
+	Publish, Subscribe []string
+	InboxPrefix        string
+}
+
+type connectionOptions struct {
+	URL, Username, Password string
+	RequestTimeout          time.Duration
+	TLSConfig               *tls.Config
+}
+
+var ErrTransferAuth = errors.New("transfer requires authenticated NATS")
+
+func validateConnectionOptions(o connectionOptions) error {
 	u, e := url.Parse(o.URL)
-	if e != nil || u.Hostname() == "" || u.User != nil || o.Username == "" || o.Password == "" || o.MaxStreamBytes <= 0 || o.SnapshotBytes <= 0 || o.MaxSnapshotBytes <= 0 || o.Replicas < 1 || o.Replicas > 5 || o.DuplicateWindow < 100*time.Millisecond || o.RequestTimeout <= 0 {
+	if e != nil || u.Hostname() == "" || u.User != nil || o.Username == "" || o.Password == "" || o.RequestTimeout <= 0 {
 		return ErrInvalidConfig
 	}
 	ip := net.ParseIP(u.Hostname())
@@ -23,11 +38,11 @@ func validateConnectionOptions(o PublisherOptions) error {
 	return nil
 }
 
-func connectNamespace(c Config, namespace string, o PublisherOptions) (*nats.Conn, jetstream.JetStream, error) {
+func (id transferID) connect(c Config, o connectionOptions) (*nats.Conn, jetstream.JetStream, error) {
 	if err := validateConnectionOptions(o); err != nil {
 		return nil, nil, err
 	}
-	permissions, err := PermissionsFor(c, namespace)
+	permissions, err := id.permissions(c)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -41,9 +56,9 @@ func connectNamespace(c Config, namespace string, o PublisherOptions) (*nats.Con
 	}
 	if !nc.AuthRequired() {
 		nc.Close()
-		return nil, nil, ErrPublisherAuth
+		return nil, nil, ErrTransferAuth
 	}
-	js, err := jetstream.New(nc, jetstream.WithPublishAsyncMaxPending(publicationWindow(c.Limits)))
+	js, err := jetstream.New(nc)
 	if err != nil {
 		nc.Close()
 		return nil, nil, err

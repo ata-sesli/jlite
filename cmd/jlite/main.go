@@ -1,5 +1,4 @@
-// jlite runs a broker, a node hosting its assigned namespaces, or the local
-// control client. Without --config it uses the built-in three-node demo.
+// jlite serves local namespaces over a Unix control socket.
 package main
 
 import (
@@ -14,12 +13,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/nats-io/nats-server/v2/server"
 	"jlite"
 )
 
@@ -27,7 +24,7 @@ const demoNamespace = "project:alpha"
 const defaultSocket = "/run/jlite/control.sock"
 
 func demoConfig(node string) jlite.Config {
-	return jlite.Config{NodeID: node, Nodes: []string{"owner", "replica", "other"}, Namespaces: []jlite.Assignment{{Namespace: demoNamespace, Owner: "owner", Replicas: []string{"replica", "other"}}}, Limits: jlite.DefaultLimits()}
+	return jlite.Config{NodeID: node, Nodes: []string{"owner"}, Namespaces: []jlite.Assignment{{Namespace: demoNamespace, Owner: "owner"}}, Limits: jlite.DefaultLimits()}
 }
 
 // loadConfig returns the cluster file's assignments, or the demo's when path is empty.
@@ -37,50 +34,6 @@ func loadConfig(path, node string) (jlite.Config, error) {
 		return c, c.Validate()
 	}
 	return jlite.LoadConfig(path, node)
-}
-
-// passwordVariable names a node's broker password: "node-1" reads NODE_1_PASSWORD.
-func passwordVariable(node string) string {
-	name := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
-			return r
-		}
-		return '_'
-	}, node)
-	return strings.ToUpper(name) + "_PASSWORD"
-}
-
-func brokerPasswords(nodes []string) (map[string]string, error) {
-	passwords, variables := map[string]string{}, map[string]string{}
-	for _, node := range nodes {
-		variable := passwordVariable(node)
-		if other, ok := variables[variable]; ok {
-			return nil, fmt.Errorf("nodes %s and %s share password variable %s", other, node, variable)
-		}
-		variables[variable], passwords[node] = node, os.Getenv(variable)
-	}
-	return passwords, nil
-}
-
-func brokerOptions(data string, cfg jlite.Config, passwords map[string]string) (*server.Options, error) {
-	o := &server.Options{}
-	if err := o.ProcessConfigString("jetstream { sync_interval: always }"); err != nil {
-		return nil, err
-	}
-	o.Host, o.Port = "127.0.0.1", 4222
-	o.JetStream, o.StoreDir, o.NoSigs = true, data, true
-	for _, node := range cfg.Nodes {
-		if passwords[node] == "" {
-			return nil, fmt.Errorf("missing %s broker password", node)
-		}
-		cfg.NodeID = node
-		p, err := jlite.NodePermissions(cfg)
-		if err != nil {
-			return nil, err
-		}
-		o.Users = append(o.Users, &server.User{Username: node, Password: passwords[node], Permissions: &server.Permissions{Publish: &server.SubjectPermission{Allow: p.Publish}, Subscribe: &server.SubjectPermission{Allow: p.Subscribe}}})
-	}
-	return o, nil
 }
 
 type command struct {
@@ -118,7 +71,12 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	}
 	var err error
 	switch c.Operation {
-	case "status":
+	case "status", "retry-open":
+		if c.Operation == "retry-open" {
+			if err := n.RetryOpen(c.Namespace); err != nil {
+				return response{Error: err.Error()}
+			}
+		}
 		var s jlite.NodeStatus
 		s, err = n.Status(c.Namespace)
 		r.Status = &s
@@ -131,7 +89,7 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	case "put", "delete":
 		var s jlite.WriteResult
 		value := []byte(c.Value)
-		s, err = n.Write(ctx, jlite.WriteRequest{Namespace: c.Namespace, RequestID: c.RequestID, Operation: jlite.Operation(c.Operation), Key: c.Key, Value: value})
+		s, err = n.Write(ctx, jlite.WriteRequest{Namespace: c.Namespace, RequestID: c.RequestID, Mutations: []jlite.Mutation{{Operation: jlite.Operation(c.Operation), Key: c.Key, Value: value}}})
 		r.Write = &s
 	default:
 		err = errors.New("unsupported command")
@@ -181,7 +139,7 @@ func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
 			cancel := context.AfterFunc(ctx, func() { conn.Close() })
 			defer cancel()
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			decoder := json.NewDecoder(io.LimitReader(conn, int64(2*jlite.DefaultLimits().MaxChangeBytes+1)))
+			decoder := json.NewDecoder(io.LimitReader(conn, int64(2*jlite.DefaultLimits().MaxRequestBytes+1)))
 			decoder.DisallowUnknownFields()
 			var c command
 			err := decoder.Decode(&c)
@@ -222,57 +180,23 @@ func requestSocket(path string, c command) (response, error) {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: jlite broker|serve|ctl")
+		return errors.New("usage: jlite serve|ctl")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	data := f.String("data", "/data", "persistent database/broker directory")
+	data := f.String("data", "/data", "persistent database directory")
 	socket := f.String("socket", defaultSocket, "local Unix control socket")
-	node := f.String("node", "", "local node identity (demo: owner, replica, other)")
+	node := f.String("node", "", "local node identity (demo: owner)")
 	config := f.String("config", "", "cluster configuration file; the built-in demo when empty")
 	namespace := f.String("namespace", "", "ctl: target namespace; optional when the node hosts one")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
 	switch args[0] {
-	case "broker":
-		cfg := demoConfig("owner")
-		if *config != "" {
-			// The broker is not a node; brokerOptions validates each node's view.
-			var err error
-			if cfg, err = jlite.LoadConfig(*config, ""); err != nil {
-				return err
-			}
-		}
-		passwords, err := brokerPasswords(cfg.Nodes)
-		if err != nil {
-			return err
-		}
-		o, err := brokerOptions(*data, cfg, passwords)
-		if err != nil {
-			return err
-		}
-		s, err := server.NewServer(o)
-		if err != nil {
-			return err
-		}
-		s.Start()
-		defer func() { s.Shutdown(); s.WaitForShutdown() }()
-		if !s.ReadyForConnections(5 * time.Second) {
-			return errors.New("broker not ready")
-		}
-		fmt.Fprintln(os.Stderr, "broker ready: authenticated loopback, file storage, sync_interval=always, one server")
-		<-ctx.Done()
-		return nil
 	case "serve":
 		if err := os.MkdirAll(*data, 0700); err != nil {
 			return err
 		}
 		o := jlite.DefaultNodeOptions()
-		o.Replica.Connection.URL = os.Getenv("NATS_URL")
-		if o.Replica.Connection.URL == "" {
-			o.Replica.Connection.URL = "nats://127.0.0.1:4222"
-		}
-		o.Replica.Connection.Username, o.Replica.Connection.Password = *node, os.Getenv("NATS_PASSWORD")
 		cfg, err := loadConfig(*config, *node)
 		if err != nil {
 			return err
@@ -291,12 +215,12 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|status|get key [min-sequence]|put request-id key value|delete request-id key")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|status|retry-open|get key [min-sequence]|put request-id key value|delete request-id key")
 		}
 		c := command{Operation: a[0], Namespace: *namespace}
 		switch {
 		case a[0] == "namespaces" && len(a) == 1:
-		case a[0] == "status" && len(a) == 1:
+		case (a[0] == "status" || a[0] == "retry-open") && len(a) == 1:
 		case a[0] == "get" && len(a) == 2:
 			c.Key = a[1]
 		case a[0] == "get" && len(a) == 3:
@@ -324,7 +248,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		return nil
 	default:
-		return errors.New("usage: jlite broker|serve|ctl")
+		return errors.New("usage: jlite serve|ctl")
 	}
 }
 

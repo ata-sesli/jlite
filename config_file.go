@@ -10,16 +10,12 @@ import (
 )
 
 type configFile struct {
-	Nodes      []string `json:"nodes"`
-	Namespaces []struct {
-		Namespace string   `json:"namespace"`
-		Owner     string   `json:"owner"`
-		Replicas  []string `json:"replicas"`
-	} `json:"namespaces"`
-	Limits struct {
+	Nodes      []string     `json:"nodes"`
+	Namespaces []Assignment `json:"namespaces"`
+	Limits     struct {
 		MaxKeyBytes        *int    `json:"max_key_bytes"`
 		MaxValueBytes      *int    `json:"max_value_bytes"`
-		MaxChangeBytes     *int    `json:"max_change_bytes"`
+		MaxRequestBytes    *int    `json:"max_request_bytes"`
 		MaxBatchOperations *int    `json:"max_batch_operations"`
 		MaxBatchBytes      *int    `json:"max_batch_bytes"`
 		BatchWait          *string `json:"batch_wait"`
@@ -40,16 +36,13 @@ func ParseConfig(data []byte, node string) (Config, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return Config{}, fmt.Errorf("%w: trailing data", ErrInvalidConfig)
 	}
-	c := Config{NodeID: node, Nodes: f.Nodes, Limits: DefaultLimits()}
-	for _, a := range f.Namespaces {
-		c.Namespaces = append(c.Namespaces, Assignment{Namespace: a.Namespace, Owner: a.Owner, Replicas: a.Replicas})
-	}
+	c := Config{NodeID: node, Nodes: f.Nodes, Namespaces: f.Namespaces, Limits: DefaultLimits()}.normalized()
 	for _, limit := range []struct {
 		from *int
 		to   *int
 	}{
 		{f.Limits.MaxKeyBytes, &c.Limits.MaxKeyBytes}, {f.Limits.MaxValueBytes, &c.Limits.MaxValueBytes},
-		{f.Limits.MaxChangeBytes, &c.Limits.MaxChangeBytes}, {f.Limits.MaxBatchOperations, &c.Limits.MaxBatchOperations},
+		{f.Limits.MaxRequestBytes, &c.Limits.MaxRequestBytes}, {f.Limits.MaxBatchOperations, &c.Limits.MaxBatchOperations},
 		{f.Limits.MaxBatchBytes, &c.Limits.MaxBatchBytes},
 	} {
 		if limit.from != nil {

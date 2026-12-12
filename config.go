@@ -3,41 +3,42 @@ package jlite
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
 var (
-	ErrInvalidConfig    = errors.New("invalid configuration")
-	ErrUnknownNamespace = errors.New("unknown namespace")
-	ErrNotOwner         = errors.New("local node is not the namespace owner")
-	ErrNotAssigned      = errors.New("local node is not assigned to the namespace")
+	ErrReplicationUnavailable = errors.New("standbys require native Zova replication, currently unavailable")
+	ErrInvalidConfig          = errors.New("invalid configuration")
+	ErrUnknownNamespace       = errors.New("unknown namespace")
+	ErrNotOwner               = errors.New("local node is not the namespace owner")
+	ErrNotAssigned            = errors.New("local node is not assigned to the namespace")
 )
 
-// Limits bounds record sizes, wire messages, and writer batches.
+// Limits bounds record sizes, requests, and writer batches.
 // BatchWait bounds collection time, not end-to-end latency.
 type Limits struct {
 	MaxKeyBytes        int
 	MaxValueBytes      int
-	MaxChangeBytes     int
+	MaxRequestBytes    int
 	MaxBatchOperations int
 	MaxBatchBytes      int
 	BatchWait          time.Duration
 }
 
-// DefaultLimits returns explicit v0 limits. Zero values are not unlimited.
+// DefaultLimits returns explicit limits. Zero values are not unlimited.
 func DefaultLimits() Limits {
 	return Limits{
-		MaxKeyBytes: 256, MaxValueBytes: 64 << 10, MaxChangeBytes: 128 << 10,
+		MaxKeyBytes: 256, MaxValueBytes: 64 << 10, MaxRequestBytes: 128 << 10,
 		MaxBatchOperations: 500, MaxBatchBytes: 1 << 20, BatchWait: 10 * time.Millisecond,
 	}
 }
 
 func (l Limits) validate() error {
-	// Leave room for NATS headers under the default 1 MiB payload limit.
-	if l.MaxKeyBytes <= 0 || l.MaxValueBytes <= 0 || l.MaxChangeBytes <= 0 ||
-		l.MaxChangeBytes > (1<<20)-4096 || l.MaxBatchOperations <= 0 ||
-		l.MaxBatchBytes < l.MaxChangeBytes || l.BatchWait <= 0 {
-		return fmt.Errorf("%w: limits must be positive, wire size below 1 MiB, and batch bytes at least wire size", ErrInvalidConfig)
+	if l.MaxKeyBytes <= 0 || l.MaxValueBytes <= 0 || l.MaxRequestBytes <= 0 ||
+		l.MaxBatchOperations <= 0 ||
+		l.MaxBatchBytes < l.MaxRequestBytes || l.BatchWait <= 0 {
+		return fmt.Errorf("%w: limits must be positive, batch bytes must cover one request", ErrInvalidConfig)
 	}
 	return nil
 }
@@ -45,19 +46,67 @@ func (l Limits) validate() error {
 // Assignment fixes one namespace's owner and its additional read replicas.
 // The owner is already a host and must not also appear in Replicas.
 type Assignment struct {
-	Namespace string
-	Owner     string
-	Replicas  []string
+	Namespace string          `json:"namespace"`
+	Owner     string          `json:"owner"`
+	Replicas  []string        `json:"replicas"`
+	Policy    NamespacePolicy `json:"policy"`
+}
+
+// NamespacePolicy selects behavior for one static placement. Zero values use
+// the prototype's guarantees. Never silently downgrade a requested guarantee.
+type NamespacePolicy struct {
+	Replication string `json:"replication"`
+	Read        string `json:"read"`
+	Write       string `json:"write"`
+	Recovery    string `json:"recovery"`
+}
+
+func (p NamespacePolicy) normalized() NamespacePolicy {
+	if p.Replication == "" {
+		p.Replication = "owner-standby"
+	}
+	if p.Read == "" {
+		p.Read = "local"
+	}
+	if p.Write == "" {
+		p.Write = "local"
+	}
+	if p.Recovery == "" {
+		p.Recovery = "none"
+	}
+	return p
+}
+
+func (a Assignment) validatePolicy() error {
+	p := a.Policy.normalized()
+	if (p.Write == "replicated" || p.Write == "applied") && len(a.Replicas) == 0 {
+		return fmt.Errorf("%w: %q requires a standby for %q writes", ErrInvalidConfig, a.Namespace, p.Write)
+	}
+	if p.Replication != "owner-standby" || (p.Read != "local" && p.Read != "owner") ||
+		p.Write != "local" || p.Recovery != "none" {
+		return fmt.Errorf("%w: unsupported policy for %q: %+v", ErrInvalidConfig, a.Namespace, p)
+	}
+	return nil
 }
 
 // Config describes static cluster assignments from the local node's viewpoint.
-// Treat a validated Config as immutable while it is in use. v0 has no ownership
+// Treat a validated Config as immutable while it is in use. There is no ownership
 // transfer; deployments must prevent simultaneous instances of one owner.
 type Config struct {
 	NodeID     string
 	Nodes      []string
 	Namespaces []Assignment
 	Limits     Limits
+}
+
+func (c Config) normalized() Config {
+	c.Nodes = slices.Clone(c.Nodes)
+	c.Namespaces = slices.Clone(c.Namespaces)
+	for i, a := range c.Namespaces {
+		c.Namespaces[i].Replicas = slices.Clone(a.Replicas)
+		c.Namespaces[i].Policy = a.Policy.normalized()
+	}
+	return c
 }
 
 // Validate rejects unknown identities, unsafe subject tokens, duplicate
@@ -82,6 +131,9 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%w: invalid namespace, duplicate assignment, or unknown owner for %q", ErrInvalidConfig, a.Namespace)
 		}
 		namespaces[a.Namespace] = true
+		if err := a.validatePolicy(); err != nil {
+			return err
+		}
 		replicas := map[string]bool{a.Owner: true}
 		for _, node := range a.Replicas {
 			if !nodes[node] || replicas[node] {
@@ -119,7 +171,7 @@ func (c Config) ValidateWrite(r WriteRequest) error {
 }
 
 // ValidateRead admits local reads only on hosts assigned to the namespace.
-// Replica reads may lag behind the owner.
+// Runtime startup rejects standby assignments until native replication is available.
 func (c Config) ValidateRead(r ReadRequest) error {
 	a, err := c.assignment(r.Namespace)
 	if err != nil {
@@ -127,6 +179,9 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	}
 	if !a.hosts(c.NodeID) {
 		return ErrNotAssigned
+	}
+	if a.Policy.Read == "owner" && c.NodeID != a.Owner {
+		return ErrNotOwner
 	}
 	return validateKey(r.Key, c.Limits)
 }
@@ -141,14 +196,6 @@ func (a Assignment) hosts(node string) bool {
 		}
 	}
 	return false
-}
-
-// ChangeSubject returns the sole mutation subject for a namespace.
-func ChangeSubject(namespace string) (string, error) {
-	if !validID(namespace) {
-		return "", fmt.Errorf("%w: unsafe namespace", ErrInvalidConfig)
-	}
-	return "jlite.changes." + namespace, nil
 }
 
 func validID(id string) bool {

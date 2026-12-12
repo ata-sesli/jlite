@@ -7,29 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats-server/v2/server"
 	"jlite"
 )
 
 func TestLocalSocketWriteStatusReadAndShutdown(t *testing.T) {
-	opts, err := brokerOptions(t.TempDir(), demoConfig("owner"), map[string]string{"owner": "test-owner", "replica": "test-replica", "other": "test-other"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts.Port = -1
-	s, err := server.NewServer(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Start()
-	defer s.Shutdown()
-	if !s.ReadyForConnections(3 * time.Second) {
-		t.Fatal("broker not ready")
-	}
 	o := jlite.DefaultNodeOptions()
-	o.Replica.Connection.URL = s.ClientURL()
-	o.Replica.Connection.Username = "owner"
-	o.Replica.Connection.Password = "test-owner"
 	n, err := jlite.OpenRuntime(t.TempDir(), demoConfig("owner"), o)
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +70,10 @@ func TestLocalSocketWriteStatusReadAndShutdown(t *testing.T) {
 	if err != nil || reply.Status == nil || reply.Status.LocalSequence != 1 {
 		t.Fatalf("status: %+v %v", reply, err)
 	}
+	reply, err = requestSocket(socket, command{Operation: "retry-open"})
+	if err != nil || reply.Error != "" || reply.Status == nil || reply.Status.LocalSequence != 1 {
+		t.Fatalf("retry on healthy node: %+v %v", reply, err)
+	}
 	reply, err = requestSocket(socket, command{Operation: "invalid"})
 	if err != nil || reply.Error == "" {
 		t.Fatalf("invalid request: %+v %v", reply, err)
@@ -103,38 +89,5 @@ func TestLocalSocketWriteStatusReadAndShutdown(t *testing.T) {
 	}
 	if _, err := os.Stat(socket); !os.IsNotExist(err) {
 		t.Fatalf("socket not removed: %v", err)
-	}
-}
-
-func TestBrokerUsersFollowClusterFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cluster.json")
-	file := `{"nodes":["node-1","node-2"],"namespaces":[{"namespace":"a","owner":"node-1","replicas":["node-2"]},{"namespace":"b","owner":"node-2"}]}`
-	if err := os.WriteFile(path, []byte(file), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := jlite.LoadConfig(path, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("NODE_1_PASSWORD", "one")
-	t.Setenv("NODE_2_PASSWORD", "two")
-	passwords, err := brokerPasswords(cfg.Nodes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	o, err := brokerOptions(t.TempDir(), cfg, passwords)
-	if err != nil || len(o.Users) != 2 || o.Users[1].Username != "node-2" || o.Users[1].Password != "two" {
-		t.Fatalf("broker users: %+v %v", o, err)
-	}
-	subject, _ := jlite.ChangeSubject("b")
-	var owns bool
-	for _, allowed := range o.Users[1].Permissions.Publish.Allow {
-		owns = owns || allowed == subject
-	}
-	if !owns || len(o.Users[1].Permissions.Subscribe.Allow) != 2 {
-		t.Fatalf("node-2 permissions: %+v", o.Users[1].Permissions)
-	}
-	if _, err := brokerPasswords([]string{"a-b", "a_b"}); err == nil {
-		t.Fatal("colliding password variables accepted")
 	}
 }

@@ -11,28 +11,17 @@ arrival rates, throughput stayed near the imposed rate; latency generally s
 increased with the collection window. These measurements concern the keyed-put
 prototype and its explicit writer/publisher/consumer APIs.
 
-## Reproduce
+## Historical results
 
-From the repository directory, with Podman connected to a Linux/amd64 engine:
-
-```sh
-sh scripts/podman-benchmark.sh
-# Optional output path or repetition count:
-JLITE_BENCH_ROUNDS=3 sh scripts/podman-benchmark.sh benchmarks/results/repeated.json
-```
-
-The script first runs the full race suite and vet in the build stage using Go
-1.27.1. Measurements then use non-race test binaries. It creates a separate
-container and data volume, publishes no ports, copies results back, and removes
-its container/volume. It does not operate on the demo's data. A failed measured
-run copies available partial results with a `.partial` suffix.
+These measurements describe the retired replication implementation. The
+benchmark runners were removed with that code. The commands in the linked
+reports apply only to their original source revisions.
 
 Evidence for this run:
 
 - [Raw per-sample JSON](results/fedora.json)
 - [Fedora/Podman environment](results/environment.json)
 - [Source checksums](results/source.sha256)
-- [Harness](../operating_benchmark_test.go) and [correctness checks](../benchmark_checks_test.go)
 
 The source revision was `a3517f54512d5c33a2ece599f25c99898100bb09` with the
 benchmark changes uncommitted. The checksum file identifies those measured

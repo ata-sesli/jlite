@@ -2,6 +2,7 @@ package jlite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,46 +13,43 @@ import (
 )
 
 var (
-	ErrWriterClosed     = errors.New("writer is closed")
-	ErrWriterFailed     = errors.New("writer failed; close and reopen before retrying")
-	ErrWriterBusy       = errors.New("database already has a writer")
-	ErrAdmissionFull    = errors.New("writer admission capacity exhausted")
-	ErrOutboxFull       = errors.New("durable outbox capacity exhausted")
-	ErrIdentityMismatch = errors.New("database identity or state does not match")
+	ErrSequenceExhausted = errors.New("namespace sequence exhausted")
+	ErrWriterClosed      = errors.New("writer is closed")
+	ErrWriterFailed      = errors.New("writer failed; close and reopen before retrying")
+	ErrWriterBusy        = errors.New("database already has a writer")
+	ErrAdmissionFull     = errors.New("writer admission capacity exhausted")
+	ErrIdentityMismatch  = errors.New("database identity or state does not match")
 )
 
-// WriterOptions bounds admitted work (including in-flight batches) and durable
-// unpublished wire bytes. These are not limits on the physical SQLite file.
+// WriterOptions bounds admitted work, including in-flight batches.
 type WriterOptions struct {
 	MaxPendingOperations int
 	MaxPendingBytes      int
-	MaxOutboxBytes       int64
 }
 
 // DefaultWriterOptions returns explicit bounded capacities.
 func DefaultWriterOptions() WriterOptions {
-	return WriterOptions{MaxPendingOperations: 1024, MaxPendingBytes: 4 << 20, MaxOutboxBytes: 64 << 20}
+	return WriterOptions{MaxPendingOperations: 1024, MaxPendingBytes: 4 << 20}
 }
 
-// Writer owns one owner namespace database, its admission queue and batch worker.
+// Writer owns one namespace database, its admission queue and batch worker.
 // All transaction calls and local reads are serialized on this handle.
 type Writer struct {
-	mu                sync.Mutex
-	db                *zova.DB
-	path              string
-	lock              *os.File
-	cfg               Config
-	namespace         string
-	options           WriterOptions
-	queue             chan *queuedWrite
-	stop              chan struct{}
-	done              chan struct{}
-	closing           bool
-	failed            error
-	closeErr          error
-	pendingCount      int
-	pendingBytes      int
-	publisherAttached bool
+	mu           sync.Mutex
+	db           *zova.DB
+	lock         *os.File
+	cfg          Config
+	namespace    string
+	options      WriterOptions
+	queue        chan *queuedWrite
+	stop         chan struct{}
+	done         chan struct{}
+	closing      bool
+	failed       error
+	closeErr     error
+	pendingCount int
+	pendingBytes int
+	changed      chan struct{}
 }
 
 type writeOutcome struct {
@@ -64,7 +62,7 @@ type queuedWrite struct {
 	reply   chan writeOutcome
 }
 
-// OpenWriter creates or reopens a v0 owner database with WAL/FULL durability.
+// OpenWriter creates or reopens a local owner database with WAL/FULL durability.
 // Its advisory lock coordinates jlite writers on Unix, not distributed owners
 // or programs bypassing jlite. It never changes persisted ownership.
 func OpenWriter(path, namespace string, cfg Config, options WriterOptions) (*Writer, error) {
@@ -75,21 +73,19 @@ func OpenWriter(path, namespace string, cfg Config, options WriterOptions) (*Wri
 	if a.Owner != cfg.NodeID {
 		return nil, ErrNotOwner
 	}
-	if options.MaxPendingOperations <= 0 || options.MaxPendingBytes < cfg.Limits.MaxChangeBytes || options.MaxOutboxBytes <= 0 {
+	if options.MaxPendingOperations <= 0 || options.MaxPendingBytes < cfg.Limits.MaxRequestBytes {
 		return nil, fmt.Errorf("%w: invalid writer capacities", ErrInvalidConfig)
 	}
-	// Own all configuration slices rather than retaining caller-owned memory.
-	cfg.Nodes = append([]string(nil), cfg.Nodes...)
-	cfg.Namespaces = append([]Assignment(nil), cfg.Namespaces...)
-	for i := range cfg.Namespaces {
-		cfg.Namespaces[i].Replicas = append([]string(nil), cfg.Namespaces[i].Replicas...)
+	if len(a.Replicas) != 0 {
+		return nil, ErrReplicationUnavailable
 	}
+	cfg = cfg.normalized()
 	db, lock, err := openWriterDB(path, namespace, cfg)
 	if err != nil {
 		return nil, err
 	}
-	w := &Writer{db: db, path: path, lock: lock, cfg: cfg, namespace: namespace, options: options,
-		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{})}
+	w := &Writer{db: db, lock: lock, cfg: cfg, namespace: namespace, options: options,
+		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{})}
 	go w.run()
 	return w, nil
 }
@@ -128,20 +124,20 @@ func (w *Writer) admit(ctx context.Context, r WriteRequest) (*queuedWrite, error
 	if w.pendingCount >= w.options.MaxPendingOperations {
 		return nil, ErrAdmissionFull
 	}
-	// Serialize preflight allocation as well as admission; rejected concurrent
-	// callers must not each allocate a maximum-sized wire message first.
-	change, err := w.cfg.NewChange(r, maxSequence)
+	if err := r.Validate(w.cfg.Limits); err != nil {
+		return nil, err
+	}
+	wire, err := json.Marshal(r)
 	if err != nil {
 		return nil, err
 	}
-	wire, err := change.Encode(w.cfg)
-	if err != nil {
-		return nil, err
+	if len(wire) > w.cfg.Limits.MaxRequestBytes {
+		return nil, ErrInvalidRequest
 	}
 	if len(wire) > w.options.MaxPendingBytes-w.pendingBytes {
 		return nil, ErrAdmissionFull
 	}
-	r.Value = normalizedValue(r.Value)
+	r = r.normalized()
 	q := &queuedWrite{request: r, bytes: len(wire), reply: make(chan writeOutcome, 1)}
 	w.pendingCount++
 	w.pendingBytes += q.bytes
@@ -159,15 +155,19 @@ func (w *Writer) available() error {
 	return nil
 }
 
-// Close stops admission, drains accepted work and closes the database and lock.
-// It is safe to call more than once. No goroutine remains owned by the writer.
-func (w *Writer) Close() error {
+func (w *Writer) stopAdmission() {
 	w.mu.Lock()
 	if !w.closing {
 		w.closing = true
 		close(w.stop)
 	}
 	w.mu.Unlock()
+}
+
+// Close stops admission, drains accepted work and closes the database and lock.
+// It is safe to call more than once. No goroutine remains owned by the writer.
+func (w *Writer) Close() error {
+	w.stopAdmission()
 	<-w.done
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -217,6 +217,8 @@ func (w *Writer) run() {
 		timer.Stop()
 		w.mu.Lock()
 		outcomes := w.applyBatch(batch)
+		close(w.changed)
+		w.changed = make(chan struct{})
 		for i, q := range batch {
 			w.pendingCount--
 			w.pendingBytes -= q.bytes
@@ -268,48 +270,26 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 			continue
 		}
 		if state.Sequence == maxSequence {
-			outcomes[i].err = ErrInvalidChange
+			outcomes[i].err = ErrSequenceExhausted
 			continue
 		}
-		change, err := w.cfg.NewChange(r, state.Sequence+1)
-		if err != nil {
-			outcomes[i].err = err
-			continue
-		}
-		payload, err := change.Encode(w.cfg)
-		if err != nil {
-			outcomes[i].err = err
-			continue
-		}
-		if int64(len(payload)) > w.options.MaxOutboxBytes-state.OutboxBytes {
-			outcomes[i].err = ErrOutboxFull
-			continue
-		}
-		if r.Operation == Put {
-			err = executeSQL(w.db, "INSERT INTO jlite_records(key,value) VALUES(?,coalesce(?,x'')) ON CONFLICT(key) DO UPDATE SET value=excluded.value", r.Key, r.Value)
-		} else {
-			err = executeSQL(w.db, "DELETE FROM jlite_records WHERE key=?", r.Key)
-		}
-		if err != nil {
-			return err
+		for _, m := range r.Mutations {
+			if err := applyMutation(w.db, m); err != nil {
+				return err
+			}
 		}
 		fingerprint, err := r.Fingerprint(w.cfg.Limits)
 		if err != nil {
 			return err
 		}
-		seq := int64(change.Sequence)
+		seq := int64(state.Sequence + 1)
 		if err := executeSQL(w.db, "INSERT INTO jlite_requests VALUES(?,?,?)", r.RequestID, fingerprint, seq); err != nil {
 			return err
 		}
-		if err := executeSQL(w.db, "INSERT INTO jlite_outbox VALUES(?,?,?)", seq, change.ID, payload); err != nil {
-			return err
-		}
 		state.Sequence++
-		state.OutboxBytes += int64(len(payload))
-		state.WrittenBytes += int64(len(payload))
 		outcomes[i].result = WriteResult{Namespace: w.namespace, Sequence: state.Sequence}
 	}
-	return executeSQL(w.db, "UPDATE jlite_state SET sequence=?,outbox_bytes=?,written_bytes=? WHERE singleton=1", int64(state.Sequence), state.OutboxBytes, state.WrittenBytes)
+	return executeSQL(w.db, "UPDATE jlite_state SET sequence=? WHERE singleton=1", int64(state.Sequence))
 }
 
 // Get reads a record and its applied position in one SQL snapshot.
@@ -362,33 +342,4 @@ func (w *Writer) State() (WriterState, error) {
 	s, err := readWriterState(w.db)
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
 	return s, err
-}
-
-// NextOutbox reads the oldest unpublished entry without modifying it.
-func (w *Writer) NextOutbox() (entry OutboxEntry, found bool, err error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.available(); err != nil {
-		return entry, false, err
-	}
-	s, err := prepareSQL(w.db, "SELECT sequence,id,payload FROM jlite_outbox ORDER BY sequence LIMIT 1")
-	if err != nil {
-		return entry, false, err
-	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	if err != nil || step == zova.StepDone {
-		return entry, false, err
-	}
-	seq, err := s.ColumnInt64(0)
-	if err != nil {
-		return entry, false, err
-	}
-	entry.Sequence = uint64(seq)
-	entry.ID, _, err = s.ColumnText(1)
-	if err != nil {
-		return entry, false, err
-	}
-	entry.Payload, _, err = s.ColumnBlob(2)
-	return entry, true, err
 }

@@ -1,0 +1,311 @@
+package jlite
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	zova "github.com/ata-sesli/zova/bindings/go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Only the transport sees fragments. Standbys require a complete verified envelope.
+const transferChunk = 256 << 10
+
+var errTransfer = errors.New("invalid or incomplete transfer")
+
+type transferID struct {
+	namespace, owner, history string
+	epoch, number             uint64
+	bootstrap                 bool
+}
+
+func (id transferID) subject() string {
+	kind := "replication"
+	if id.bootstrap {
+		kind = "bootstrap"
+	}
+	return fmt.Sprintf("jlite.v%d.%s.%s.%s", ProtocolVersion, kind, id.namespace, id.history)
+}
+
+func (id transferID) streamName() string {
+	d := sha256.Sum256([]byte(id.subject()))
+	return fmt.Sprintf("JLITEV%d_%x", ProtocolVersion, d[:16])
+}
+
+// Only add these grants to a broker for an explicitly provisioned history.
+// A reader may fetch frames but cannot append, delete or replace the stream.
+func (id transferID) permissions(cfg Config) (SubjectPermissions, error) {
+	if _, err := id.prefix(); err != nil {
+		return SubjectPermissions{}, err
+	}
+	a, err := cfg.assignment(id.namespace)
+	if err != nil {
+		return SubjectPermissions{}, err
+	}
+	if a.Owner != id.owner || id.epoch != OwnershipEpoch {
+		return SubjectPermissions{}, ErrIdentityMismatch
+	}
+	if !a.hosts(cfg.NodeID) {
+		return SubjectPermissions{}, ErrNotAssigned
+	}
+	name := id.streamName()
+	prefix := "_JLITE_REPLY." + cfg.NodeID + "." + name
+	p := SubjectPermissions{InboxPrefix: prefix, Subscribe: []string{prefix + ".>"},
+		Publish: []string{"$JS.API.STREAM.INFO." + name, "$JS.API.STREAM.MSG.GET." + name}}
+	if cfg.NodeID == a.Owner {
+		p.Publish = append(p.Publish, id.subject())
+	}
+	return p, nil
+}
+
+// The receiver constructs the exact prefix from its expected position. IDs
+// cannot contain dots, so the encoding is unambiguous. A bootstrap may be at 0.
+func (id transferID) prefix() ([]byte, error) {
+	if !validID(id.namespace) || !validID(id.owner) || !validID(id.history) ||
+		id.epoch == 0 || (!id.bootstrap && id.number == 0) {
+		return nil, errTransfer
+	}
+	return []byte(fmt.Sprintf("%s.%s.%d.%d\n", id.subject(), id.owner, id.epoch, id.number)), nil
+}
+
+// Each frame carries a canonical identity, total byte length, byte offset,
+// full payload digest and one fixed-size chunk (short only at the end).
+// A zero-byte payload still consumes one stream position.
+func (id transferID) frames(src io.ReadSeeker, limit int64, send func([]byte) error) error {
+	prefix, err := id.prefix()
+	if err != nil || limit <= 0 {
+		return errTransfer
+	}
+	size, err := src.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if size < 0 || size > limit {
+		return errTransfer
+	}
+	if _, err = src.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	h := sha256.New()
+	if _, err = io.CopyN(h, src, size); err != nil {
+		return err
+	}
+	if _, err = src.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	digest := h.Sum(nil)
+	h.Reset()
+	for offset := int64(0); ; {
+		n := min(size-offset, transferChunk)
+		frame := make([]byte, 0, int64(len(prefix)+16+sha256.Size)+n)
+		frame = append(frame, prefix...)
+		frame = binary.BigEndian.AppendUint64(frame, uint64(size))
+		frame = binary.BigEndian.AppendUint64(frame, uint64(offset))
+		frame = append(frame, digest...)
+		data := frame[len(frame):cap(frame)]
+		if _, err = io.ReadFull(src, data); err != nil {
+			return err
+		}
+		h.Write(data)
+		offset += n
+		if offset == size && !bytes.Equal(h.Sum(nil), digest) {
+			return errTransfer
+		}
+		if err = send(frame[:cap(frame)]); err != nil || offset == size {
+			return err
+		}
+	}
+}
+
+// receive writes only to private staging. The caller discards it on any error.
+// No allocation depends on the sender's declared length.
+func (id transferID) receive(dst io.Writer, limit int64, next func() ([]byte, error)) error {
+	prefix, err := id.prefix()
+	if err != nil || limit <= 0 {
+		return errTransfer
+	}
+	h := sha256.New()
+	var digest [sha256.Size]byte
+	var size uint64
+	for offset := uint64(0); ; {
+		frame, err := next()
+		if err != nil {
+			return err
+		}
+		header, ok := bytes.CutPrefix(frame, prefix)
+		if !ok || len(header) < 16+sha256.Size {
+			return errTransfer
+		}
+		total := binary.BigEndian.Uint64(header)
+		pos := binary.BigEndian.Uint64(header[8:])
+		sum := [sha256.Size]byte(header[16:])
+		data := header[16+sha256.Size:]
+		if offset == 0 {
+			size, digest = total, sum
+		}
+		if size > uint64(limit) || size != total || pos != offset || sum != digest ||
+			uint64(len(data)) != min(size-offset, transferChunk) {
+			return errTransfer
+		}
+		h.Write(data)
+		if n, err := dst.Write(data); err != nil {
+			return err
+		} else if n != len(data) {
+			return io.ErrShortWrite
+		}
+		offset += uint64(len(data))
+		if offset == size {
+			if !bytes.Equal(h.Sum(nil), digest[:]) {
+				return errTransfer
+			}
+			return nil
+		}
+	}
+}
+
+// publish resumes from the last complete transfer's checkpoint. After an
+// uncertain ack, compare every already stored fragment before appending.
+// The returned checkpoint advances only after the entire transfer succeeds.
+func (id transferID) publish(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, previous uint64, src io.ReadSeeker, limit int64) (uint64, error) {
+	info, err := stream.Info(ctx)
+	if err != nil {
+		return previous, err
+	}
+	if previous > info.State.LastSeq || previous == ^uint64(0) || previous+1 < info.State.FirstSeq {
+		return previous, ErrSequenceGap
+	}
+	cursor := previous
+	err = id.frames(src, limit, func(frame []byte) error {
+		if cursor == ^uint64(0) {
+			return ErrSequenceGap
+		}
+		if cursor < info.State.LastSeq {
+			msg, err := stream.GetMsg(ctx, cursor+1)
+			if err != nil {
+				return err
+			}
+			if msg.Subject != id.subject() || !bytes.Equal(msg.Data, frame) {
+				return ErrStreamIdentity
+			}
+		} else {
+			ack, err := js.Publish(ctx, id.subject(), frame, jetstream.WithExpectStream(info.Config.Name),
+				jetstream.WithExpectLastSequence(cursor), jetstream.WithRetryAttempts(0))
+			if err != nil {
+				return err
+			}
+			if ack.Sequence != cursor+1 || ack.Stream != info.Config.Name || ack.Duplicate {
+				return ErrStreamIdentity
+			}
+		}
+		cursor++
+		return nil
+	})
+	if err != nil {
+		return previous, err
+	}
+	return cursor, nil
+}
+
+func (id transferID) fetch(ctx context.Context, stream jetstream.Stream, previous uint64, dst io.Writer, limit int64) (uint64, error) {
+	cursor := previous
+	err := id.receive(dst, limit, func() ([]byte, error) {
+		if cursor == ^uint64(0) {
+			return nil, ErrSequenceGap
+		}
+		cursor++
+		msg, err := stream.GetMsg(ctx, cursor)
+		if errors.Is(err, jetstream.ErrMsgNotFound) {
+			return nil, ErrSequenceGap
+		}
+		if err != nil {
+			return nil, err
+		}
+		if msg.Subject != id.subject() || msg.Sequence != cursor {
+			return nil, ErrStreamIdentity
+		}
+		return msg.Data, nil
+	})
+	if err != nil {
+		return previous, err
+	}
+	return cursor, nil
+}
+
+// publishEnvelope is the controller-side handoff for a single source history.
+// A caller serializes publication per namespace. Never record a broker ack as
+// native standby receipt. A new history gets its own stream and checkpoint.
+func (c *controller) publishEnvelope(ctx context.Context, js jetstream.JetStream, id transferID, payload []byte, limit int64) error {
+	if _, err := id.prefix(); err != nil || id.bootstrap || id.epoch != OwnershipEpoch || id.number > maxSequence || limit <= 0 || int64(len(payload)) > limit {
+		return errTransfer
+	}
+	stream, err := js.Stream(ctx, id.streamName())
+	if err != nil {
+		return err
+	}
+	info := stream.CachedInfo()
+	cfg := info.Config
+	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != id.subject() || cfg.Storage != jetstream.FileStorage ||
+		cfg.Discard != jetstream.DiscardNew || cfg.Retention != jetstream.LimitsPolicy || cfg.MaxBytes <= 0 ||
+		cfg.MaxAge != 0 || cfg.NoAck || cfg.Mirror != nil || len(cfg.Sources) != 0 || cfg.SubjectTransform != nil {
+		return ErrStreamPolicy
+	}
+	created := info.Created.UTC().Format(time.RFC3339Nano)
+	previous, err := c.publicationPosition(id, created)
+	if err != nil {
+		return err
+	}
+	end, err := id.publish(ctx, js, stream, previous, bytes.NewReader(payload), limit)
+	if err != nil {
+		return err
+	}
+	if end > maxSequence {
+		return ErrSequenceGap
+	}
+	confirmed, err := stream.Info(ctx)
+	if err != nil {
+		return err
+	}
+	if !confirmed.Created.Equal(info.Created) || confirmed.State.LastSeq != end {
+		return ErrStreamIdentity
+	}
+	return executeSQL(c.db, "UPDATE publication_progress SET envelope=?,cursor=? WHERE subject=? AND envelope=?",
+		int64(id.number), int64(end), id.subject(), int64(id.number-1))
+}
+
+func (c *controller) publicationPosition(id transferID, created string) (cursor uint64, err error) {
+	epoch := fmt.Sprint(id.epoch)
+	if id.number == 1 {
+		err = executeSQL(c.db, `INSERT OR IGNORE INTO publication_progress
+ SELECT ?,?,?,0,0 FROM namespace_work w JOIN controller c ON w.revision=c.revision
+ WHERE w.namespace=? AND w.owner=c.node AND c.node=?`, id.subject(), created, epoch, id.namespace, id.owner)
+		if err != nil {
+			return 0, err
+		}
+	}
+	s, err := prepareSQL(c.db, `SELECT p.cursor,p.envelope FROM publication_progress p,namespace_work w,controller c
+ WHERE p.subject=? AND p.created=? AND p.epoch=? AND w.namespace=? AND w.owner=c.node
+ AND c.node=? AND w.revision=c.revision`, id.subject(), created, epoch, id.namespace, id.owner)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	step, err := s.Step()
+	if err != nil {
+		return 0, err
+	}
+	if step != zova.StepRow {
+		return 0, ErrStreamIdentity
+	}
+	number, err := s.ColumnInt64(1)
+	if err != nil || uint64(number) != id.number-1 {
+		return 0, errors.Join(ErrSequenceGap, err)
+	}
+	position, err := s.ColumnInt64(0)
+	return uint64(position), err
+}

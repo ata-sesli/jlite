@@ -1,0 +1,841 @@
+# JLite implementation plan for Zova 2.0
+
+**Target** — Stable Zova 2.0.0
+
+**Status** — Approved and frozen
+
+**Stack** — Go, Zova 2.0, and NATS JetStream
+
+The approved scope covers one concrete strategy, owner–standby. Keep **v0.4** as the first major engineering checkpoint. Implement the existing phases without adding strategies, speculative abstractions, or features.
+
+**Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The pre-alpha runtime currently serves local owners only and rejects hosted assignments with standbys. Writes commit locally without a replication backlog. Request IDs remain stored until a separate retention policy is qualified. The v3 transport and bootstrap staging tests use opaque fixtures. They establish no native replication or failover guarantees.
+
+Use fresh development storage. The runtime rejects incompatible controller and namespace formats and provides no in-place upgrade. Once the stable Zova APIs are verified, establish the native source and standby lifecycle in phase 2 before connecting it to live transport. Bootstrap existing state from a consistent export. There is no historical JLite log to replay.
+
+The [Zova 2.0 tracking issue](https://github.com/ata-sesli/zova/issues/307) and [implementation roadmap](https://github.com/ata-sesli/zova/blob/b3278f064cb1d6324c9c745946b3c23e0858aedf/experiments/2.0-feasibility/reports/zova-2.0-implementation-roadmap.md) document planning assumptions. Before relying on any assumed Zova API or guarantee, revalidate it against the completed stable 2.0 release, including the Go bindings, native ABI, supported platforms, and storage and recovery behavior.
+
+**Qualification gates** — Before enabling a capability, document passing evidence for each guarantee it depends on. Cover effective fencing, promotion eligibility, durability at each acknowledgment level, safe changes to promotable membership while votes or resolutions are outstanding, and a single authoritative transaction decision across retries and coordinator takeover. Keep the dependent capability disabled until its gates pass.
+
+## 1. Project vision
+
+JLite is a **programmable distributed storage orchestration layer for Zova**. Applications define how each namespace is placed, replicated, read, written, and recovered. JLite coordinates those choices across nodes while preserving local access to independent Zova databases.
+
+JLite should provide distributed namespace placement, local-first access, physical replication, configurable consistency and durability, distributed transactions, ownership transfer, change subscriptions, synchronization, recovery, and operational visibility.
+
+The JOAT Lite approach fixes the infrastructure stack at Go, Zova, and NATS JetStream. Distribution behavior belongs to the namespace strategy. The first implementation delivers one strategy, owner–standby, with configurable policies.
+
+| Component | Responsibilities |
+|---|---|
+| Zova | Persistent controller database, namespace data, local transactions, cross-file atomicity, local concurrency, replication history, standby recovery, prepared transactions, and logical change tracking |
+| NATS and JetStream | Request routing between processes, durable messaging, shared coordination records, and authoritative distributed decisions |
+| JLite | Placement, ownership, request routing, replication orchestration, consistency policies, transaction coordination, fencing, failover, and distributed recovery |
+
+## 2. Assumed Zova 2.0 capabilities
+
+| Zova capability | Relevant issues | JLite application |
+|---|---|---|
+| CWAL by default | [#307](https://github.com/ata-sesli/zova/issues/307) | Atomic local storage |
+| Named bound stores | [#308](https://github.com/ata-sesli/zova/issues/308), [#309](https://github.com/ata-sesli/zova/issues/309) | Rich namespace storage |
+| Multi-writer CWAL | [#314](https://github.com/ata-sesli/zova/issues/314), [#315](https://github.com/ata-sesli/zova/issues/315) | Concurrent local writes |
+| Physical replication | [#360](https://github.com/ata-sesli/zova/issues/360)–[#366](https://github.com/ata-sesli/zova/issues/366) | Complete database replication |
+| Node-local replication state | [#402](https://github.com/ata-sesli/zova/issues/402) | Database identity and recovery |
+| Prepared transactions | [#401](https://github.com/ata-sesli/zova/issues/401), [#410](https://github.com/ata-sesli/zova/issues/410) | Distributed atomic commit |
+| Change tracking | [#404](https://github.com/ata-sesli/zova/issues/404), [#408](https://github.com/ata-sesli/zova/issues/408), [#413](https://github.com/ata-sesli/zova/issues/413) | Change subscriptions |
+| Replicated prepared transactions | [#409](https://github.com/ata-sesli/zova/issues/409), [#411](https://github.com/ata-sesli/zova/issues/411), [#418](https://github.com/ata-sesli/zova/issues/418) | Failover-safe distributed transactions |
+| Promotion with outstanding prepares | [#406](https://github.com/ata-sesli/zova/issues/406), [#416](https://github.com/ata-sesli/zova/issues/416) | Transaction-aware failover |
+| Online index construction | [#412](https://github.com/ata-sesli/zova/issues/412), [#417](https://github.com/ata-sesli/zova/issues/417), [#419](https://github.com/ata-sesli/zova/issues/419) | Distributed schema maintenance |
+
+## 3. System architecture
+
+The diagram shows the first owner–standby deployment. The core resolves a namespace and its policies, dispatches operations, and reconciles desired and observed state. The strategy determines which nodes may serve each operation and how to recover them.
+
+```mermaid
+flowchart TB
+    App[Application] --> API[Client API]
+    subgraph JLite
+        Controller[(Controller Zova)]
+        Placement <--> Controller
+        Coordinator <--> Controller
+        Recovery <--> Controller
+        API --> Router[Request router]
+        Router --> Placement[Placement manager]
+        Router --> Coordinator[Transaction coordinator]
+        Replication[Replication manager]
+        Recovery[Recovery manager]
+        Events[Change dispatcher]
+    end
+    subgraph NATS
+        RPC[Core NATS]
+        JS[JetStream]
+        Metadata[Cluster metadata]
+        Decisions[Transaction decisions]
+    end
+    subgraph NodeA[Node A]
+        A1[(Users owner)]
+        A2[(Products standby)]
+    end
+    subgraph NodeB[Node B]
+        B1[(Products owner)]
+        B2[(Users standby)]
+    end
+    subgraph NodeC[Node C]
+        C1[(Users standby)]
+        C2[(Products standby)]
+    end
+    Router --> RPC
+    Placement --> Metadata
+    Coordinator --> Decisions
+    Replication --> JS
+    Recovery --> JS
+    Events --> JS
+    RPC --> NodeA
+    RPC --> NodeB
+    RPC --> NodeC
+    A1 --> JS
+    B1 --> JS
+    JS --> A2
+    JS --> B2
+    JS --> C1
+    JS --> C2
+```
+
+Every JLite node runs the same software. Under the first strategy a node may own several namespaces, host standbys for others, coordinate transactions, and route requests. JetStream holds shared authority once assignments become dynamic. The authority and durability requirements in phases 6 and 7 must be verified before dependent features are enabled.
+
+### 3.1 Namespace strategy boundaries
+
+Resolve four decisions from the namespace definition. Keep the decisions explicit in Go and implement only the owner–standby behavior below.
+
+| Boundary | Question for the strategy | First implementation |
+|---|---|---|
+| Placement | Which nodes hold data and which operations may each serve? | One writable owner and zero or more read-only standbys, assigned statically at first |
+| Replication | What is distributed, in what order, and what proves progress? | One Zova set per namespace, native opaque envelopes, history-scoped received and applied positions |
+| Consistency | Which targets can satisfy a read and what evidence completes a write? | Local, owner, or token-aware reads and configurable commit, publication, receipt, or application acknowledgments |
+| Recovery | What state can resume, when must it be rebuilt, and how can authority transfer? | Resume native history, rebootstrap on gaps that cannot be recovered, and require fencing and eligibility checks for promotion |
+
+Keep namespace identity, request validation, controller persistence, transport, and lifecycle management shared. Resolve routing and completion through the namespace's selected behavior. Keep owner lookup, standby counts, history positions, and promotion rules inside the operations that need them.
+
+Validate the combination at assignment time and when policies change. For example, reject a receipt requirement that exceeds the assigned standby count. If an assigned standby later becomes unavailable, honor the configured timeout without weakening the guarantee. Future namespaces may select different compatible combinations in the same cluster. Start with concrete Go functions and configuration checks. Defer additional strategies, a registry, and plugin APIs.
+
+## 4. Storage model
+
+### 4.1 Namespace
+
+A namespace is the unit of distribution policy and placement. The owner–standby strategy maps each namespace to one Zova database set.
+
+```text
+ecommerce.zova
+├── relational tables
+├── object stores
+├── vector stores
+└── graph stores
+```
+
+Zova handles atomicity across members of the set. JLite handles distribution across machines.
+
+### 4.2 Placement
+
+| Namespace | Node A | Node B | Node C |
+|---|---|---|---|
+| users | Owner | Standby | Standby |
+| products | Standby | Owner | Standby |
+| orders | Standby | Standby | Owner |
+| analytics | Owner | — | Standby |
+
+Start with one writable owner per namespace, zero or more read-only standbys, explicit placement, and independent replication and consistency policies. Introduce automatic placement and rebalancing later.
+
+### 4.3 Database granularity
+
+For owner–standby, physical replication covers the entire database set. Choose namespace boundaries to reflect placement requirements. An application requiring separate geographical placement for users and analytics should put them in separate namespaces.
+
+### 4.4 Local storage layout
+
+```text
+data/
+├── node/
+│   └── control.zova
+├── namespaces/
+│   ├── users/
+│   │   └── main.zova
+│   ├── products/
+│   │   └── main.zova
+│   └── orders/
+│       └── main.zova
+└── staging/
+    └── bootstraps/
+```
+
+Zova owns its member files, replication directories, node-state files, and sidecars. JLite treats each database set as an engine-managed unit.
+
+### 4.5 Controller persistence and distributed authority
+
+Each JLite controller uses `node/control.zova` as its persistent operational database. Record intended work and observed progress transactionally so a restarted controller can reconcile unfinished operations. Keep it separate from the namespace databases it manages.
+
+| Location | State and authority |
+|---|---|
+| Controller Zova | Stable local identity, namespace definitions and policies, accepted assignment revisions, observed roles and health, publication checkpoints, bootstrap and maintenance progress, reconciliation work, subscription cursors, and pending coordinator retries |
+| Namespace Zova | Application data and transactional request results. Zova owns native history, standby positions, prepared holds, participant outcomes, and tracking state. Controller copies of native progress are observations. |
+| JetStream coordination records | Once placement is managed, authoritative membership, namespace assignments and policies, ownership epochs, grants and revocations, and promotable membership. For distributed transactions, authoritative coordinator identity, participant set, immutable decision, and evidence required for safe reclamation. |
+| JetStream transport streams | Durable envelope delivery, bootstrap transfer, and change publication. Transport acknowledgments prove broker persistence only. |
+
+Through v0.4, explicit static configuration supplies assignments. The controller persists and reconciles them without electing a replacement owner. With managed placement, reconcile local records against the authoritative JetStream revision before acting on a change. After an uncertain write, read back the authoritative record before retrying. A cached grant cannot renew authority, and a pending local transaction cannot establish a global decision. If authority cannot be established, block the affected operation while permitting reads that still satisfy their policy.
+
+## 5. Internal architecture
+
+| Subsystem | Responsibilities |
+|---|---|
+| Control plane | Cluster identity, node registration, namespace definitions, assignments, ownership epochs, replication policies, membership changes, and maintenance |
+| Data plane | Client writes, local reads, remote forwarding, validation, idempotency, transaction execution, and admission control |
+| Replication | Producer lifecycle, envelope publication, standby consumption, bootstrap distribution, acknowledgments, retention, and recovery |
+| Transaction coordinator | Participant discovery, preparation, durable decisions, resolution, recovery, and reclamation |
+| Change distribution | Native tracking consumers, change paging, event publication, subscription progress, and expired consumer recovery |
+| Operations | Health, diagnostics, metrics, backup coordination, ownership transfer, rebalancing, and schema maintenance |
+
+## 6. Implementation roadmap
+
+The phases implement the owner–standby strategy. References to owners, standbys, tokens, and promotion below describe that strategy's behavior. The shared controller applies each namespace's validated policies.
+
+### Phase 0 — Clean foundation
+
+Establish the new JLite architecture against stable Zova 2.0.
+
+- [ ] Adopt Zova's Go v2 module and match native libraries, headers, and bindings.
+- [ ] Replace legacy dependency setup and update container builds.
+- [ ] Establish supported platforms and verify replication-capable CWAL support.
+- [ ] Define the new JLite protocol version.
+- [ ] Establish namespace storage layout and database ownership rules.
+- [ ] Initialize the controller's Zova database and persist reconciliation work separately from namespace data.
+- [ ] Define the four namespace strategy boundaries and validate the initial policy combinations.
+- [ ] Define startup compatibility checks.
+
+Preserve the previous implementation in Git history. Make a clean break with the old replication protocol. Where existing owner data is needed, use Zova's supported migration facilities and validate the resulting application schema before starting a new history. Recreate standbys from native bootstraps.
+
+**Completion criterion** — A node initializes and reopens Zova 2.0 databases, validates its runtime environment, and resumes unfinished controller work from persistent state.
+
+### Phase 1 — Local namespace engine
+
+Build a reliable standalone storage node before introducing distributed behavior.
+
+- [ ] Create and open namespaces, CWAL database sets, and named bound stores.
+- [ ] Support transactional writes and mutation batches.
+- [ ] Preserve request idempotency and conflict detection.
+- [ ] Implement bounded write admission and transaction batching.
+- [ ] Handle Zova transaction conflicts.
+- [ ] Implement graceful shutdown and recovery of interrupted local operations.
+
+| Capability | Initial support |
+|---|---|
+| Key-value records | Yes |
+| Relational records | Yes |
+| Transactional mutation batches | Yes |
+| Objects, vectors, and graphs | Subsequent extension |
+| Arbitrary remote SQL | Deferred |
+
+Start with the existing serialized writer and batching model as a local scheduling choice. Keep serialization out of the public API and the distribution contract. Commit mutations, the application sequence, and request results atomically. Keep application sequences independent of replication positions because one envelope may cover multiple commits.
+
+Measure contention before introducing multiple local writers. Disjoint database members may allow concurrent writes, while shared idempotency and metadata tables may serialize them. On a retryable Zova `Conflict`, retry the complete transaction when safe. One owner can host multiple local writers.
+
+**Completion criterion** — A namespace works independently under concurrent access, retries, restarts, and transaction failures.
+
+### Phase 2 — Native physical replication
+
+Establish replication through Zova's native engine before adding network transport.
+
+```mermaid
+flowchart LR
+    Write[Local transaction] --> Source[(Source)]
+    Source --> Producer[Zova producer]
+    Producer --> History[Native history]
+    History --> Transport[Envelope transfer]
+    Transport --> Receive[Standby receive]
+    Receive --> Apply[Standby apply]
+    Apply --> Replica[(Read-only standby)]
+```
+
+- [ ] Enable replication on owner databases and manage producer lifecycle.
+- [ ] Inspect history IDs and positions.
+- [ ] Export bootstrap directories and create native standbys.
+- [ ] Transfer envelopes through an in-process transport.
+- [ ] Receive and apply envelopes.
+- [ ] Report durable standby positions.
+- [ ] Recover interrupted replication and handle history invalidation.
+
+#### Replication invariants
+
+1. Envelopes remain opaque.
+2. Each envelope belongs to one history.
+3. Delivery preserves envelope order.
+4. Zova exclusively handles standby application.
+5. Received and applied positions remain distinct.
+6. Replication progress survives restarts.
+7. An incomplete bootstrap never becomes active.
+
+The [planned envelope format](https://github.com/ata-sesli/zova/issues/409) can contain prepared-transaction records without page changes. Transport every envelope, including those with no ordinary database mutations.
+
+**Completion criterion** — Two local databases remain synchronized through native physical replication after interrupted delivery and process recovery.
+
+### Phase 3 — Distributed transport
+
+Connect independent nodes through NATS.
+
+| Mechanism | Proposed use |
+|---|---|
+| Core NATS | Request/reply, routing, and transient coordination |
+| JetStream streams | Durable replication and transaction records |
+| JetStream KV | Candidate for cluster metadata and assignment revisions |
+| JetStream Object Store | Candidate for bootstrap transport |
+
+Validate JetStream KV against the consistency and fencing requirements before using it for ownership coordination.
+
+#### Proposed subject hierarchy
+
+```text
+jlite.<cluster>.rpc.<node>
+jlite.<cluster>.replication.<namespace>.<history>
+jlite.<cluster>.ack.<namespace>.<node>
+jlite.<cluster>.bootstrap.<namespace>
+jlite.<cluster>.transaction.<transaction-id>
+jlite.<cluster>.changes.<namespace>
+jlite.<cluster>.control.<node>
+```
+
+- [ ] Authenticate node communication and enforce namespace permissions.
+- [ ] Implement owner request forwarding.
+- [ ] Define framing for protocol version, namespace, owner, epoch, history, envelope number, integrity information, and opaque payload.
+- [ ] Support large envelope fragmentation and bounded reassembly.
+- [ ] Publish envelopes in order and persist confirmed publication progress.
+- [ ] Implement durable standby consumers.
+- [ ] Reconcile uncertain publication outcomes.
+- [ ] Recover from broker disconnections.
+
+Persist publication checkpoints in controller Zova. Updating transport progress in the source could generate additional replicated commits and create a feedback loop. After restart, reconcile publication against confirmed JetStream data and consumption against native standby positions.
+
+**Completion criterion** — A three-node cluster replicates database changes through JetStream and recovers after network and broker interruptions.
+
+### Phase 4 — Bootstrap, retention, and recovery
+
+Make replication self-recovering.
+
+```mermaid
+sequenceDiagram
+    participant R as Standby
+    participant O as Owner
+    participant Z as Zova
+    participant T as Transport
+    R->>O: Request bootstrap
+    O->>Z: Export registered bootstrap
+    Z-->>O: Directory and history position
+    O->>T: Upload bootstrap
+    O->>T: Publish integrity manifest
+    R->>T: Download and verify
+    R->>R: Create native standby
+    R->>T: Consume subsequent envelopes
+    R->>O: Report received and applied progress
+```
+
+- [ ] Export a consistent bootstrap while writes continue.
+- [ ] Preserve registered retention positions.
+- [ ] Transfer complete bootstrap directories and verify integrity and completeness.
+- [ ] Install standby generations safely using isolated staging and a recoverable switch.
+- [ ] Resume interrupted transfers.
+- [ ] Detect unavailable history and rebootstrap expired replicas.
+- [ ] Reconcile stream loss and handle invalidated replication histories.
+- [ ] Enforce storage budgets.
+
+Zova's [planned bootstrap](https://github.com/ata-sesli/zova/issues/414) includes outstanding prepared-transaction records. Preserve the complete exported artifact.
+
+| Budget | Protects against |
+|---|---|
+| Producer copy lag | Producer stalls |
+| Native history retention | Offline standbys |
+| JetStream retention | Transport backlog |
+
+Start with Zova's backpressure policy. Report actual native standby receipt to the source. Broker persistence alone cannot establish standby durability.
+
+| Condition | Action |
+|---|---|
+| Temporary producer failure | Restart producer |
+| Temporary broker outage | Retain pending history |
+| Duplicate envelope | Allow native deduplication |
+| Missing envelope | Recover missing history |
+| Unavailable history | Rebootstrap |
+| Corrupt bootstrap | Reject and retry |
+| History discontinuity | Block replication and initiate controlled recovery |
+| Retention limit reached | Apply configured backpressure |
+| Permanently removed standby | Explicitly retire registration |
+
+**Completion criterion** — A disconnected node can return after an extended outage, obtain a new bootstrap when needed, and converge without manual database repair.
+
+### Phase 5 — Consistency and durability policies
+
+Allow applications to select their guarantees.
+
+#### Proposed read modes
+
+| Mode | Guarantee |
+|---|---|
+| `local` | Read the latest locally applied state |
+| `owner` | Read from the statically assigned owner, or the current fenced owner once placement is managed |
+| `at_least` | Wait until a supplied commit token has been applied |
+
+#### Proposed write modes
+
+| Mode | Acknowledgment condition |
+|---|---|
+| `local` | Owner transaction committed |
+| `published` | Relevant envelope durably published to JetStream |
+| `replicated` | Required standbys durably received the envelope |
+| `applied` | Required standbys applied the envelope |
+
+Each synchronous policy must define which standbys count and what happens when they are unavailable. A timeout after local commit leaves remote durability uncertain. Preserve the committed outcome and let clients resolve it through the request ID.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant O as Owner
+    participant R as Replica
+    C->>O: Write record
+    O->>O: Commit transaction
+    O-->>C: Result and commit token
+    C->>R: Read at least token
+    R->>R: Wait for applied position
+    R-->>C: Current record
+```
+
+- [ ] Return native commit tokens from successful writes.
+- [ ] Support token-aware replica reads.
+- [ ] Implement received-position and applied-position waits.
+- [ ] Implement durability timeouts and explicit obsolete-history errors.
+- [ ] Expose replication progress to clients.
+- [ ] Preserve idempotent retries even if token retrieval fails after commit.
+- [ ] Establish a bounded request-retention policy independent of snapshots.
+
+**Completion criterion** — Applications can choose low-latency local access, causal reads, and stronger replication acknowledgments.
+
+### Phase 6 — Cluster control plane
+
+Move from static configuration toward managed placement. Model cluster identity, nodes, namespaces, assignments, ownership epochs, replication policies, and maintenance operations.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Unassigned
+    Unassigned --> Provisioning
+    Provisioning --> Bootstrapping
+    Bootstrapping --> CatchingUp
+    CatchingUp --> Standby
+    Standby --> Promoting
+    Promoting --> Owner
+    Owner --> Draining
+    Draining --> Standby
+    Standby --> Removing
+    Removing --> Unassigned
+```
+
+- [ ] Register stable node identities.
+- [ ] Store versioned namespace assignments and reconcile them with local state.
+- [ ] Add standbys dynamically and remove them safely.
+- [ ] Track promotable standby membership.
+- [ ] Implement ownership epochs and reject stale ownership messages.
+- [ ] Establish owner fencing.
+- [ ] Recover interrupted placement changes.
+- [ ] Implement graceful node draining.
+
+#### Authority and fencing prerequisite
+
+Use versioned JetStream coordination records with conditional updates for assignment changes. Bind each grant to the namespace, node identity, and epoch. Reject stale requests and acknowledgments. A revision check at request admission alone leaves a window for an old writer to commit after revocation.
+
+Before transferring authority, prove the previous writer can no longer commit, including through in-flight requests, an isolated process, or a restart. For planned transfer, drain and disable the old writer and verify it cannot reopen under a stale grant. For an unreachable owner, refuse promotion unless an independently enforceable fence has been verified. A timeout or a higher epoch alone is insufficient.
+
+**Enablement gate** — Require effective fencing and the authoritative decision storage specified in phase 7 before enabling distributed transactions or automatic failover. Verify both under partition, restart, and competing-controller tests. Keep these features disabled if the chosen JetStream configuration or fencing mechanism cannot meet the requirements.
+
+**Completion criterion** — A cluster can add and remove namespace replicas through durable, recoverable assignment changes.
+
+### Phase 7 — Distributed transactions
+
+Support atomic commitment across independently owned Zova namespaces. Zova provides durable prepared transactions. JLite coordinates the participants.
+
+#### Authoritative decision storage
+
+Use a dedicated, replicated JetStream decision store keyed by the non-reusable transaction ID. Before prepare, durably record the participant set, applicable assignment revisions, promotable membership, and coordinator authority. Use a conditional transition from undecided to exactly one immutable outcome. Fence competing coordinators with the current authority revision. Require confirmed durable persistence before sending any resolution.
+
+After a timeout or takeover, recover the authoritative record and resume its decision. If the outcome cannot be established, preserve the holds. Controller Zova stores work to retry and observed acknowledgments. Only the JetStream record authorizes resolution. Prevent automatic expiration or eviction of unresolved records and retain decisions until C5 is satisfied. Verify these properties before enabling distributed transactions.
+
+Relevant upstream work includes the [prepared transaction core](https://github.com/ata-sesli/zova/issues/401), [read-hold isolation](https://github.com/ata-sesli/zova/issues/403), [base identity checks](https://github.com/ata-sesli/zova/issues/405), [public API](https://github.com/ata-sesli/zova/issues/410), and [replicated coordinator contract](https://github.com/ata-sesli/zova/issues/418).
+
+An example transaction spans three owners.
+
+| Namespace | Owner | Operation |
+|---|---|---|
+| accounts | Node A | Debit customer |
+| inventory | Node B | Reserve inventory |
+| orders | Node C | Create order |
+
+#### Two-phase commit
+
+```mermaid
+sequenceDiagram
+    participant C as Coordinator
+    participant D as Durable decision log
+    participant A as Accounts
+    participant B as Inventory
+    participant O as Orders
+    C->>D: Record transaction and participants
+    par Prepare
+        C->>A: Prepare
+    and
+        C->>B: Prepare
+    and
+        C->>O: Prepare
+    end
+    A-->>C: Durable prepared vote
+    B-->>C: Durable prepared vote
+    O-->>C: Durable prepared vote
+    C->>D: Persist COMMIT decision
+    D-->>C: Decision durable
+    par Resolve
+        C->>A: Commit prepared transaction
+    and
+        C->>B: Commit prepared transaction
+    and
+        C->>O: Commit prepared transaction
+    end
+    A-->>C: Resolved
+    B-->>C: Resolved
+    O-->>C: Resolved
+    C->>D: Mark resolution complete
+```
+
+#### Coordinator responsibilities
+
+- [ ] Generate globally unique, non-reusable 128-bit transaction IDs.
+- [ ] Persist participant membership before preparing.
+- [ ] Determine the authoritative coordinator for each transaction.
+- [ ] Collect prepared votes and enforce their replication requirements.
+- [ ] Record exactly one durable commit or abort decision.
+- [ ] Retry resolution until all participants acknowledge.
+- [ ] Recover incomplete transactions after coordinator failure.
+- [ ] Reclaim decisions only when safe.
+
+#### Mandatory correctness conditions
+
+| Condition | JLite requirement |
+|---|---|
+| C1 | Count a prepare only after Zova confirms durable preparation. |
+| C2 | Every promotable standby must durably receive the prepare token before counting a failover-safe vote. |
+| C3 | Promote only standbys covering every outstanding prepared vote. |
+| C4 | Fence previous owners and accept acknowledgments only from the current lineage. |
+| C5 | Persist decisions before resolution. Forget only after current primary acknowledgment and receipt of the resolution token by every promotable standby. |
+| C6 | Treat a base identity mismatch as an invariant violation requiring intervention. |
+
+These conditions come from Zova's [Stage 3 feasibility report](https://github.com/ata-sesli/zova/blob/b3278f064cb1d6324c9c745946b3c23e0858aedf/experiments/2.0-feasibility/reports/zova-2.0-feasibility-stage3.md) and [revised decisions](https://github.com/ata-sesli/zova/blob/b3278f064cb1d6324c9c745946b3c23e0858aedf/experiments/2.0-feasibility/reports/zova-2.0-feasibility-r3-decisions.md).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Created
+    Created --> Preparing
+    Preparing --> CommitDecided: All durable votes
+    Preparing --> AbortDecided: Failed vote
+    CommitDecided --> Resolving
+    AbortDecided --> Resolving
+    Resolving --> Resolved
+    Resolving --> Recovering: Participant unavailable
+    Recovering --> Resolving
+    Resolved --> Reclaimable: C5 satisfied
+    Reclaimable --> Forgotten
+```
+
+| Event | Required behavior |
+|---|---|
+| Participant rejects prepare | Decide abort |
+| Coordinator crashes before decision | Recover authoritative transaction state |
+| Coordinator crashes after decision | Resume the recorded decision |
+| Participant unavailable after commit decision | Keep retrying commit |
+| Resolution acknowledgment lost | Query or retry resolution |
+| Prepared participant promoted | Resolve against the eligible new owner |
+| Base identity mismatch | Stop resolution and report corruption |
+| Coordinator decision unavailable | Preserve outstanding prepared state |
+
+A decided commit must never become an abort. Start with explicit, bounded transactional mutation batches. Global serializability and globally consistent cross-namespace read snapshots require additional concurrency control beyond two-phase commit.
+
+**Completion criterion** — Cross-namespace transactions retain one authoritative outcome through coordinator crashes, owner restarts, message duplication, and eligible participant failover.
+
+### Phase 8 — Ownership transfer and failover
+
+Move writable ownership without losing required committed or prepared state.
+
+#### Planned transfer
+
+1. Stop admitting new writes on the current owner.
+2. Drain active transactions.
+3. Establish a final replication position.
+4. Verify target standby eligibility.
+5. Verify outstanding prepared transactions are covered.
+6. Fence the previous owner.
+7. Promote the standby.
+8. Establish a new ownership epoch.
+9. Enable replication for the new owner.
+10. Rebuild the standby topology.
+11. Resume writes.
+
+#### Unplanned failover
+
+Automatic promotion requires proof that the previous owner is fenced, the target has the required durable state, outstanding prepared votes are preserved, acknowledged durability guarantees hold, and the new assignment is authoritative.
+
+Zova's planned promotion mechanism moves path overrides into node-local state so a prepared hold on the main member need not block promotion. See [#402](https://github.com/ata-sesli/zova/issues/402), [#406](https://github.com/ata-sesli/zova/issues/406), and [#416](https://github.com/ata-sesli/zova/issues/416).
+
+- [ ] Implement promotion eligibility checks and planned switchover.
+- [ ] Enforce fencing during transfer.
+- [ ] Recover interrupted promotion.
+- [ ] Reconcile outstanding prepared transactions.
+- [ ] Rebootstrap followers against the new history.
+- [ ] Reject returning stale owners.
+- [ ] Introduce automatic failover only after the phase 6 fencing and phase 7 decision-store guarantees pass safety qualification.
+
+**Completion criterion** — Ownership transfers safely with ordinary writes and outstanding distributed transactions.
+
+### Phase 9 — Change tracking and subscriptions
+
+Provide durable application-level change distribution using native change tracking. Keep the two distribution mechanisms independent.
+
+| Property | Physical replication | Logical change tracking |
+|---|---|---|
+| Purpose | Database synchronization | Application integration |
+| Source | Native replication history | Native tracked tables |
+| Payload | Opaque envelopes | Logical net changes |
+| Consumer | Zova standby | Application or service |
+| Scope | Database set | Selected tracked data |
+| Recovery | Native bootstrap | Consumer reinitialization |
+
+Potential uses include cache invalidation, search index updates, materialized projections, analytics pipelines, application synchronization, and external service notifications.
+
+- [ ] Configure tracked tables and register durable consumers.
+- [ ] Read snapshot-consistent change pages.
+- [ ] Publish changes to JetStream.
+- [ ] Acknowledge native progress after durable publication.
+- [ ] Deduplicate uncertain publications.
+- [ ] Handle expired consumers and subscription reinitialization.
+- [ ] Expose retained and reclaimable storage.
+- [ ] Enforce tracking budgets.
+
+Zova tracks net changes. Avoid promising a complete audit trail of every intermediate mutation. See [#404](https://github.com/ata-sesli/zova/issues/404), [#408](https://github.com/ata-sesli/zova/issues/408), and [#413](https://github.com/ata-sesli/zova/issues/413).
+
+**Completion criterion** — Applications can subscribe to durable logical changes independently of database replication.
+
+### Phase 10 — Rich distributed storage
+
+Expose Zova's broader capabilities through the existing replication infrastructure.
+
+| Storage type | Planned operations |
+|---|---|
+| Objects | Upload, retrieval, streaming writes, content-addressed storage, range reads, manifest-aware access, and local replica reads |
+| Vectors | Collection management, insertion, updates, exact similarity search, local replica search, federated search across compatible namespaces, and bounded result merging |
+| Graphs | Graph creation, node and edge management, neighbor queries, bounded traversal, and local replica traversal |
+| Relational data | Parameterized operations, schema-aware requests, transactional batches, controlled query execution, and cross-namespace mutations |
+
+Keep the replication layer independent of these storage types. Treat cross-namespace graph traversal and distributed query planning as separate future projects.
+
+**Completion criterion** — JLite distributes Zova's principal storage types using the same physical replication infrastructure.
+
+### Phase 11 — Online maintenance and rebalancing
+
+Operate the cluster while applications remain active.
+
+- [ ] Coordinate online index construction and observe progress.
+- [ ] Resume interrupted index operations and cancel maintenance safely.
+- [ ] Coordinate database backups.
+- [ ] Move namespaces between nodes.
+- [ ] Add and remove replicas.
+- [ ] Drain nodes for maintenance.
+- [ ] Monitor storage capacity.
+- [ ] Coordinate schema-version transitions.
+
+Initiate index maintenance on the owner and observe its propagation through physical replication. See [#417](https://github.com/ata-sesli/zova/issues/417) and [#419](https://github.com/ata-sesli/zova/issues/419).
+
+**Completion criterion** — Common maintenance and placement changes can complete without taking the entire cluster offline.
+
+### Phase 12 — Observability and qualification
+
+Establish operational correctness and measurable performance. Add diagnostics and failure tests throughout the preceding milestones.
+
+#### Metrics
+
+| Area | Measurements |
+|---|---|
+| Writes | Throughput, latency, conflicts, retries |
+| Replication | Producer lag, publication lag, received lag, applied lag |
+| Storage | Database size, retained history, transport backlog |
+| Bootstrap | Transfer size, duration, verification failures |
+| Transactions | Prepare latency, decision latency, unresolved participants |
+| Change tracking | Consumer lag, retained bytes, expired consumers |
+| Ownership | Epochs, transitions, promotion duration |
+| Recovery | Restart time, catch-up time, rebootstrap frequency |
+
+#### Failure-testing matrix
+
+- [ ] Owner crash during commit.
+- [ ] Owner crash after successful commit.
+- [ ] Producer crash.
+- [ ] Publisher crash after broker persistence.
+- [ ] Duplicate envelope delivery.
+- [ ] Out-of-order envelope delivery.
+- [ ] Interrupted bootstrap.
+- [ ] Disk exhaustion.
+- [ ] Retention exhaustion.
+- [ ] Network partition.
+- [ ] Broker restart.
+- [ ] Broker data loss.
+- [ ] Standby crash between receive and apply.
+- [ ] Coordinator crash before decision.
+- [ ] Coordinator crash after decision.
+- [ ] Participant crash after prepare.
+- [ ] Promotion with outstanding prepares.
+- [ ] Stale owner returning after promotion.
+- [ ] Interrupted ownership transfer.
+- [ ] Expired change-tracking consumer.
+
+#### Benchmark matrix
+
+1. Standalone Zova.
+2. JLite local namespace.
+3. Replication-enabled owner.
+4. Owner with one standby.
+5. Owner with multiple standbys.
+6. Synchronous received durability.
+7. Synchronous applied durability.
+8. Cross-namespace transactions.
+9. Object-heavy replication.
+10. Vector-heavy replication.
+11. Graph-heavy replication.
+12. Failure recovery under sustained writes.
+13. Online maintenance under sustained writes.
+
+Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) to inform engine requirements. Qualify JLite separately for network and distributed failures.
+
+## 7. Proposed Go project structure
+
+Keep the existing flat package structure during the initial replication rewrite. Introduce internal packages gradually as distributed coordination grows.
+
+```text
+jlite/
+├── cmd/
+│   └── jlite/
+│       └── main.go
+├── internal/
+│   ├── storage/
+│   │   ├── database.go
+│   │   ├── namespace.go
+│   │   ├── writer.go
+│   │   └── reader.go
+│   ├── replication/
+│   │   ├── producer.go
+│   │   ├── publisher.go
+│   │   ├── standby.go
+│   │   ├── bootstrap.go
+│   │   ├── retention.go
+│   │   └── recovery.go
+│   ├── transport/
+│   │   ├── nats.go
+│   │   ├── jetstream.go
+│   │   ├── envelope.go
+│   │   └── framing.go
+│   ├── cluster/
+│   │   ├── membership.go
+│   │   ├── placement.go
+│   │   ├── ownership.go
+│   │   ├── fencing.go
+│   │   └── reconciliation.go
+│   ├── transaction/
+│   │   ├── coordinator.go
+│   │   ├── participant.go
+│   │   ├── decision.go
+│   │   └── recovery.go
+│   ├── changes/
+│   │   ├── consumer.go
+│   │   └── publisher.go
+│   └── diagnostics/
+│       ├── status.go
+│       └── metrics.go
+├── benchmarks/
+├── scripts/
+├── config.go
+├── client.go
+├── node.go
+├── request.go
+├── transaction.go
+└── go.mod
+```
+
+Keep the public package small and application-oriented.
+
+## 8. Existing JLite code disposition
+
+| Decision | Components |
+|---|---|
+| Keep | Configuration validation, node identity, request validation and fingerprinting, idempotency, transaction batching, admission control, NATS connections, authentication |
+| Extend | Namespace assignments and ownership management |
+| Adapted for local operation | CLI, Podman demo, controller recovery, local failure tests |
+| Removed before native integration | Logical change codec, SQL outbox, publisher, manual replica application, replay ledger, custom snapshots, snapshot-based pruning, and their dedicated benchmark runners |
+| Retain for native integration | Protocol v3 framing, controller publication checkpoints, scoped JetStream permissions, and verified directory staging |
+| Pending qualification | Native replication and standby readiness, request retention, and distributed benchmarks |
+
+## 9. Release milestones
+
+| Release | Scope | Deliverable |
+|---|---|---|
+| v0.1 | Phases 0–1 | Standalone Zova 2.0 node |
+| v0.2 | Phases 2–3 | Distributed physical replication |
+| v0.3 | Phase 4 | Bootstrap and automatic recovery |
+| v0.4 | Phase 5 | Consistency and durability policies |
+| v0.5 | Phase 6 | Managed cluster placement and fencing |
+| v0.6 | Phase 7 | Distributed transactions |
+| v0.7 | Phase 8 | Safe ownership transfer |
+| v0.8 | Phase 9 | Durable change subscriptions |
+| v0.9 | Phases 10–11 | Rich storage and online operations |
+| v1.0 | Phase 12 | Qualified distributed storage system |
+
+Testing, observability, and crash recovery accompany every milestone.
+
+## 10. Non-goals for the initial implementation
+
+These exclusions bound the first strategy and release plan. They do not restrict future namespace strategies or require extension points for them today.
+
+- Additional distribution strategies and a generic plugin framework.
+- Active-active writes to the same namespace on independent nodes.
+- Automatic conflict resolution between divergent databases.
+- A custom consensus algorithm or database replication engine.
+- Custom WAL parsing.
+- A generic database backend abstraction.
+- Globally serializable distributed SQL.
+- Arbitrary distributed joins.
+- Transparent global graph traversal.
+- Automatic database sharding.
+- Unrestricted remote SQL execution.
+- Zero-downtime compatibility with the original JLite replication protocol.
+
+## 11. Approved implementation decisions
+
+| Decision | Approved approach |
+|---|---|
+| First distribution strategy | Owner–standby, with placement, replication, consistency, and recovery selected per namespace |
+| Controller persistence | Dedicated Zova database for operational state and recoverable work |
+| Replication unit for owner–standby | One Zova database set per namespace |
+| Initial replication mechanism | Native physical replication |
+| Initial owner count | One per namespace |
+| Transport | NATS and JetStream |
+| Initial write durability | Local commit |
+| Initial read consistency | Local, with optional commit token |
+| Retention policy | Backpressure |
+| Initial placement | Static assignments |
+| Initial concurrency | Serialized batched writer |
+| Distributed commit | Two-phase commit using native prepared transactions |
+| Transaction decision storage | Dedicated replicated JetStream records with verified single-decision semantics and safe retention |
+| Failover | Planned transfer first. Require effective fencing and authoritative decision storage before automatic failover. |
+| Change subscriptions | Native Zova change tracking |
+| Legacy compatibility | Clean protocol break |
+
+## 12. First engineering checkpoint
+
+Target **v0.4** as the first major checkpoint. Deliver one working owner–standby strategy with static assignments, persistent controller Zova, independent namespace databases, native replication, durable transport, automatic synchronization, bounded retention, read-your-writes consistency, configurable write durability, and crash recovery. Verify that two namespaces can use different compatible policies without changing shared controller code.
+
+Subsequent phases build distributed transaction coordination, safe ownership transfer, logical subscriptions, and richer storage access on that foundation.
+
+Zova owns local database correctness and persists controller work. JetStream provides durable communication and shared coordination records. JLite owns distributed correctness, including how each namespace's strategy uses those records.

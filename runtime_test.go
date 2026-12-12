@@ -7,48 +7,18 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nats-server/v2/server"
 )
 
 func runtimeConfig(node string) Config {
-	c := replicaConfig(node)
-	c.Namespaces = append(c.Namespaces, Assignment{Namespace: "project:beta", Owner: "replica", Replicas: []string{"owner"}})
+	c := localConfig()
+	c.NodeID = node
+	c.Namespaces = append(c.Namespaces, Assignment{Namespace: "project:beta", Owner: "owner"})
 	return c
 }
 
-func runtimeServer(t *testing.T, cfg Config) *server.Server {
+func openTestRuntime(t *testing.T, dir string) *Runtime {
 	t.Helper()
-	options := &server.Options{}
-	if err := options.ProcessConfigString("jetstream { sync_interval: always }"); err != nil {
-		t.Fatal(err)
-	}
-	options.Host, options.Port = "127.0.0.1", -1
-	options.JetStream, options.StoreDir = true, t.TempDir()
-	options.NoLog, options.NoSigs = true, true
-	for _, node := range cfg.Nodes {
-		cfg.NodeID = node
-		p, err := NodePermissions(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		options.Users = append(options.Users, &server.User{Username: node, Password: "test-" + node, Permissions: &server.Permissions{Publish: &server.SubjectPermission{Allow: p.Publish}, Subscribe: &server.SubjectPermission{Allow: p.Subscribe}}})
-	}
-	s, err := server.NewServer(options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Shutdown(); s.WaitForShutdown() })
-	go s.Start()
-	if !s.ReadyForConnections(5 * time.Second) {
-		t.Fatal("server not ready")
-	}
-	return s
-}
-
-func openTestRuntime(t *testing.T, dir, url, node string) *Runtime {
-	t.Helper()
-	r, err := OpenRuntime(dir, runtimeConfig(node), testNodeOptions(url, node))
+	r, err := OpenRuntime(dir, runtimeConfig("owner"), DefaultNodeOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,57 +27,38 @@ func openTestRuntime(t *testing.T, dir, url, node string) *Runtime {
 }
 
 func TestRuntimeRoutesNamespacesAndReadsAtSequence(t *testing.T) {
-	s := runtimeServer(t, runtimeConfig("owner"))
-	a := openTestRuntime(t, t.TempDir(), s.ClientURL(), "owner")
-	b := openTestRuntime(t, t.TempDir(), s.ClientURL(), "replica")
-	if got := a.Namespaces(); len(got) != 2 || got[0] != "project:alpha" || got[1] != "project:beta" {
-		t.Fatalf("hosted namespaces: %v", got)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	// Each node owns one namespace and replicates the other.
-	for _, tc := range []struct {
-		owner, replica *Runtime
-		namespace      string
-	}{{a, b, "project:alpha"}, {b, a, "project:beta"}} {
+	r := openTestRuntime(t, t.TempDir())
+	for _, name := range r.Namespaces() {
 		req := testWrite()
-		req.Namespace, req.Value = tc.namespace, []byte(tc.namespace)
-		if _, err := tc.replica.Write(ctx, req); !errors.Is(err, ErrNotOwner) {
-			t.Fatalf("%s replica write: %v", tc.namespace, err)
-		}
-		written, err := tc.owner.Write(ctx, req)
-		if err != nil {
+		req.Namespace = name
+		req.Mutations[0].Value = []byte(name)
+		if _, err := r.Write(t.Context(), req); err != nil {
 			t.Fatal(err)
 		}
-		read := ReadRequest{Namespace: tc.namespace, Key: req.Key, MinSequence: written.Sequence}
-		got, err := tc.replica.Read(ctx, read)
-		if err != nil || !got.Found || string(got.Value) != tc.namespace || got.AppliedSequence != written.Sequence {
-			t.Fatalf("%s read at sequence: %+v %v", tc.namespace, got, err)
+	}
+	for _, name := range r.Namespaces() {
+		req := ReadRequest{Namespace: name, Key: "document", MinSequence: 1}
+		got, err := r.Read(t.Context(), req)
+		if err != nil || string(got.Value) != name {
+			t.Fatalf("%s: %+v %v", name, got, err)
 		}
-		read.MinSequence++
-		if got, err := tc.replica.Get(read); !errors.Is(err, ErrNotApplied) || got.AppliedSequence != written.Sequence || got.Found {
-			t.Fatalf("%s read ahead: %+v %v", tc.namespace, got, err)
-		}
-		short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
-		_, err = tc.owner.Read(short, read)
-		stop()
-		if !errors.Is(err, ErrNotApplied) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("%s bounded wait: %v", tc.namespace, err)
+		req.MinSequence++
+		if _, err := r.Get(req); !errors.Is(err, ErrNotApplied) {
+			t.Fatal(err)
 		}
 	}
-	if _, err := a.Get(ReadRequest{Namespace: "project:missing", Key: "document"}); !errors.Is(err, ErrUnknownNamespace) {
-		t.Fatalf("unknown namespace: %v", err)
-	}
-	other := openTestRuntime(t, t.TempDir(), s.ClientURL(), "other")
-	if _, err := other.Get(ReadRequest{Namespace: "project:beta", Key: "document"}); !errors.Is(err, ErrNotAssigned) {
-		t.Fatalf("unhosted namespace: %v", err)
-	}
-	if err := a.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, st := range a.Statuses() {
-		if !st.Closing || st.Ready {
-			t.Fatalf("status after close: %+v", st)
+}
+
+func TestRuntimeRejectsStandbysBeforeCreatingStorage(t *testing.T) {
+	for _, node := range []string{"owner", "replica"} {
+		cfg := testConfig()
+		cfg.NodeID = node
+		dir := t.TempDir()
+		if _, err := OpenRuntime(dir, cfg, DefaultNodeOptions()); !errors.Is(err, ErrReplicationUnavailable) {
+			t.Fatalf("%s: %v", node, err)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("unexpected files %v %v", entries, err)
 		}
 	}
 }
@@ -115,10 +66,10 @@ func TestRuntimeRoutesNamespacesAndReadsAtSequence(t *testing.T) {
 func TestRuntimeIsolatesNamespaceThatFailsToOpen(t *testing.T) {
 	dir := t.TempDir()
 	// A directory in place of the database file makes only this namespace fail.
-	if err := os.Mkdir(filepath.Join(dir, "project:beta.zova"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "namespaces", "project:beta", "main.zova"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	r := openTestRuntime(t, dir, "nats://127.0.0.1:1", "owner")
+	r := openTestRuntime(t, dir)
 	if _, err := r.Write(context.Background(), testWrite()); err != nil {
 		t.Fatalf("healthy namespace: %v", err)
 	}

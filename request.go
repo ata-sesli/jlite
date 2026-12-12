@@ -17,7 +17,7 @@ var ErrInvalidRequest = errors.New("invalid request")
 // ErrRequestConflict means a request identity was reused for different content.
 var ErrRequestConflict = errors.New("request identity conflicts with stored write")
 
-// Operation identifies a mutation. Reads are not replicated mutations.
+// Operation identifies a mutation's type. Reads are not replicated mutations.
 type Operation string
 
 const (
@@ -25,17 +25,44 @@ const (
 	Delete Operation = "delete"
 )
 
-// WriteRequest is one atomic keyed-record mutation. RequestID is scoped to
-// Namespace and must be reused unchanged when retrying the same operation.
-type WriteRequest struct {
-	RequestID string    `json:"request_id"`
-	Namespace string    `json:"namespace"`
+// Mutation is one typed operation inside a write. Operation selects the type;
+// keyed-record put and delete are the only types so far.
+type Mutation struct {
 	Operation Operation `json:"operation"`
 	Key       string    `json:"key"`
 	Value     []byte    `json:"value"`
 }
 
-// Validate checks mutation shape and configured record limits.
+func (m Mutation) validate(l Limits) error {
+	if err := validateKey(m.Key, l); err != nil {
+		return err
+	}
+	switch m.Operation {
+	case Put:
+		if len(m.Value) > l.MaxValueBytes {
+			return fmt.Errorf("%w: value exceeds byte limit", ErrInvalidRequest)
+		}
+	case Delete:
+		if len(m.Value) != 0 {
+			return fmt.Errorf("%w: delete cannot carry a value", ErrInvalidRequest)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported operation", ErrInvalidRequest)
+	}
+	return nil
+}
+
+// WriteRequest is an ordered list of mutations that commit together or not at
+// all on the local owner. RequestID is scoped to Namespace and
+// must be reused unchanged when retrying the same write.
+type WriteRequest struct {
+	RequestID string     `json:"request_id"`
+	Namespace string     `json:"namespace"`
+	Mutations []Mutation `json:"mutations"`
+}
+
+// Validate checks request shape and configured record limits. The number of
+// mutations is bounded by the encoded request size, not counted separately.
 func (r WriteRequest) Validate(l Limits) error {
 	if err := l.validate(); err != nil {
 		return err
@@ -43,22 +70,34 @@ func (r WriteRequest) Validate(l Limits) error {
 	if !validID(r.RequestID) || !validID(r.Namespace) {
 		return fmt.Errorf("%w: invalid request or namespace identity", ErrInvalidRequest)
 	}
-	if err := validateKey(r.Key, l); err != nil {
-		return err
+	if len(r.Mutations) == 0 {
+		return fmt.Errorf("%w: a write needs at least one mutation", ErrInvalidRequest)
 	}
-	switch r.Operation {
-	case Put:
-		if len(r.Value) > l.MaxValueBytes {
-			return fmt.Errorf("%w: value exceeds byte limit", ErrInvalidRequest)
+	// Bound aggregate input before allocating an encoded request. Each
+	// mutation contributes at least 32 bytes of JSON field names and syntax.
+	left := l.MaxRequestBytes
+	for _, m := range r.Mutations {
+		if left < 32 || len(m.Key) > left-32 || len(m.Value) > left-32-len(m.Key) {
+			return ErrInvalidRequest
 		}
-	case Delete:
-		if len(r.Value) != 0 {
-			return fmt.Errorf("%w: delete cannot carry a value", ErrInvalidRequest)
+		left -= 32 + len(m.Key) + len(m.Value)
+		if err := m.validate(l); err != nil {
+			return err
 		}
-	default:
-		return fmt.Errorf("%w: unsupported operation", ErrInvalidRequest)
 	}
 	return nil
+}
+
+// normalized returns a copy that shares no memory with r, with nil and empty
+// values made identical.
+func (r WriteRequest) normalized() WriteRequest {
+	mutations := make([]Mutation, len(r.Mutations))
+	for i, m := range r.Mutations {
+		m.Value = normalizedValue(m.Value)
+		mutations[i] = m
+	}
+	r.Mutations = mutations
+	return r
 }
 
 // WriteResult describes a locally committed write, not publication or replica
@@ -69,7 +108,7 @@ type WriteResult struct {
 }
 
 // StoredWrite is the durable retry metadata committed with a write's data.
-// Writer persists this metadata atomically with the record and outbox entry.
+// Writer persists this metadata atomically with the records.
 type StoredWrite struct {
 	RequestID   string
 	Fingerprint string
@@ -77,17 +116,16 @@ type StoredWrite struct {
 }
 
 // Fingerprint hashes a canonical structured payload, excluding RequestID.
-// Nil and empty put values are the same record; neither is a deletion.
+// Mutation order is part of it. Nil and empty put values are the same record;
+// neither is a deletion.
 func (r WriteRequest) Fingerprint(l Limits) (string, error) {
 	if err := r.Validate(l); err != nil {
 		return "", err
 	}
 	payload := struct {
-		Namespace string    `json:"namespace"`
-		Operation Operation `json:"operation"`
-		Key       string    `json:"key"`
-		Value     []byte    `json:"value"`
-	}{r.Namespace, r.Operation, r.Key, normalizedValue(r.Value)}
+		Namespace string     `json:"namespace"`
+		Mutations []Mutation `json:"mutations"`
+	}{r.Namespace, r.normalized().Mutations}
 	wire, err := json.Marshal(payload)
 	if err != nil {
 		return "", err

@@ -35,7 +35,7 @@ func TestConfigRejectsConflictingAssignments(t *testing.T) {
 		{"zero limits", func(c *Config) { c.Limits = Limits{} }},
 		{"unbounded wait", func(c *Config) { c.Limits.BatchWait = 0 }},
 		{"negative limit", func(c *Config) { c.Limits.MaxValueBytes = -1 }},
-		{"batch too small", func(c *Config) { c.Limits.MaxBatchBytes = c.Limits.MaxChangeBytes - 1 }},
+		{"batch too small", func(c *Config) { c.Limits.MaxBatchBytes = c.Limits.MaxRequestBytes - 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testConfig()
@@ -47,26 +47,19 @@ func TestConfigRejectsConflictingAssignments(t *testing.T) {
 	}
 }
 
-func TestNamespaceSubjectRejectsUnsafeNames(t *testing.T) {
+func TestNamespaceRejectsUnsafeNames(t *testing.T) {
 	for _, name := range []string{"", "a.b", "*", "a>", "a b", "a\n", "a/b", "a\\b", "a\x00", "é", "-a"} {
 		c := testConfig()
 		c.Namespaces[0].Namespace = name
 		if err := c.Validate(); err == nil {
 			t.Errorf("accepted namespace %q", name)
 		}
-		if _, err := ChangeSubject(name); err == nil {
-			t.Errorf("created subject for %q", name)
-		}
-	}
-	got, err := ChangeSubject("project:alpha")
-	if err != nil || got != "jlite.changes.project:alpha" {
-		t.Fatalf("subject = %q, %v", got, err)
 	}
 }
 
 func TestConfiguredOwnerWritesAndAssignedNodesRead(t *testing.T) {
 	c := testConfig()
-	r := WriteRequest{RequestID: "request-1", Namespace: "project:alpha", Operation: Put, Key: "document", Value: []byte("hello")}
+	r := WriteRequest{RequestID: "request-1", Namespace: "project:alpha", Mutations: []Mutation{{Operation: Put, Key: "document", Value: []byte("hello")}}}
 	if err := c.ValidateWrite(r); err != nil {
 		t.Fatal(err)
 	}
@@ -74,11 +67,11 @@ func TestConfiguredOwnerWritesAndAssignedNodesRead(t *testing.T) {
 	if err := c.ValidateWrite(r); !errors.Is(err, ErrNotOwner) {
 		t.Fatalf("replica write = %v", err)
 	}
-	if err := c.ValidateRead(ReadRequest{Namespace: r.Namespace, Key: r.Key}); err != nil {
+	if err := c.ValidateRead(ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key}); err != nil {
 		t.Fatal(err)
 	}
 	c.NodeID = "other"
-	if err := c.ValidateRead(ReadRequest{Namespace: r.Namespace, Key: r.Key}); !errors.Is(err, ErrNotAssigned) {
+	if err := c.ValidateRead(ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key}); !errors.Is(err, ErrNotAssigned) {
 		t.Fatalf("unassigned read = %v", err)
 	}
 	c.NodeID = "owner"
@@ -90,7 +83,7 @@ func TestConfiguredOwnerWritesAndAssignedNodesRead(t *testing.T) {
 
 func TestDefaultLimitsAreBounded(t *testing.T) {
 	l := DefaultLimits()
-	if l.MaxKeyBytes != 256 || l.MaxValueBytes != 64<<10 || l.MaxChangeBytes != 128<<10 ||
+	if l.MaxKeyBytes != 256 || l.MaxValueBytes != 64<<10 || l.MaxRequestBytes != 128<<10 ||
 		l.MaxBatchOperations != 500 || l.MaxBatchBytes != 1<<20 || l.BatchWait != 10*time.Millisecond {
 		t.Fatalf("unexpected defaults: %+v", l)
 	}

@@ -9,35 +9,106 @@ import (
 )
 
 // Runtime hosts every namespace assigned to the local node, one Node and one
-// database file per namespace. Namespaces share nothing but the process.
+// database per namespace, with a separate persistent controller.
 type Runtime struct {
-	cfg    Config
-	hosted []string
-	nodes  map[string]*Node
-	failed map[string]error
+	dir        string
+	options    NodeOptions
+	reconcile  sync.Mutex   // serialize opens and shutdown, never held by requests
+	mu         sync.RWMutex // protects nodes and failed
+	closed     bool
+	controller *controller
+	closeOnce  sync.Once
+	closeErr   error
+	cfg        Config
+	hosted     []string
+	nodes      map[string]*Node
+	failed     map[string]error
 }
 
-// OpenRuntime opens dir/<namespace>.zova for each hosted namespace. A namespace
+// OpenRuntime reconciles static assignments and reopens each hosted namespace. A namespace
 // that fails to open is reported by Status and rejects requests; it does not
-// prevent the others from starting and is not retried until the next open.
+// prevent the others from starting and can be retried with RetryOpen.
 func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	r := &Runtime{cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
+	cfg = cfg.normalized()
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range cfg.Namespaces {
+		if a.hosts(cfg.NodeID) && len(a.Replicas) != 0 {
+			return nil, fmt.Errorf("%s: %w", a.Namespace, ErrReplicationUnavailable)
+		}
+	}
+	c, err := openController(dir, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open controller: %w", err)
+	}
+	r := &Runtime{dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
 	for _, a := range cfg.Namespaces {
 		if !a.hosts(cfg.NodeID) {
 			continue
 		}
 		r.hosted = append(r.hosted, a.Namespace)
-		n, err := OpenNode(filepath.Join(dir, a.Namespace+".zova"), a.Namespace, cfg, o)
-		if err != nil {
-			r.failed[a.Namespace] = err
-			continue
+		if err := r.open(a); err != nil {
+			return nil, errors.Join(err, r.Close())
 		}
-		r.nodes[a.Namespace] = n
 	}
 	return r, nil
+}
+
+// open returns controller failures directly and isolates storage failures
+// to the affected namespace. Publish the node only after recording the result.
+func (r *Runtime) open(a Assignment) error {
+	initialized, err := r.controller.initialized(a)
+	if err != nil {
+		return err
+	}
+	path, failure := namespacePath(r.dir, a.Namespace, initialized)
+	var n *Node
+	if failure == nil {
+		n, failure = OpenNode(path, a.Namespace, r.cfg, r.options)
+	}
+	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {
+		if n != nil {
+			return errors.Join(err, n.Close())
+		}
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if failure != nil {
+		r.failed[a.Namespace] = failure
+	} else {
+		delete(r.failed, a.Namespace)
+		r.nodes[a.Namespace] = n
+	}
+	return nil
+}
+
+// RetryOpen retries a failed local open using the original static assignment.
+// It never restarts a running node.
+func (r *Runtime) RetryOpen(namespace string) error {
+	r.reconcile.Lock()
+	defer r.reconcile.Unlock()
+	if r.closed {
+		return ErrNodeClosed
+	}
+	if r.failed[namespace] == nil {
+		_, err := r.node(namespace)
+		return err
+	}
+	a, err := r.cfg.assignment(namespace)
+	if err != nil {
+		return err
+	}
+	if err := r.open(a); err != nil {
+		return err
+	}
+	_, err = r.node(namespace)
+	return err
 }
 
 // Namespaces lists the hosted namespaces in configuration order.
@@ -46,6 +117,8 @@ func (r *Runtime) Namespaces() []string {
 }
 
 func (r *Runtime) node(namespace string) (*Node, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if n := r.nodes[namespace]; n != nil {
 		return n, nil
 	}
@@ -88,10 +161,13 @@ func (r *Runtime) Read(ctx context.Context, request ReadRequest) (ReadResult, er
 // Status reports one hosted namespace. A namespace that failed to open is
 // returned as blocked with its open error.
 func (r *Runtime) Status(namespace string) (NodeStatus, error) {
-	n, err := r.node(namespace)
-	if failure := r.failed[namespace]; failure != nil {
+	r.mu.RLock()
+	failure := r.failed[namespace]
+	r.mu.RUnlock()
+	if failure != nil {
 		return NodeStatus{NodeID: r.cfg.NodeID, Namespace: namespace, LastError: failure.Error(), Blocked: failure.Error()}, nil
 	}
+	n, err := r.node(namespace)
 	if err != nil {
 		return NodeStatus{}, err
 	}
@@ -114,6 +190,14 @@ func (r *Runtime) Statuses() []NodeStatus {
 
 // Close shuts every namespace down concurrently and joins their errors.
 func (r *Runtime) Close() error {
+	r.closeOnce.Do(func() { r.closeErr = r.close() })
+	return r.closeErr
+}
+
+func (r *Runtime) close() error {
+	r.reconcile.Lock()
+	r.closed = true
+	r.reconcile.Unlock()
 	var wg sync.WaitGroup
 	errs := make([]error, len(r.hosted))
 	for i, namespace := range r.hosted {
@@ -126,5 +210,5 @@ func (r *Runtime) Close() error {
 		}
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	return errors.Join(append(errs, r.controller.close())...)
 }

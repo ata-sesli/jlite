@@ -12,6 +12,12 @@ import (
 	zova "github.com/ata-sesli/zova/bindings/go"
 )
 
+func localConfig() Config {
+	c := testConfig()
+	c.Namespaces[0].Replicas = nil
+	return c
+}
+
 func openTestWriter(t *testing.T, path string, cfg Config, options WriterOptions) *Writer {
 	t.Helper()
 	w, err := OpenWriter(path, "project:alpha", cfg, options)
@@ -27,12 +33,12 @@ func openTestWriter(t *testing.T, path string, cfg Config, options WriterOptions
 }
 
 func TestWriterSameBatchDuplicatesAndConflicts(t *testing.T) {
-	w := openTestWriter(t, filepath.Join(t.TempDir(), "batch.zova"), testConfig(), DefaultWriterOptions())
+	w := openTestWriter(t, filepath.Join(t.TempDir(), "batch.zova"), localConfig(), DefaultWriterOptions())
 	r := testWrite()
-	conflict := r
-	conflict.Value = []byte("different")
-	other := r
-	other.RequestID, other.Key = "req-2", "other"
+	conflict := r.normalized()
+	conflict.Mutations[0].Value = []byte("different")
+	other := r.normalized()
+	other.RequestID, other.Mutations[0].Key = "req-2", "other"
 	w.mu.Lock()
 	results := w.applyBatch([]*queuedWrite{{request: r}, {request: r}, {request: conflict}, {request: other}})
 	w.mu.Unlock()
@@ -41,23 +47,23 @@ func TestWriterSameBatchDuplicatesAndConflicts(t *testing.T) {
 		t.Fatalf("same batch results = %+v", results)
 	}
 	s, err := w.State()
-	if err != nil || s.Sequence != 2 || s.OutboxCount != 2 {
+	if err != nil || s.Sequence != 2 {
 		t.Fatalf("same-batch duplicates changed state: %+v, %v", s, err)
 	}
 }
 
 func TestWriterRollsBackWholeBatchOnStorageError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollback.zova")
-	w := openTestWriter(t, path, testConfig(), DefaultWriterOptions())
+	w := openTestWriter(t, path, localConfig(), DefaultWriterOptions())
 	w.mu.Lock()
-	err := w.db.Exec(`CREATE TRIGGER fail_second BEFORE INSERT ON jlite_outbox WHEN NEW.sequence=2 BEGIN SELECT RAISE(ABORT,'storage failure'); END;`)
+	err := w.db.Exec(`CREATE TRIGGER fail_second BEFORE INSERT ON jlite_requests WHEN NEW.sequence=2 BEGIN SELECT RAISE(ABORT,'storage failure'); END;`)
 	if err != nil {
 		w.mu.Unlock()
 		t.Fatal(err)
 	}
 	r := testWrite()
-	second := r
-	second.RequestID, second.Key = "req-2", "other"
+	second := r.normalized()
+	second.RequestID, second.Mutations[0].Key = "req-2", "other"
 	results := w.applyBatch([]*queuedWrite{{request: r}, {request: second}})
 	w.mu.Unlock()
 	for _, result := range results {
@@ -73,28 +79,57 @@ func TestWriterRollsBackWholeBatchOnStorageError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, table := range []string{"jlite_records", "jlite_requests", "jlite_outbox"} {
+	for _, table := range []string{"jlite_records", "jlite_requests"} {
 		if got := queryInt(t, db, "SELECT count(*) FROM "+table); got != 0 {
 			t.Fatalf("rollback left %d %s rows", got, table)
 		}
 	}
-	if got := queryInt(t, db, "SELECT outbox_bytes FROM jlite_state"); got != 0 {
-		t.Fatalf("rollback left outbox bytes %d", got)
+	if got := queryInt(t, db, "SELECT sequence FROM jlite_state"); got != 0 {
+		t.Fatalf("rollback left sequence %d", got)
+	}
+}
+
+func TestWriterRollsBackEarlierMutationsOfFailedWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "partial.zova")
+	w := openTestWriter(t, path, localConfig(), DefaultWriterOptions())
+	w.mu.Lock()
+	err := w.db.Exec(`CREATE TRIGGER fail_key BEFORE INSERT ON jlite_records WHEN NEW.key='fails' BEGIN SELECT RAISE(ABORT,'storage failure'); END;`)
+	w.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := testWrite()
+	r.Mutations = append(r.Mutations, Mutation{Operation: Put, Key: "fails", Value: []byte("x")})
+	if _, err := w.Write(context.Background(), r); !errors.Is(err, ErrWriterFailed) {
+		t.Fatalf("partial write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := zova.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, table := range []string{"jlite_records", "jlite_requests"} {
+		if got := queryInt(t, db, "SELECT count(*) FROM "+table); got != 0 {
+			t.Fatalf("failed write left %d %s rows", got, table)
+		}
 	}
 }
 
 func TestWriterCopiesConfigAndRejectsBadOptions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "copied.zova")
-	cfg := testConfig()
+	cfg := localConfig()
 	options := DefaultWriterOptions()
-	options.MaxOutboxBytes = 0
+	options.MaxPendingOperations = 0
 	if _, err := OpenWriter(path, "project:alpha", cfg, options); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("invalid capacity: %v", err)
 	}
 	w := openTestWriter(t, path, cfg, DefaultWriterOptions())
 	cfg.Nodes[0] = "changed"
 	cfg.Namespaces[0].Owner = "other"
-	cfg.Namespaces[0].Replicas[0] = "other"
+
 	if _, err := w.Write(context.Background(), testWrite()); err != nil {
 		t.Fatalf("writer retained caller configuration: %v", err)
 	}
@@ -119,14 +154,14 @@ func waitPending(t *testing.T, w *Writer, count int) {
 func TestWriterAdmissionCancellationAndCloseDrain(t *testing.T) {
 	for _, mode := range []string{"count", "bytes"} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := testConfig()
+			cfg := localConfig()
 			cfg.Limits.BatchWait = time.Hour
-			cfg.Limits.MaxChangeBytes = 256
+			cfg.Limits.MaxRequestBytes = 160
 			opts := DefaultWriterOptions()
 			if mode == "count" {
 				opts.MaxPendingOperations = 1
 			} else {
-				opts.MaxPendingBytes = 256
+				opts.MaxPendingBytes = 160
 			}
 			path := filepath.Join(t.TempDir(), "admission.zova")
 			w := openTestWriter(t, path, cfg, opts)
@@ -158,7 +193,7 @@ func TestWriterAdmissionCancellationAndCloseDrain(t *testing.T) {
 				t.Fatalf("lost response retry: %+v %v", result, err)
 			}
 			s, err := w.State()
-			if err != nil || s.OutboxCount != 1 || s.PendingOperations != 0 || s.PendingBytes != 0 {
+			if err != nil || s.Sequence != 1 || s.PendingOperations != 0 || s.PendingBytes != 0 {
 				t.Fatalf("drain state: %+v %v", s, err)
 			}
 		})
@@ -168,19 +203,19 @@ func TestWriterAdmissionCancellationAndCloseDrain(t *testing.T) {
 func TestWriterBatchesRespectOperationAndByteBounds(t *testing.T) {
 	for _, mode := range []string{"count", "bytes"} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := testConfig()
+			cfg := localConfig()
 			cfg.Limits.BatchWait = 100 * time.Millisecond
 			if mode == "count" {
 				cfg.Limits.MaxBatchOperations = 2
 			} else {
-				cfg.Limits.MaxChangeBytes = 256
-				cfg.Limits.MaxBatchBytes = 512
+				cfg.Limits.MaxRequestBytes = 160
+				cfg.Limits.MaxBatchBytes = 260
 			}
 			w := openTestWriter(t, filepath.Join(t.TempDir(), "batches.zova"), cfg, DefaultWriterOptions())
 			w.mu.Lock()
-			err := w.db.Exec(`CREATE TABLE batch_sizes(operations INTEGER, bytes INTEGER);
+			err := w.db.Exec(`CREATE TABLE batch_sizes(operations INTEGER);
 			CREATE TRIGGER capture_batch AFTER UPDATE OF sequence ON jlite_state WHEN NEW.sequence>OLD.sequence BEGIN
-			INSERT INTO batch_sizes VALUES(NEW.sequence-OLD.sequence,(SELECT sum(length(payload)) FROM jlite_outbox WHERE sequence>OLD.sequence AND sequence<=NEW.sequence)); END;`)
+			INSERT INTO batch_sizes VALUES(NEW.sequence-OLD.sequence); END;`)
 			w.mu.Unlock()
 			if err != nil {
 				t.Fatal(err)
@@ -192,7 +227,7 @@ func TestWriterBatchesRespectOperationAndByteBounds(t *testing.T) {
 				go func() {
 					r := testWrite()
 					r.RequestID = fmt.Sprintf("req-%d", i)
-					r.Key = fmt.Sprintf("key-%d", i)
+					r.Mutations[0].Key = fmt.Sprintf("key-%d", i)
 					result, err := w.Write(ctx, r)
 					responses <- writeOutcome{result, err}
 				}()
@@ -210,11 +245,11 @@ func TestWriterBatchesRespectOperationAndByteBounds(t *testing.T) {
 			}
 			w.mu.Lock()
 			maxOps := queryInt(t, w.db, "SELECT max(operations) FROM batch_sizes")
-			maxBytes := queryInt(t, w.db, "SELECT max(bytes) FROM batch_sizes")
+
 			batches := queryInt(t, w.db, "SELECT count(*) FROM batch_sizes")
 			w.mu.Unlock()
-			if maxOps > int64(cfg.Limits.MaxBatchOperations) || maxBytes > int64(cfg.Limits.MaxBatchBytes) || batches >= 6 {
-				t.Fatalf("batch bounds/grouping: ops=%d bytes=%d transactions=%d", maxOps, maxBytes, batches)
+			if maxOps > int64(cfg.Limits.MaxBatchOperations) || mode == "bytes" && maxOps > 2 || batches >= 6 {
+				t.Fatalf("batch bounds/grouping: ops=%d transactions=%d", maxOps, batches)
 			}
 		})
 	}
@@ -222,8 +257,8 @@ func TestWriterBatchesRespectOperationAndByteBounds(t *testing.T) {
 
 func TestWriterSingleHandleAndUnownedDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "single.zova")
-	w := openTestWriter(t, path, testConfig(), DefaultWriterOptions())
-	if other, err := OpenWriter(path, "project:alpha", testConfig(), DefaultWriterOptions()); !errors.Is(err, ErrWriterBusy) {
+	w := openTestWriter(t, path, localConfig(), DefaultWriterOptions())
+	if other, err := OpenWriter(path, "project:alpha", localConfig(), DefaultWriterOptions()); !errors.Is(err, ErrWriterBusy) {
 		if other != nil {
 			_ = other.Close()
 		}
@@ -232,7 +267,7 @@ func TestWriterSingleHandleAndUnownedDatabase(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	w = openTestWriter(t, path, testConfig(), DefaultWriterOptions())
+	w = openTestWriter(t, path, localConfig(), DefaultWriterOptions())
 	path = filepath.Join(t.TempDir(), "unowned.zova")
 	db, err := zova.Create(path)
 	if err != nil {
@@ -241,7 +276,7 @@ func TestWriterSingleHandleAndUnownedDatabase(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if other, err := OpenWriter(path, "project:alpha", testConfig(), DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
+	if other, err := OpenWriter(path, "project:alpha", localConfig(), DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
 		if other != nil {
 			_ = other.Close()
 		}
@@ -251,24 +286,16 @@ func TestWriterSingleHandleAndUnownedDatabase(t *testing.T) {
 
 func TestWriterCommitRetryAndReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "owner.zova")
-	cfg := testConfig()
+	cfg := localConfig()
 	w := openTestWriter(t, path, cfg, DefaultWriterOptions())
 	r := testWrite()
 	result, err := w.Write(context.Background(), r)
 	if err != nil || result.Sequence != 1 {
 		t.Fatalf("write = %+v, %v", result, err)
 	}
-	read, err := w.Get(ReadRequest{Namespace: r.Namespace, Key: r.Key})
-	if err != nil || !read.Found || !bytes.Equal(read.Value, r.Value) || read.AppliedSequence != 1 {
+	read, err := w.Get(ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key})
+	if err != nil || !read.Found || !bytes.Equal(read.Value, r.Mutations[0].Value) || read.AppliedSequence != 1 {
 		t.Fatalf("read = %+v, %v", read, err)
-	}
-	entry, found, err := w.NextOutbox()
-	if err != nil || !found || entry.Sequence != 1 {
-		t.Fatalf("outbox = %+v, %v", entry, err)
-	}
-	change, err := DecodeChange(entry.Payload, cfg)
-	if err != nil || change.ID != entry.ID || change.Request.RequestID != r.RequestID {
-		t.Fatalf("change = %+v, %v", change, err)
 	}
 	before, err := w.State()
 	if err != nil {
@@ -283,36 +310,32 @@ func TestWriterCommitRetryAndReopen(t *testing.T) {
 		t.Fatalf("retry = %+v, %v", retry, err)
 	}
 	after, err := w.State()
-	if err != nil || before.DatabaseID != after.DatabaseID || after.Sequence != 1 || after.OutboxCount != 1 || after.OutboxBytes != int64(len(entry.Payload)) {
+	if err != nil || before.DatabaseID != after.DatabaseID || after.Sequence != 1 {
 		t.Fatalf("reopened state = %+v, %v", after, err)
 	}
-	r.Value = []byte("conflict")
+	r.Mutations[0].Value = []byte("conflict")
 	if _, err := w.Write(context.Background(), r); !errors.Is(err, ErrRequestConflict) {
 		t.Fatalf("conflict = %v", err)
-	}
-	entry2, _, err := w.NextOutbox()
-	if err != nil || !bytes.Equal(entry.Payload, entry2.Payload) {
-		t.Fatal("retry changed immutable outbox payload")
 	}
 }
 
 func TestWriterDeleteEmptyValueAndInvalidIsolation(t *testing.T) {
-	w := openTestWriter(t, filepath.Join(t.TempDir(), "owner.zova"), testConfig(), DefaultWriterOptions())
+	w := openTestWriter(t, filepath.Join(t.TempDir(), "owner.zova"), localConfig(), DefaultWriterOptions())
 	r := testWrite()
-	r.Value = nil
+	r.Mutations[0].Value = nil
 	if _, err := w.Write(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
-	got, err := w.Get(ReadRequest{Namespace: r.Namespace, Key: r.Key})
+	got, err := w.Get(ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key})
 	if err != nil || !got.Found || len(got.Value) != 0 {
 		t.Fatalf("empty put = %+v, %v", got, err)
 	}
 	r.RequestID = "bad"
-	r.Operation = "unsupported"
+	r.Mutations[0].Operation = "unsupported"
 	if _, err := w.Write(context.Background(), r); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("invalid = %v", err)
 	}
-	r.Operation, r.RequestID = Delete, "delete-1"
+	r.Mutations[0].Operation, r.RequestID = Delete, "delete-1"
 	result, err := w.Write(context.Background(), r)
 	if err != nil || result.Sequence != 2 {
 		t.Fatalf("delete = %+v, %v", result, err)
@@ -321,49 +344,15 @@ func TestWriterDeleteEmptyValueAndInvalidIsolation(t *testing.T) {
 	if err != nil || retry != result {
 		t.Fatalf("delete retry = %+v, %v", retry, err)
 	}
-	got, err = w.Get(ReadRequest{Namespace: r.Namespace, Key: r.Key})
+	got, err = w.Get(ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key})
 	if err != nil || got.Found || got.AppliedSequence != 2 {
 		t.Fatalf("deleted read = %+v, %v", got, err)
 	}
 }
 
-func TestWriterOutboxLimitPersistsAndAllowsRetries(t *testing.T) {
-	cfg := testConfig()
-	r := testWrite()
-	change, _ := cfg.NewChange(r, 1)
-	payload, _ := change.Encode(cfg)
-	opts := DefaultWriterOptions()
-	opts.MaxOutboxBytes = int64(len(payload))
-	path := filepath.Join(t.TempDir(), "limited.zova")
-	w := openTestWriter(t, path, cfg, opts)
-	first, err := w.Write(context.Background(), r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.RequestID = "req-2"
-	if _, err := w.Write(context.Background(), r); !errors.Is(err, ErrOutboxFull) {
-		t.Fatalf("full outbox = %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	w = openTestWriter(t, path, cfg, opts)
-	if _, err := w.Write(context.Background(), r); !errors.Is(err, ErrOutboxFull) {
-		t.Fatalf("reopened full outbox = %v", err)
-	}
-	r.RequestID = "req-1"
-	if result, err := w.Write(context.Background(), r); err != nil || result != first {
-		t.Fatalf("full outbox retry = %+v, %v", result, err)
-	}
-	s, err := w.State()
-	if err != nil || s.Sequence != 1 || s.OutboxCount != 1 {
-		t.Fatalf("failed admission mutated state: %+v %v", s, err)
-	}
-}
-
 func TestWriterRejectsReopenIdentityMismatch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "identity.zova")
-	cfg := testConfig()
+	cfg := localConfig()
 	w := openTestWriter(t, path, cfg, DefaultWriterOptions())
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
@@ -373,12 +362,12 @@ func TestWriterRejectsReopenIdentityMismatch(t *testing.T) {
 	if _, err := OpenWriter(path, "project:alpha", cfg, DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
 		t.Fatalf("wrong node = %v", err)
 	}
-	cfg = testConfig()
+	cfg = localConfig()
 	cfg.Namespaces[0].Namespace = "different"
 	if _, err := OpenWriter(path, "different", cfg, DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
 		t.Fatalf("wrong namespace = %v", err)
 	}
-	cfg = testConfig()
+	cfg = localConfig()
 	cfg.NodeID = "replica"
 	if _, err := OpenWriter(path, "project:alpha", cfg, DefaultWriterOptions()); !errors.Is(err, ErrNotOwner) {
 		t.Fatalf("replica writer = %v", err)
@@ -387,7 +376,7 @@ func TestWriterRejectsReopenIdentityMismatch(t *testing.T) {
 
 func TestWriterCommitFailureRollsBackAndRequiresReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "failure.zova")
-	w := openTestWriter(t, path, testConfig(), DefaultWriterOptions())
+	w := openTestWriter(t, path, localConfig(), DefaultWriterOptions())
 	// Real deferred constraint: the mutations succeed, but COMMIT fails.
 	w.mu.Lock()
 	err := w.db.Exec(`CREATE TABLE failure_parent(id INTEGER PRIMARY KEY);
@@ -410,7 +399,7 @@ func TestWriterCommitFailureRollsBackAndRequiresReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"jlite_records", "jlite_requests", "jlite_outbox", "failure_child"} {
+	for _, table := range []string{"jlite_records", "jlite_requests", "failure_child"} {
 		if got := queryInt(t, db, "SELECT count(*) FROM "+table); got != 0 {
 			t.Fatalf("rollback left %d rows in %s", got, table)
 		}
@@ -424,8 +413,47 @@ func TestWriterCommitFailureRollsBackAndRequiresReopen(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	w = openTestWriter(t, path, testConfig(), DefaultWriterOptions())
+	w = openTestWriter(t, path, localConfig(), DefaultWriterOptions())
 	if result, err := w.Write(context.Background(), testWrite()); err != nil || result.Sequence != 1 {
 		t.Fatalf("recovered write = %+v %v", result, err)
+	}
+}
+
+func TestWriterRejectsIncompatibleSchemaWithoutMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "owner.zova")
+	w := openTestWriter(t, path, localConfig(), DefaultWriterOptions())
+	if _, err := w.Write(t.Context(), testWrite()); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.db.Exec("UPDATE jlite_state SET version=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenWriter(path, "project:alpha", localConfig(), DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
+		t.Fatalf("incompatible schema: %v", err)
+	}
+	db, err := zova.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if queryInt(t, db, "SELECT version FROM jlite_state") != 1 || queryInt(t, db, "SELECT count(*) FROM jlite_records") != 1 {
+		t.Fatal("old database changed")
+	}
+}
+
+func TestWriterRequestBudgetRejectsOversizedBatch(t *testing.T) {
+	cfg := localConfig()
+	cfg.Limits.MaxRequestBytes = 160
+	w := openTestWriter(t, filepath.Join(t.TempDir(), "owner.zova"), cfg, DefaultWriterOptions())
+	r := testWrite()
+	r.Mutations[0].Value = make([]byte, 80)
+	if _, err := w.Write(t.Context(), r); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("oversized write: %v", err)
+	}
+	if got, err := w.Write(t.Context(), testWrite()); err != nil || got.Sequence != 1 {
+		t.Fatalf("valid write: %+v %v", got, err)
 	}
 }

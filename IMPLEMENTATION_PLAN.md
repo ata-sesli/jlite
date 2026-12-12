@@ -8,7 +8,7 @@
 
 The approved scope covers one concrete strategy, owner–standby. Keep **v0.4** as the first major engineering checkpoint. Implement the existing phases without adding strategies, speculative abstractions, or features.
 
-**Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The experimental runtime uses the [Zova Gate A revision](https://github.com/ata-sesli/zova/issues/369) for local namespaces and static owner–standby operation. It transfers a native bootstrap and opaque envelopes through authenticated JetStream. Controller Zova stores the history binding and transfer checkpoints. Reads on standbys see applied data. Writes confirm local commit only. Request IDs and the initial replication history are retained. Automatic retention management, rebootstrap, and distributed correctness gates remain open.
+**Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The experimental runtime uses the [Zova Gate A revision](https://github.com/ata-sesli/zova/issues/369) for local namespaces and static owner–standby operation. It transfers a native bootstrap and opaque envelopes through authenticated JetStream. Controller Zova stores the history binding and transfer checkpoints. Reads on standbys see applied data. Writes confirm local commit only. The Phase 4 experiment adds native acknowledgements, bounded history, online bootstrap refresh and automatic recovery of expired standbys. Request IDs remain retained. Stable qualification and distributed correctness gates remain open.
 
 Use fresh development storage. The runtime rejects incompatible controller and namespace formats and provides no in-place upgrade. Bootstrap existing compatible state from a consistent export. There is no historical JLite log to replay. The experimental integration does not qualify the stable-release milestones.
 
@@ -331,6 +331,8 @@ sequenceDiagram
     R->>T: Consume subsequent envelopes
     R->>O: Report received and applied progress
 ```
+
+**Gate A implementation status.** The runtime journals uploads and recovery work in controller Zova. Tests exercise a process kill during a multi-frame refresh, an offline standby spanning multiple retention cycles, producer restart, lost streams and backpressure. Unexpected stream replacements and invalidated source histories fail closed. These experiments leave the stable qualification checklist below open.
 
 - [ ] Export a consistent bootstrap while writes continue.
 - [ ] Preserve registered retention positions.

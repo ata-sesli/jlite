@@ -23,25 +23,43 @@ const (
 // One static history per namespace. The bootstrap stream advertises the exact
 // export and envelope stream incarnation. Only the owner may provision it.
 type replicationBinding struct {
+	Start, Cursor                                uint64
+	Alternate                                    bool
 	Namespace, Owner, Database, History, Created string
 	Cut                                          uint64
 }
 
+type localBinding struct {
+	replicationBinding
+	Set string
+}
+
 type replicationLink struct {
-	cfg            Config
-	broker         ConnectionOptions
-	ctl            *controller
-	base           transferID
-	binding        replicationBinding
-	pending        string
-	cursor, number uint64
-	producer       *nativeProducer
-	standby        *zova.Standby
-	reader         *zova.DB
-	nc             *nats.Conn
-	js             jetstream.JetStream
-	cancel         context.CancelFunc
-	done, changed  chan struct{}
+	refreshRequested bool
+	set              string
+	refresh          *refreshWork
+	lastCheck        time.Time
+	refreshBytes     uint64
+
+	path                    string
+	replicas                []string
+	acks                    map[string]standbyAck
+	reported                standbyAck
+	lastReport, lastCollect time.Time
+	cfg                     Config
+	broker                  ConnectionOptions
+	ctl                     *controller
+	base                    transferID
+	binding                 replicationBinding
+	pending                 string
+	cursor, number          uint64
+	producer                *nativeProducer
+	standby                 *zova.Standby
+	reader                  *zova.DB
+	nc                      *nats.Conn
+	js                      jetstream.JetStream
+	cancel                  context.CancelFunc
+	done, changed           chan struct{}
 }
 
 func (l *replicationLink) close() (err error) {
@@ -83,9 +101,14 @@ func (l *replicationLink) load() (found bool, err error) {
 	if err != nil || !ok {
 		return false, errors.Join(ErrIdentityMismatch, err)
 	}
-	if err = json.Unmarshal([]byte(data), &l.binding); err != nil {
+	var stored localBinding
+	if err = json.Unmarshal([]byte(data), &stored); err != nil {
 		return false, err
 	}
+	if stored.Set != "" && (!strings.HasPrefix(stored.Set, ".generation-") || filepath.Base(stored.Set) != stored.Set) {
+		return false, ErrIdentityMismatch
+	}
+	l.binding, l.set = stored.replicationBinding, stored.Set
 	cursor, err := s.ColumnInt64(1)
 	if err != nil {
 		return false, err
@@ -122,9 +145,13 @@ func (l *replicationLink) save() error {
 
 func (r *Runtime) openReplicated(path string, a Assignment) (*Node, error) {
 	l := &replicationLink{
+		refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: r.cfg, broker: r.options.Broker, ctl: r.controller,
 		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: OwnershipEpoch, bootstrap: true},
 		done: make(chan struct{}), changed: make(chan struct{}),
+	}
+	if r.options.RefreshBytes != 0 {
+		l.refreshBytes = min(l.refreshBytes, r.options.RefreshBytes)
 	}
 	n := &Node{link: l, status: NodeStatus{NodeID: r.cfg.NodeID, Namespace: a.Namespace, Role: "standby"}}
 	found, err := l.load()
@@ -146,10 +173,19 @@ func (r *Runtime) openReplicated(path string, a Assignment) (*Node, error) {
 		}
 		if err == nil {
 			err = l.openSource(ctx, n.writer, path, found)
+			if err == nil {
+				err = l.retireRemoved(n.writer)
+			}
+			if err == nil {
+				_, err = l.openAcks(ctx)
+			}
 		}
 		n.status.Published = l.number
 	} else {
 		err = l.openStandby(ctx, path, found)
+		if err == nil {
+			err = l.cleanGenerations()
+		}
 		if err == nil {
 			var p zova.StandbyPositions
 			p, err = l.standby.Positions()
@@ -163,6 +199,7 @@ func (r *Runtime) openReplicated(path string, a Assignment) (*Node, error) {
 		}
 		return nil, err
 	}
+	n.status.BootstrapCut = l.binding.Cut
 	n.status.HistoryID = l.base.history
 	worker, stop := context.WithCancel(context.Background())
 	l.cancel = stop
@@ -246,7 +283,21 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 		}
 		keep = true
 	}
+	if err = l.loadRefresh(); err != nil {
+		return err
+	}
+	if l.refresh != nil && l.refresh.Reset {
+		return nil
+	}
 	stream, err := l.stream(ctx)
+	if errors.Is(err, jetstream.ErrStreamNotFound) && l.pending == "" {
+		if l.refresh != nil {
+			work := *l.refresh
+			work.Reset = true
+			return l.changeRefresh(work)
+		}
+		return l.beginRefresh(ctx, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -311,36 +362,47 @@ func (l *replicationLink) stream(ctx context.Context) (jetstream.Stream, error) 
 }
 
 func (l *replicationLink) openStandby(ctx context.Context, path string, found bool) error {
-	_, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		if err = l.install(ctx, path, found); err != nil {
-			return err
+	if !found {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(ErrIdentityMismatch, err)
 		}
-	} else if err != nil {
-		return err
-	} else if !found {
-		return ErrIdentityMismatch
+		return l.install(ctx, nil)
 	}
 	stream, err := l.stream(ctx)
+	if errors.Is(err, ErrStreamIdentity) {
+		return l.install(ctx, nil)
+	}
 	if err != nil {
 		return err
 	}
-	if l.cursor > stream.CachedInfo().State.LastSeq {
+	st := stream.CachedInfo().State
+	if l.cursor > st.LastSeq {
 		return ErrStreamIdentity
 	}
-	l.standby, err = zova.OpenStandby(path)
+	if st.FirstSeq > l.cursor+1 {
+		return l.install(ctx, nil)
+	}
+	active := filepath.Join(filepath.Dir(path), l.set, filepath.Base(path))
+	if _, err = os.Stat(active); errors.Is(err, os.ErrNotExist) {
+		return l.install(ctx, nil)
+	}
+	l.standby, err = zova.OpenStandby(active)
 	if err != nil {
+		var ze *zova.Error
+		if errors.As(err, &ze) && ze.Status == zova.StatusReplicationNeedsBootstrap {
+			return l.install(ctx, nil)
+		}
 		return err
 	}
 	p, err := l.standby.Positions()
 	if err != nil {
 		return err
 	}
-	// Receive can commit before the controller cursor. Replay that one frame.
+	// An interrupted receipt can put Zova one envelope ahead of our cursor.
 	if p.Received.HistoryID != l.base.history || p.Received.K < l.number || p.Received.K > l.number+1 || l.number < l.base.number {
 		return ErrSequenceGap
 	}
-	l.reader, err = zova.OpenWithOptions(path, zova.OpenOptions{ReadOnly: true})
+	l.reader, err = zova.OpenWithOptions(active, zova.OpenOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
@@ -358,7 +420,10 @@ func (l *replicationLink) verifyReader(reader *zova.DB) error {
 	return nil
 }
 
-func (l *replicationLink) install(ctx context.Context, path string, found bool) error {
+// Build and verify a complete isolated set before committing its directory
+// and both cursors in a single controller write. The old reader stays live
+// throughout download. A restart chooses only the committed generation.
+func (l *replicationLink) install(ctx context.Context, n *Node) error {
 	boot, err := l.js.Stream(ctx, l.base.streamName())
 	if err != nil {
 		return err
@@ -367,76 +432,130 @@ func (l *replicationLink) install(ctx context.Context, path string, found bool) 
 	if err = json.Unmarshal([]byte(boot.CachedInfo().Config.Description), &b); err != nil {
 		return err
 	}
-	if found && (b != l.binding || l.number != b.Cut || l.cursor != 0) {
+	if l.binding.History != "" && !l.binding.sameDatabase(b) {
 		return ErrIdentityMismatch
 	}
-	l.binding = b
-	if err = l.setBase(); err != nil {
+	candidate := replicationLink{binding: b, base: l.base, js: l.js, number: b.Cut, cursor: b.Cursor}
+	if err = candidate.setBase(); err != nil {
 		return err
 	}
-	boot, err = l.base.envelopeStream(ctx, l.js)
+	boot, err = candidate.base.envelopeStream(ctx, l.js)
 	if err != nil {
 		return err
 	}
-	if _, err = l.stream(ctx); err != nil {
+	stream, err := candidate.stream(ctx)
+	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".install-")
+	if b.Cut < l.number {
+		return ErrSequenceGap
+	}
+	state := stream.CachedInfo().State
+	if b.Cursor > state.LastSeq || b.Cursor+1 < state.FirstSeq {
+		return ErrSequenceGap
+	}
+	dir := filepath.Dir(l.path)
+	tmp, err := os.MkdirTemp(dir, ".download-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	export, _, err := l.base.stageBootstrap(ctx, boot, 0, tmp, bootstrapLimit)
+	export, _, err := candidate.base.stageBootstrap(ctx, boot, b.Start, tmp, bootstrapLimit)
+	if err != nil {
+		if errors.Is(err, errTransfer) || errors.Is(err, ErrSequenceGap) {
+			return errors.Join(err, l.requestRefresh(ctx, b))
+		}
+		return err
+	}
+	stage, err := os.MkdirTemp(dir, ".generation-")
 	if err != nil {
 		return err
 	}
-	stage := filepath.Join(tmp, "set")
-	if err = os.Mkdir(stage, 0700); err != nil {
-		return err
-	}
-	staged := filepath.Join(stage, filepath.Base(path))
+	keep := false
+	defer func() {
+		if !keep {
+			_ = candidate.close()
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	staged := filepath.Join(stage, filepath.Base(l.path))
 	if err = zova.CreateStandby(staged, export); err != nil {
+		var ze *zova.Error
+		if errors.As(err, &ze) && (ze.Status == zova.StatusReplicationNeedsBootstrap || ze.Status == zova.StatusReplicationEnvelopeCorrupt) {
+			return errors.Join(err, l.requestRefresh(ctx, b))
+		}
 		return err
 	}
-	s, err := zova.OpenStandby(staged)
+	candidate.standby, err = zova.OpenStandby(staged)
 	if err != nil {
 		return err
 	}
-	pos, err := s.Positions()
-	if err = errors.Join(err, s.Close()); err != nil {
+	pos, err := candidate.standby.Positions()
+	if err != nil {
 		return err
 	}
 	if pos.Applied != pos.Received || pos.Applied.HistoryID != b.History || pos.Applied.K != b.Cut {
 		return ErrIdentityMismatch
 	}
-	reader, err := zova.OpenWithOptions(staged, zova.OpenOptions{ReadOnly: true})
+	candidate.reader, err = zova.OpenWithOptions(staged, zova.OpenOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
-	if err = errors.Join(l.verifyReader(reader), reader.Close()); err != nil {
+	if err = candidate.verifyReader(candidate.reader); err != nil {
 		return err
 	}
-	if !found {
-		if err = l.save(); err != nil {
-			return err
+	if err = os.WriteFile(filepath.Join(stage, ".jlite-generation"), []byte(b.Database), 0600); err != nil {
+		return err
+	}
+	if err = syncDir(stage); err != nil {
+		return err
+	}
+	if err = syncDir(dir); err != nil {
+		return err
+	}
+	data, err := json.Marshal(localBinding{b, filepath.Base(stage)})
+	if err != nil {
+		return err
+	}
+	if n != nil {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if b.Cut < n.status.Received {
+			return ErrSequenceGap
 		}
 	}
-	// Remove only the empty directory made by namespacePath, never an old set.
-	if err = os.Remove(dir); err != nil {
+	keep = true // a failed controller commit can have an uncertain outcome
+	if err = executeSQL(l.ctl.db, `INSERT INTO replication_work VALUES(?,?,?,?,'')
+ ON CONFLICT(namespace) DO UPDATE SET binding=excluded.binding,cursor=excluded.cursor,received=excluded.received`,
+		b.Namespace, string(data), int64(b.Cursor), int64(b.Cut)); err != nil {
 		return err
 	}
-	if err = os.Rename(stage, dir); err != nil {
-		return err
+	oldReader, oldStandby, oldSet := l.reader, l.standby, l.set
+	l.binding, l.base, l.number, l.cursor, l.set = b, candidate.base, b.Cut, b.Cursor, filepath.Base(stage)
+	l.reader, l.standby = candidate.reader, candidate.standby
+	if n != nil {
+		n.status.Received, n.status.Applied, n.status.BootstrapCut = b.Cut, b.Cut, b.Cut
+		close(l.changed)
+		l.changed = make(chan struct{})
 	}
-	return syncDir(filepath.Dir(dir))
+	if oldReader != nil {
+		err = errors.Join(oldReader.Close(), oldStandby.Close())
+	}
+	if err == nil && oldSet != "" {
+		err = os.RemoveAll(filepath.Join(dir, oldSet))
+	}
+	return err
 }
 
 func (n *Node) replicate(ctx context.Context) {
 	l := n.link
 	defer close(l.done)
 	for ctx.Err() == nil {
-		step, cancel := context.WithTimeout(ctx, l.broker.RequestTimeout)
+		timeout := l.broker.RequestTimeout
+		if l.refresh != nil || n.writer == nil {
+			timeout = max(timeout, time.Minute)
+		}
+		step, cancel := context.WithTimeout(ctx, timeout)
 		var err error
 		var more bool
 		if l.nc == nil || !l.nc.IsConnected() {
@@ -444,9 +563,15 @@ func (n *Node) replicate(ctx context.Context) {
 		}
 		if err == nil {
 			if n.writer != nil {
-				more, err = n.publishNext(step)
+				more, err = n.maintainSource(step)
+				if err == nil {
+					err = l.collect(step, n.writer)
+				}
 			} else {
 				more, err = n.applyNext(step)
+				if err == nil && (!more || time.Since(l.lastReport) > time.Second) {
+					err = l.report(step)
+				}
 			}
 		}
 		cancel()
@@ -478,7 +603,20 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 	l := n.link
 	select {
 	case <-l.producer.done:
-		return false, errors.Join(errors.New("native producer stopped"), l.producer.err)
+		status, err := wStatus(n.writer)
+		if err != nil {
+			return false, err
+		}
+		if status.Invalidated || status.HistoryID != l.base.history {
+			return false, ErrIdentityMismatch
+		}
+		_ = l.producer.close()
+		replacement, err := runNativeProducer(l.path)
+		if err != nil {
+			return false, err
+		}
+		l.producer = replacement
+		return true, nil
 	default:
 	}
 	w := n.writer
@@ -509,19 +647,42 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	l := n.link
 	stream, err := l.stream(ctx)
+	if errors.Is(err, ErrStreamIdentity) {
+		return true, l.install(ctx, n)
+	}
 	if err != nil {
 		return false, err
+	}
+	if stream.CachedInfo().State.FirstSeq > l.cursor+1 {
+		return true, l.install(ctx, n)
 	}
 	last := stream.CachedInfo().State.LastSeq
 	if last < l.cursor {
 		return false, ErrStreamIdentity
 	}
 	if last == l.cursor {
+		if time.Since(l.lastCheck) > time.Second {
+			l.lastCheck = time.Now()
+			boot, err := l.base.envelopeStream(ctx, l.js)
+			if err != nil {
+				return false, err
+			}
+			var current replicationBinding
+			if err = json.Unmarshal([]byte(boot.CachedInfo().Config.Description), &current); err != nil {
+				return false, err
+			}
+			if current.Cut > l.number {
+				return true, l.install(ctx, n)
+			}
+		}
 		return false, nil
 	}
 	id := l.envelopes()
 	cursor, err := id.receiveEnvelope(ctx, stream, l.cursor, l.standby, envelopeLimit)
 	if err != nil {
+		if errors.Is(err, errTransfer) {
+			return false, errors.Join(err, l.requestRefresh(ctx, l.binding))
+		}
 		return false, err
 	}
 	n.mu.Lock()
@@ -548,4 +709,27 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	}
 	l.cursor, l.number = cursor, id.number
 	return cursor < last, nil
+}
+
+// Reap only completed sets belonging to this database. An interrupted switch
+// may leave either the old set or the uncommitted candidate beside the winner.
+func (l *replicationLink) cleanGenerations() error {
+	dir := filepath.Dir(l.path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), ".generation-") || e.Name() == l.set {
+			continue
+		}
+		set := filepath.Join(dir, e.Name())
+		marker, err := os.ReadFile(filepath.Join(set, ".jlite-generation"))
+		if err == nil && string(marker) == l.binding.Database {
+			if err = os.RemoveAll(set); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

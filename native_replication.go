@@ -15,10 +15,22 @@ type nativeProducer struct {
 	err      error
 }
 
+const (
+	copyLagBudget = 128 << 20
+	historyBudget = 512 << 20
+)
+
 func startNativeProducer(db *zova.DB, path string) (*nativeProducer, error) {
-	if err := db.EnableReplication(zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure}); err != nil {
+	options := zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure, CopyLagLimitBytes: copyLagBudget, RetentionLimitBytes: historyBudget}
+	if err := db.EnableReplication(options); err != nil {
 		return nil, err
 	}
+	if err := db.SetReplicationOptions(options); err != nil {
+		return nil, err
+	}
+	return runNativeProducer(path)
+}
+func runNativeProducer(path string) (*nativeProducer, error) {
 	p, err := zova.OpenProducer(path, zova.ProducerOptions{})
 	if err != nil {
 		return nil, err

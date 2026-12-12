@@ -109,7 +109,12 @@ func (c *controller) plan(cfg Config) (err error) {
 	if err = c.checkIdentity(cfg.NodeID); err != nil {
 		return err
 	}
-	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS replication_work (
+	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS bootstrap_refresh (
+ namespace TEXT PRIMARY KEY,work TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS standby_progress (
+ namespace TEXT NOT NULL,node TEXT NOT NULL,history TEXT NOT NULL,received INTEGER NOT NULL,
+ applied INTEGER NOT NULL,PRIMARY KEY(namespace,node));
+ CREATE TABLE IF NOT EXISTS replication_work (
  namespace TEXT PRIMARY KEY, binding TEXT NOT NULL, cursor INTEGER NOT NULL CHECK(cursor>=0),
  received INTEGER NOT NULL CHECK(received>=0), pending_export TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS publication_progress (

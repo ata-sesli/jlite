@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // Runtime hosts every namespace assigned to the local node, one Node and one
@@ -16,6 +17,8 @@ type Runtime struct {
 	reconcile  sync.Mutex   // serialize opens and shutdown, never held by requests
 	mu         sync.RWMutex // protects nodes and failed
 	closed     bool
+	stop       chan struct{}
+	retries    sync.WaitGroup
 	controller *controller
 	closeOnce  sync.Once
 	closeErr   error
@@ -51,7 +54,7 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open controller: %w", err)
 	}
-	r := &Runtime{dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
+	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
 	for _, a := range cfg.Namespaces {
 		if !a.hosts(cfg.NodeID) {
 			continue
@@ -61,7 +64,37 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 			return nil, errors.Join(err, r.Close())
 		}
 	}
+	for _, a := range cfg.Namespaces {
+		if len(a.Replicas) == 0 || !a.hosts(cfg.NodeID) {
+			continue
+		}
+		if _, err := r.node(a.Namespace); err == nil {
+			continue
+		}
+		r.retries.Add(1)
+		go r.retryReplication(a.Namespace)
+	}
 	return r, nil
+}
+
+// A standby may start before its owner has finished publishing the first
+// bootstrap. Retry transport failures without resetting identity conflicts.
+func (r *Runtime) retryReplication(name string) {
+	defer r.retries.Done()
+	for {
+		_, err := r.node(name)
+		if err == nil || errors.Is(err, ErrIdentityMismatch) || errors.Is(err, ErrStreamPolicy) || errors.Is(err, ErrUnsupportedVersion) {
+			return
+		}
+		select {
+		case <-r.stop:
+			return
+		case <-time.After(time.Second):
+		}
+		if err = r.RetryOpen(name); err == nil || errors.Is(err, ErrNodeClosed) {
+			return
+		}
+	}
 }
 
 // open returns controller failures directly and isolates storage failures
@@ -71,7 +104,7 @@ func (r *Runtime) open(a Assignment) error {
 	if err != nil {
 		return err
 	}
-	path, failure := namespacePath(r.dir, a.Namespace, initialized)
+	path, failure := namespacePath(r.dir, a.Namespace, initialized && a.Owner == r.cfg.NodeID)
 	var n *Node
 	if failure == nil && len(a.Replicas) > 0 {
 		n, failure = r.openReplicated(path, a)
@@ -204,7 +237,9 @@ func (r *Runtime) Close() error {
 func (r *Runtime) close() error {
 	r.reconcile.Lock()
 	r.closed = true
+	close(r.stop)
 	r.reconcile.Unlock()
+	r.retries.Wait()
 	var wg sync.WaitGroup
 	errs := make([]error, len(r.hosted))
 	for i, namespace := range r.hosted {

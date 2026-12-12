@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -14,7 +15,7 @@ import (
 	"time"
 )
 
-type failureProcess struct{ Mode, Path string }
+type failureProcess struct{ Mode, Path, Broker string }
 
 // The child reaches an explicit boundary, reports readiness through FD 3,
 // then waits on stdin. Only its parent kills it, and Wait proves SIGKILL.
@@ -99,6 +100,52 @@ func TestFailureProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	if args.Mode == "refresh" {
+		o := DefaultNodeOptions()
+		o.Broker.URL, o.Broker.Username, o.Broker.Password = args.Broker, "test", "password"
+		r, err := OpenRuntime(args.Path, testConfig(), o)
+		checkNative(t, err)
+		n, err := r.node(testWrite().Namespace)
+		checkNative(t, err)
+		n.link.cancel()
+		<-n.link.done
+		_, err = r.Write(ctx, testWrite())
+		checkNative(t, err)
+		// Force multiple frames and interrupt the upload after exactly one.
+		for i := 0; i < 6; i++ {
+			req := testWrite()
+			req.RequestID = fmt.Sprintf("fill-%d", i)
+			req.Mutations[0].Key = req.RequestID
+			req.Mutations[0].Value = bytes.Repeat([]byte{byte(i)}, 60<<10)
+			_, err = r.Write(ctx, req)
+			checkNative(t, err)
+		}
+		l := n.link
+		checkNative(t, l.beginRefresh(ctx, false))
+		work := l.refresh
+		tmp := filepath.Join(filepath.Dir(l.path), work.Dir)
+		f, err := os.CreateTemp(tmp, "crash-test-*")
+		checkNative(t, err)
+		checkNative(t, packBootstrap(ctx, filepath.Join(tmp, "data"), f, bootstrapLimit))
+		info, err := f.Stat()
+		checkNative(t, err)
+		if info.Size() <= transferChunk {
+			t.Fatal("expected multiple frames")
+		}
+		id := l.base
+		id.number = work.Next.Cut
+		err = id.frames(f, bootstrapLimit, func(frame []byte) error {
+			_, err := l.js.Publish(ctx, id.subject(), frame)
+			checkNative(t, err)
+			return io.EOF
+		})
+		if !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		checkNative(t, f.Close())
+		failureBarrier(t)
+		return
+	}
 	w := openTestWriter(t, args.Path, localConfig(), DefaultWriterOptions())
 	if _, err := w.Write(ctx, testWrite()); err != nil {
 		t.Fatal(err)
@@ -111,6 +158,10 @@ func TestFailureProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	failureBarrier(t)
+}
+
+func failureBarrier(t *testing.T) {
 	barrier := os.NewFile(3, "failure-barrier")
 	if _, err := barrier.Write([]byte{1}); err != nil {
 		t.Fatal(err)

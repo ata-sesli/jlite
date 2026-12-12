@@ -1,0 +1,338 @@
+package jlite
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Both exports retain their own native floor until the new manifest is
+// durable. The controller journals the upload before the first frame.
+type refreshWork struct {
+	Next   replicationBinding
+	Dir    string
+	Reset  bool
+	Bridge bool
+}
+
+func (b replicationBinding) pin() string {
+	if b.Alternate {
+		return "jlite-next"
+	}
+	return "jlite-bootstrap"
+}
+
+func wStatus(w *Writer) (zova.ReplicationStatus, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.db.ReplicationStatus()
+}
+
+func (l *replicationLink) loadRefresh() (err error) {
+	s, err := prepareSQL(l.ctl.db, "SELECT work FROM bootstrap_refresh WHERE namespace=?", l.base.namespace)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	step, err := s.Step()
+	if err != nil || step == zova.StepDone {
+		return err
+	}
+	data, ok, err := s.ColumnText(0)
+	if err != nil || !ok {
+		return errors.Join(ErrIdentityMismatch, err)
+	}
+	var work refreshWork
+	if err = json.Unmarshal([]byte(data), &work); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(work.Dir, ".export-") || filepath.Base(work.Dir) != work.Dir || !l.binding.sameDatabase(work.Next) || work.Next.Cut < l.binding.Cut {
+		return ErrIdentityMismatch
+	}
+	l.refresh = &work
+	return nil
+}
+
+func (b replicationBinding) sameDatabase(other replicationBinding) bool {
+	return b.Namespace == other.Namespace && b.Owner == other.Owner && b.Database == other.Database && b.History == other.History
+}
+
+func (n *Node) maintainSource(ctx context.Context) (bool, error) {
+	l := n.link
+	if l.refresh != nil {
+		if !l.refresh.Reset {
+			if _, err := l.stream(ctx); errors.Is(err, jetstream.ErrStreamNotFound) {
+				work := *l.refresh
+				work.Reset = true
+				return true, l.changeRefresh(work)
+			} else if err != nil {
+				return false, err
+			}
+		}
+		if l.number < l.refresh.Next.Cut && !l.refresh.Reset && !l.refresh.Bridge {
+			_, err := n.publishNext(ctx)
+			var ze *zova.Error
+			if errors.As(err, &ze) && ze.Status == zova.StatusReplicationHistoryUnavailable {
+				work := *l.refresh
+				work.Bridge = true
+				return true, l.changeRefresh(work)
+			}
+			return true, err
+		}
+		return true, l.finishRefresh(ctx, n)
+	}
+	if time.Since(l.lastCheck) >= time.Second {
+		l.lastCheck = time.Now()
+		stream, err := l.stream(ctx)
+		if errors.Is(err, jetstream.ErrStreamNotFound) {
+			return true, l.beginRefresh(ctx, true)
+		}
+		if err != nil {
+			return false, err
+		}
+		state := stream.CachedInfo().State
+		status, err := wStatus(n.writer)
+		if err != nil {
+			return false, err
+		}
+		if status.Invalidated || status.HistoryID != l.base.history {
+			return false, ErrIdentityMismatch
+		}
+		boot, err := l.base.envelopeStream(ctx, l.js)
+		if errors.Is(err, jetstream.ErrStreamNotFound) {
+			return true, l.beginRefresh(ctx, false)
+		}
+		if err != nil {
+			return false, err
+		}
+		bs := boot.CachedInfo().State
+		// Prefer early reclamation after all standbys have received the tip.
+		caughtUp := true
+		for _, node := range l.replicas {
+			a, ok := l.acks[node]
+			if !ok || a.Received < l.number {
+				caughtUp = false
+				break
+			}
+		}
+		threshold := l.refreshBytes
+		if caughtUp {
+			threshold = max(1, threshold/2)
+		}
+		if l.refreshRequested || bs.Msgs == 0 || bs.NumDeleted != 0 || bs.FirstSeq > l.binding.Start+1 || state.Bytes >= threshold || status.RetainedBytes >= historyBudget*3/4 || state.NumDeleted != 0 || state.FirstSeq > l.binding.Cursor+1 {
+			return true, l.beginRefresh(ctx, false)
+		}
+	}
+	more, err := n.publishNext(ctx)
+	var ze *zova.Error
+	if errors.As(err, &ze) && ze.Status == zova.StatusReplicationHistoryUnavailable {
+		return true, l.beginRefresh(ctx, false)
+	}
+	return more, err
+}
+
+func (l *replicationLink) beginRefresh(ctx context.Context, reset bool) error {
+	boot, err := l.base.envelopeStream(ctx, l.js)
+	if errors.Is(err, jetstream.ErrStreamNotFound) {
+		data, e := json.Marshal(l.binding)
+		if e != nil {
+			return e
+		}
+		boot, err = l.provision(ctx, l.base, string(data))
+	}
+	if err != nil {
+		return err
+	}
+	var current replicationBinding
+	if json.Unmarshal([]byte(boot.CachedInfo().Config.Description), &current) != nil || current != l.binding {
+		return ErrStreamIdentity
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(l.path), ".export-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if l.refresh == nil {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
+	next := l.binding
+	next.Alternate = !next.Alternate
+	next.Start = boot.CachedInfo().State.LastSeq
+	// A separate handle lets the writer commit during the online export.
+	db, err := zova.Open(l.path)
+	if err != nil {
+		return err
+	}
+	cut, err := db.ExportBootstrap(filepath.Join(tmp, "data"), next.pin())
+	if err = errors.Join(err, db.Close()); err != nil {
+		return err
+	}
+	if cut.HistoryID != next.History || cut.K <= l.number || cut.K >= maxSequence {
+		return ErrIdentityMismatch
+	}
+	next.Cut = cut.K
+	if err = syncDir(tmp); err != nil {
+		return err
+	}
+	if err = syncDir(filepath.Dir(tmp)); err != nil {
+		return err
+	}
+	work := refreshWork{Next: next, Dir: filepath.Base(tmp), Reset: reset}
+	data, err := json.Marshal(work)
+	if err != nil {
+		return err
+	}
+	if err = executeSQL(l.ctl.db, "INSERT INTO bootstrap_refresh VALUES(?,?)", l.base.namespace, string(data)); err != nil {
+		return err
+	}
+	l.refresh = &work
+	return nil
+}
+
+func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
+	work := l.refresh
+	next := work.Next
+	id := l.base
+	id.number = next.Cut
+	var stream jetstream.Stream
+	var cursor uint64
+	var err error
+	if work.Reset {
+		// The intent and its nonce predate creation. A replacement made by
+		// anyone else cannot match this controller's pending operation.
+		stream, err = l.provision(ctx, l.envelopes(), "recovery:"+work.Dir)
+		if err != nil {
+			return err
+		}
+		if stream.CachedInfo().State.LastSeq != 0 {
+			return ErrStreamIdentity
+		}
+		next.Created = stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)
+	} else {
+		stream, err = l.stream(ctx)
+		if err != nil {
+			return err
+		}
+		cursor, err = l.ctl.publicationPosition(l.envelopes(), l.binding.Created)
+		if err != nil {
+			return err
+		}
+		if stream.CachedInfo().State.LastSeq != cursor || !work.Bridge && l.number != next.Cut {
+			return ErrStreamIdentity
+		}
+	}
+	next.Cursor = cursor
+	boot, err := id.envelopeStream(ctx, l.js)
+	if errors.Is(err, jetstream.ErrStreamNotFound) {
+		// No fragments survived. Persist the new upload offset before recreating.
+		if next.Start != 0 {
+			retry := *work
+			retry.Next.Start = 0
+			return l.changeRefresh(retry)
+		}
+		previous, e := json.Marshal(l.binding)
+		if e != nil {
+			return e
+		}
+		boot, err = l.provision(ctx, id, string(previous))
+	}
+	if err != nil {
+		return err
+	}
+	cfg := boot.CachedInfo().Config
+	var current replicationBinding
+	if json.Unmarshal([]byte(cfg.Description), &current) != nil || current != l.binding && current != next {
+		return ErrStreamIdentity
+	}
+	tmp := filepath.Join(filepath.Dir(l.path), work.Dir)
+	end, err := id.publishBootstrap(ctx, l.js, boot, next.Start, filepath.Join(tmp, "data"), tmp, bootstrapLimit)
+	if err != nil {
+		return err
+	}
+	verified, err := id.fetch(ctx, boot, next.Start, io.Discard, bootstrapLimit)
+	if err != nil || verified != end {
+		return errors.Join(err, errTransfer)
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	if current != next {
+		cfg.Description = string(data)
+		boot, err = l.js.UpdateStream(ctx, cfg)
+		if err != nil {
+			return err
+		}
+	}
+	// A retry can observe any prefix of these steps. Never remove a frame
+	// beyond the exact broker cursor covered by the advertised export.
+	if work.Reset || work.Bridge {
+		if err = executeSQL(l.ctl.db, "UPDATE publication_progress SET created=?,envelope=?,cursor=? WHERE subject=?", next.Created, int64(next.Cut), int64(cursor), l.envelopes().subject()); err != nil {
+			return err
+		}
+	}
+	if err = executeSQL(l.ctl.db, "UPDATE replication_work SET binding=? WHERE namespace=?", string(data), id.namespace); err != nil {
+		return err
+	}
+	if cursor != 0 {
+		if err = stream.Purge(ctx, jetstream.WithPurgeSequence(cursor+1)); err != nil {
+			return err
+		}
+	}
+	if err = boot.Purge(ctx, jetstream.WithPurgeSequence(next.Start+1)); err != nil {
+		return err
+	}
+	if err = l.releasePins(n.writer, next); err != nil {
+		return err
+	}
+	if err = executeSQL(l.ctl.db, "DELETE FROM bootstrap_refresh WHERE namespace=?", id.namespace); err != nil {
+		return err
+	}
+	l.binding, l.base, l.refresh, l.number = next, id, nil, next.Cut
+
+	n.mu.Lock()
+	l.refreshRequested = false
+	n.status.BootstrapCut, n.status.Published = next.Cut, next.Cut
+	n.mu.Unlock()
+	return os.RemoveAll(tmp)
+}
+
+func (l *replicationLink) releasePins(w *Writer, next replicationBinding) error {
+	old := next
+	old.Alternate = !next.Alternate
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, node := range l.replicas {
+		if a, ok := l.acks[node]; ok && a.Received >= next.Cut {
+			continue
+		}
+		// The replacement bootstrap now covers the expired registration.
+		if err := w.db.ForgetStandby(registration(node)); err != nil {
+			return err
+		}
+		delete(l.acks, node)
+	}
+	return w.db.ForgetStandby(old.pin())
+}
+
+// Persist a changed recovery plan before touching either transport stream.
+func (l *replicationLink) changeRefresh(work refreshWork) error {
+	data, err := json.Marshal(work)
+	if err != nil {
+		return err
+	}
+	if err = executeSQL(l.ctl.db, "UPDATE bootstrap_refresh SET work=? WHERE namespace=?", string(data), l.base.namespace); err != nil {
+		return err
+	}
+	l.refresh = &work
+	return nil
+}

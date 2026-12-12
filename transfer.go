@@ -65,6 +65,8 @@ func (id transferID) permissions(cfg Config) (SubjectPermissions, error) {
 		Publish: []string{"$JS.API.STREAM.INFO." + name, "$JS.API.STREAM.MSG.GET." + name}}
 	if cfg.NodeID == a.Owner {
 		p.Publish = append(p.Publish, id.subject())
+	} else if !id.bootstrap {
+		p.Publish = append(p.Publish, id.ackSubject(cfg.NodeID))
 	}
 	return p, nil
 }

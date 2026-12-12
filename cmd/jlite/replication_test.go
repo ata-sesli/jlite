@@ -22,7 +22,7 @@ func TestReplicatedService(t *testing.T) {
 		return
 	}
 	standbyPerms := &server.Permissions{
-		Publish:   &server.SubjectPermission{Allow: []string{"$JS.API.STREAM.INFO.*", "$JS.API.STREAM.MSG.GET.*"}},
+		Publish:   &server.SubjectPermission{Allow: []string{"$JS.API.STREAM.INFO.*", "$JS.API.STREAM.MSG.GET.*", "jlite.v3.ack.test.*.b"}},
 		Subscribe: &server.SubjectPermission{Allow: []string{"_JLITE_REPLY.b.>"}},
 	}
 	s, err := server.NewServer(&server.Options{

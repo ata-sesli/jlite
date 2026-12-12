@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 var (
@@ -14,8 +16,10 @@ var (
 )
 
 type NodeOptions struct {
-	Writer WriterOptions
-	Broker ConnectionOptions
+	// RefreshBytes can lower the default 256 MiB envelope stream refresh threshold.
+	RefreshBytes uint64
+	Writer       WriterOptions
+	Broker       ConnectionOptions
 }
 
 func DefaultNodeOptions() NodeOptions {
@@ -33,6 +37,9 @@ type NodeStatus struct {
 	PendingBytes      int
 	Ready             bool
 	Closing           bool
+	BootstrapCut      uint64
+	RetainedBytes     uint64
+	CopyLagBytes      uint64
 	HistoryID         string
 	Published         uint64
 	Received          uint64
@@ -157,6 +164,11 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 	defer w.mu.Unlock()
 	state, err := readWriterState(w.db)
 	s := &n.status
+	if n.link != nil && err == nil {
+		var st zova.ReplicationStatus
+		st, err = w.db.ReplicationStatus()
+		s.RetainedBytes, s.CopyLagBytes = st.RetainedBytes, st.CopyLagBytes
+	}
 	s.DatabaseID, s.LocalSequence = state.DatabaseID, state.Sequence
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
 	s.Ready = !s.Closing && w.failed == nil && err == nil

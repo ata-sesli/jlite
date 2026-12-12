@@ -88,8 +88,9 @@ before a namespace-specific command. The current policy defaults are
 
 The controller records the node identity, accepted configuration, local revision,
 and pending, opened, or blocked namespace work in `node/control.zova`.
-Each namespace uses `namespaces/<namespace>/main.zova`. Keep these paths
-together. A missing previously initialized database blocks that namespace.
+Owners use `namespaces/<namespace>/main.zova`. Standby sets live in private
+generation directories under their namespace. Keep the controller and namespace
+directories together. A missing initialized owner database blocks that namespace.
 After correcting a failed open, retry it with
 `ctl --namespace project:alpha retry-open`. This leaves healthy namespaces running.
 
@@ -129,25 +130,59 @@ sequence as the last argument to wait for local application on the standby.
 .local/jlite ctl --socket .local/b.sock status
 ```
 
-Configure broker permissions per namespace. Both nodes need stream info
-and message get requests for their streams and subscriptions to their own
-`_JLITE_REPLY.<node>.>` inboxes. Only the owner should create the two streams
-and publish to `jlite.v3.bootstrap.<namespace>.<history>` and
-`jlite.v3.replication.<namespace>.<history>`. Keep stream deletion, purge,
-and configuration changes restricted. The service does not install broker ACLs.
+### Broker permissions
 
-The initial export is limited to 256 MiB and individual envelopes to 64 MiB.
-The owner creates two file-backed streams with a 1 GiB limit each and rejects
-new data at capacity. This experiment keeps the initial bootstrap and pins
-native history at its cut. It has no automatic pruning, retention acknowledgements,
-or rebootstrap. A full stream stalls publication and native retention pressure
-can eventually stop writes. Use bounded development workloads.
+Use separate authenticated principals. JLite relies on broker ACLs to bind an
+acknowledgement to its sender. Configure the grants per namespace and history.
+JLite does not install ACLs.
 
-Startup needs the broker. If a standby starts before its bootstrap is available,
-use `retry-open` after the owner is ready. Running nodes reconnect after broker
-outages. Check `LastError` for replication problems. `Ready` reports local
-availability. Compare `Published`, `Received`, and `Applied` only within one
-`HistoryID`. These are native envelope positions, separate from `LocalSequence`.
+- Each node needs stream info, message get and subscription access to its own
+  `_JLITE_REPLY.<node>.>` inbox.
+- Only the owner creates the three streams, updates the bootstrap manifest,
+  purges covered bootstrap and envelope prefixes, and publishes to
+  `jlite.v3.bootstrap.<namespace>.<history>` and
+  `jlite.v3.replication.<namespace>.<history>`.
+- A standby publishes only to `jlite.v3.ack.<namespace>.<history>.<node>` with
+  its own node ID. An account with just the old read permissions cannot report
+  progress. Never grant a standby another node's acknowledgement subject.
+
+### Recovery and retention
+
+The owner records native received and applied positions separately. Acknowledgements
+release retention resources only. Writes still complete at local commit.
+A namespace supports up to 30 standbys, leaving two native registrations for
+overlapping bootstrap exports.
+
+| Resource | Development budget |
+|---|---|
+| Zova producer copy lag | 128 MiB |
+| Zova retained history | 512 MiB |
+| Envelope and bootstrap streams | 1 GiB each, reject new data at capacity |
+| Acknowledgement stream | 1 MiB, latest message per subject |
+| One bootstrap archive / one envelope | 256 MiB / 64 MiB |
+
+Native limits apply backpressure at transaction boundaries. Allow disk space for
+whole history segments, in-flight work, staging and two generations. Oversized
+artifacts block replication. Resolve capacity problems before retrying writes
+with the same request ID.
+
+An online export normally starts at 256 MiB of envelope backlog, or 128 MiB
+when every standby has caught up. Go callers can lower the first threshold
+with `NodeOptions.RefreshBytes`. The owner verifies the new upload and advertises
+its cut and cursor before pruning old frames. A returning standby behind that
+cursor verifies a replacement set, switches generations through controller
+Zova and resumes from the cut. Its old reader remains available during staging.
+
+Transport failures retry automatically, including a standby starting before the
+owner. A lost envelope stream can be rebuilt from a fresh export. An unexpected
+replacement, a different database or an invalid native history blocks replication.
+Investigate the original owner and controller before recovery. JLite never
+remints the history or promotes a standby automatically.
+
+Check `LastError` for replication problems. `Ready` refers to local availability.
+Compare `BootstrapCut`, `Published`, `Received` and `Applied` only within the same
+`HistoryID`. They are envelope positions, separate from `LocalSequence`.
+Owner status includes `CopyLagBytes` and `RetainedBytes`.
 
 ## Local guarantees
 

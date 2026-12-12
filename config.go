@@ -134,6 +134,10 @@ func (c Config) Validate() error {
 		if err := a.validatePolicy(); err != nil {
 			return err
 		}
+		// Two of Zova's 32 registrations protect overlapping exports.
+		if len(a.Replicas) > 30 {
+			return fmt.Errorf("%w: at most 30 standbys per namespace", ErrInvalidConfig)
+		}
 		replicas := map[string]bool{a.Owner: true}
 		for _, node := range a.Replicas {
 			if !nodes[node] || replicas[node] {

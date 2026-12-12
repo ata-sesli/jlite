@@ -249,7 +249,8 @@ func (w *Writer) applyBatch(batch []*queuedWrite) []writeOutcome {
 	} else {
 		err = w.db.BeginImmediate()
 	}
-	if err == nil {
+	began := err == nil
+	if began {
 		err = w.mutateBatch(batch, outcomes)
 	}
 	if err == nil {
@@ -257,7 +258,20 @@ func (w *Writer) applyBatch(batch []*queuedWrite) []writeOutcome {
 	}
 	if err != nil {
 		if w.failed == nil {
-			err = errors.Join(err, w.db.Rollback())
+			var rollback error
+			if began {
+				rollback = w.db.Rollback()
+			}
+			// CWAL can refuse the first mutation after BEGIN succeeds.
+			// Only a cleanly aborted batch is safe to retry on this handle.
+			var ze *zova.Error
+			if rollback == nil && errors.As(err, &ze) && ze.Status == zova.StatusReplicationBackpressure {
+				for i := range outcomes {
+					outcomes[i] = writeOutcome{err: err}
+				}
+				return outcomes
+			}
+			err = errors.Join(err, rollback)
 			w.failed = err
 		}
 		for i := range outcomes {

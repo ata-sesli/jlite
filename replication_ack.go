@@ -16,6 +16,7 @@ import (
 // The broker ACL grants each standby only its own subject. A transport
 // publish acknowledgement never enters the native retention calculation.
 type standbyAck struct {
+	Identity                         string `json:",omitempty"`
 	Revision                         uint64 `json:",omitempty"`
 	Repair                           bool
 	Cut                              uint64
@@ -55,7 +56,7 @@ func (l *replicationLink) report(ctx context.Context) error {
 	if p.Received.HistoryID != l.base.history || p.Applied.HistoryID != l.base.history {
 		return ErrIdentityMismatch
 	}
-	a := standbyAck{Revision: l.revision, Node: l.cfg.NodeID, History: l.base.history, Database: l.binding.Database, Created: l.binding.Created, Epoch: l.base.epoch, Received: p.Received.K, Applied: p.Applied.K}
+	a := standbyAck{Identity: l.ctl.identity, Revision: l.revision, Node: l.cfg.NodeID, History: l.base.history, Database: l.binding.Database, Created: l.binding.Created, Epoch: l.base.epoch, Received: p.Received.K, Applied: p.Applied.K}
 	if a == l.reported && time.Since(l.lastReport) < 5*time.Second {
 		return nil
 	}
@@ -131,6 +132,16 @@ func (l *replicationLink) collect(ctx context.Context, w *Writer) error {
 		if m.Subject != subject || json.Unmarshal(m.Data, &a) != nil {
 			continue
 		}
+		if l.revision != 0 && a.Revision == l.revision && (l.acks[node].Identity != a.Identity || a.Identity == "") {
+			control, err := l.js.Stream(ctx, controlName)
+			if err != nil {
+				return err
+			}
+			identity, err := registeredStandby(ctx, control, node)
+			if err != nil || identity != a.Identity {
+				continue
+			}
+		}
 		if err = l.acceptAck(w, node, a); err != nil && !errors.Is(err, ErrIdentityMismatch) {
 			return err
 		}
@@ -142,7 +153,7 @@ func (l *replicationLink) collect(ctx context.Context, w *Writer) error {
 func (l *replicationLink) requestRefresh(ctx context.Context, b replicationBinding) error {
 	id := l.base
 	id.history = b.History
-	a := standbyAck{Revision: l.revision, Node: l.cfg.NodeID, History: b.History, Database: b.Database, Created: b.Created, Epoch: id.epoch, Repair: true, Cut: b.Cut}
+	a := standbyAck{Identity: l.ctl.identity, Revision: l.revision, Node: l.cfg.NodeID, History: b.History, Database: b.Database, Created: b.Created, Epoch: id.epoch, Repair: true, Cut: b.Cut}
 	data, err := json.Marshal(a)
 	if err != nil {
 		return err

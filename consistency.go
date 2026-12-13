@@ -91,6 +91,7 @@ func decodeToken(s string) (zova.ReplicationPosition, error) {
 
 // StandbyProgress is the latest validated native report for one assigned node.
 type StandbyProgress struct {
+	Identity          string `json:",omitempty"`
 	NodeID            string
 	Received, Applied uint64
 }
@@ -105,7 +106,7 @@ func (n *Node) observeProgress() {
 	for _, id := range l.replicas {
 		a, ok := l.acks[id]
 		if ok && a.Created == l.binding.Created && a.History == l.binding.History {
-			reports = append(reports, StandbyProgress{id, a.Received, a.Applied})
+			reports = append(reports, StandbyProgress{NodeID: id, Identity: a.Identity, Received: a.Received, Applied: a.Applied})
 		}
 	}
 	if n.status.Published == l.number && n.status.SkippedThrough == l.binding.SkippedThrough && slices.Equal(n.status.Standbys, reports) {

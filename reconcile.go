@@ -108,12 +108,12 @@ func (r *Runtime) syncNamespace(name string) error {
 		if seed.Owner != r.cfg.NodeID {
 			return nil
 		}
-		p, err = r.storePlacement(ctx, s, seed, 0)
+		p, err = r.storePlacement(ctx, s, r.initialPlacement(seed))
 	}
 	if err != nil {
 		return err
 	}
-	return r.applyPlacement(p)
+	return r.reconcileFence(ctx, s, p)
 }
 
 func (r *Runtime) detach(name string) error {
@@ -151,7 +151,7 @@ func (r *Runtime) applyPlacement(p Placement) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(p.Assignment)
+	data, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
@@ -159,6 +159,24 @@ func (r *Runtime) applyPlacement(p Placement) error {
 		return ErrPlacementConflict
 	}
 	host := p.hosts(r.cfg.NodeID)
+	if p.FenceToken != "" {
+		if rev == p.Revision && state == "removed" {
+			if _, e := r.node(name); !host || errors.Is(e, ErrOwnerFenced) {
+				return nil
+			}
+		}
+		if err = r.detach(name); err != nil {
+			return err
+		}
+		r.setHosted(name, host)
+		if host {
+			r.mu.Lock()
+			r.failed[name] = ErrOwnerFenced
+			r.mu.Unlock()
+		}
+		return executeSQL(c.db, `INSERT INTO placements VALUES(?,?,?,'removed')
+ ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,assignment=excluded.assignment,state='removed'`, name, int64(p.Revision), string(data))
+	}
 	if p.Revision == rev {
 		if !host && state == "removed" {
 			return nil
@@ -184,7 +202,7 @@ func (r *Runtime) applyPlacement(p Placement) error {
  ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,state='pending',failure=''`, name, p.Owner); err != nil {
 		return err
 	}
-	if err = r.open(p.Assignment, p.Revision); err != nil {
+	if err = r.open(p); err != nil {
 		return err
 	}
 	if _, err = r.node(name); err != nil {
@@ -205,8 +223,14 @@ func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) 
 	if err != nil {
 		return nil, err
 	}
+	if p.FenceToken != "" {
+		return nil, ErrOwnerFenced
+	}
 	if !p.hosts(r.cfg.NodeID) {
 		return nil, ErrNotAssigned
+	}
+	if n.epoch != p.OwnershipEpoch {
+		return nil, ErrOwnershipEpoch
 	}
 	if n.link.revision != p.Revision {
 		return nil, ErrPlacementConflict

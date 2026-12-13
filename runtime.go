@@ -12,21 +12,24 @@ import (
 // Runtime hosts every namespace assigned to the local node, one Node and one
 // database per namespace, with a separate persistent controller.
 type Runtime struct {
-	cluster    *cluster
-	dir        string
-	options    NodeOptions
-	reconcile  sync.Mutex   // serialize opens and shutdown, never held by requests
-	mu         sync.RWMutex // protects hosted, nodes and failed
-	closed     bool
-	stop       chan struct{}
-	retries    sync.WaitGroup
-	controller *controller
-	closeOnce  sync.Once
-	closeErr   error
-	cfg        Config
-	hosted     []string
-	nodes      map[string]*Node
-	failed     map[string]error
+	drainComplete bool
+	writes        int
+	drained       chan struct{} // non-nil once admission stops, closed after the last Write returns
+	cluster       *cluster
+	dir           string
+	options       NodeOptions
+	reconcile     sync.Mutex   // serialize opens and shutdown, never held by requests
+	mu            sync.RWMutex // protects hosted, nodes, failed and write admission
+	closed        bool
+	stop          chan struct{}
+	retries       sync.WaitGroup
+	controller    *controller
+	closeOnce     sync.Once
+	closeErr      error
+	cfg           Config
+	hosted        []string
+	nodes         map[string]*Node
+	failed        map[string]error
 }
 
 // OpenRuntime reconciles file or JetStream assignments and reopens each hosted namespace. A namespace
@@ -73,7 +76,7 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 			continue
 		}
 		r.hosted = append(r.hosted, a.Namespace)
-		if err := r.open(a, 0); err != nil {
+		if err := r.open(Placement{Assignment: a, OwnershipEpoch: OwnershipEpoch}); err != nil {
 			return nil, errors.Join(err, r.Close())
 		}
 	}
@@ -112,15 +115,16 @@ func (r *Runtime) retryReplication(name string) {
 
 // open returns controller failures directly and isolates storage failures
 // to the affected namespace. Publish the node only after recording the result.
-func (r *Runtime) open(a Assignment, revision uint64) error {
+func (r *Runtime) open(p Placement) error {
+	a := p.Assignment
 	initialized, err := r.controller.initialized(a)
 	if err != nil {
 		return err
 	}
 	path, failure := namespacePath(r.dir, a.Namespace, initialized && a.Owner == r.cfg.NodeID)
 	var n *Node
-	if failure == nil && (revision != 0 || len(a.Replicas) > 0) {
-		n, failure = r.openReplicated(path, a, revision)
+	if failure == nil && (p.Revision != 0 || len(a.Replicas) > 0) {
+		n, failure = r.openReplicated(path, p)
 	} else if failure == nil {
 		n, failure = OpenNode(path, a.Namespace, r.cfg, r.options)
 	}
@@ -136,6 +140,11 @@ func (r *Runtime) open(a Assignment, revision uint64) error {
 		r.failed[a.Namespace] = failure
 	} else {
 		delete(r.failed, a.Namespace)
+		if n.writer != nil && r.drained != nil {
+			n.writer.mu.Lock()
+			n.writer.draining = true
+			n.writer.mu.Unlock()
+		}
 		r.nodes[a.Namespace] = n
 	}
 	return nil
@@ -159,7 +168,7 @@ func (r *Runtime) RetryOpen(namespace string) error {
 	if err != nil {
 		return err
 	}
-	if err := r.open(a, 0); err != nil {
+	if err := r.open(Placement{Assignment: a, OwnershipEpoch: OwnershipEpoch}); err != nil {
 		return err
 	}
 	_, err = r.node(namespace)
@@ -190,6 +199,14 @@ func (r *Runtime) node(namespace string) (*Node, error) {
 
 // Write routes to the request's namespace; see Node.Write.
 func (r *Runtime) Write(ctx context.Context, request WriteRequest) (WriteResult, error) {
+	r.mu.Lock()
+	if r.drained != nil {
+		r.mu.Unlock()
+		return WriteResult{}, ErrDraining
+	}
+	r.writes++
+	r.mu.Unlock()
+	defer r.finishWrite()
 	n, err := r.assignedNode(ctx, request.Namespace)
 	if err != nil {
 		return WriteResult{}, err

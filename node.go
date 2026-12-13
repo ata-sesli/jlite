@@ -29,6 +29,8 @@ func DefaultNodeOptions() NodeOptions {
 
 // Ready describes the local database only.
 type NodeStatus struct {
+	Draining           bool `json:",omitempty"`
+	OwnershipEpoch     uint64
 	PlacementError     string `json:",omitempty"`
 	AssignmentRevision uint64 `json:",omitempty"`
 	RequestEpoch       uint64
@@ -56,6 +58,7 @@ type NodeStatus struct {
 
 // Node hosts a local namespace. Replicated nodes are opened by Runtime.
 type Node struct {
+	epoch     uint64
 	mu        sync.Mutex
 	writer    *Writer
 	link      *replicationLink
@@ -79,12 +82,15 @@ func OpenNode(path, namespace string, cfg Config, o NodeOptions) (*Node, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &Node{writer: w, status: NodeStatus{NodeID: cfg.NodeID, Namespace: namespace, Role: "owner"}}, nil
+	return &Node{epoch: OwnershipEpoch, writer: w, status: NodeStatus{OwnershipEpoch: OwnershipEpoch, NodeID: cfg.NodeID, Namespace: namespace, Role: "owner"}}, nil
 }
 
 func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 	if n.writer == nil {
 		return WriteResult{}, ErrNotOwner
+	}
+	if r.OwnershipEpoch != 0 && r.OwnershipEpoch != n.epoch {
+		return WriteResult{}, ErrOwnershipEpoch
 	}
 	result, err := n.writer.Write(ctx, r)
 	if errors.Is(err, ErrWriterClosed) {
@@ -104,6 +110,9 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 }
 
 func (n *Node) Get(r ReadRequest) (ReadResult, error) {
+	if r.OwnershipEpoch != 0 && r.OwnershipEpoch != n.epoch {
+		return ReadResult{}, ErrOwnershipEpoch
+	}
 	var result ReadResult
 	var err error
 	if n.writer == nil {
@@ -203,6 +212,7 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 	}
 	s.RequestEpoch = state.Sequence / RequestWindow
 	s.DatabaseID, s.LocalSequence = state.DatabaseID, state.Sequence
+	s.Draining = w.draining
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
 	s.Ready = !s.Closing && w.failed == nil && err == nil
 	if w.failed != nil {

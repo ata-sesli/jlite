@@ -8,7 +8,8 @@ strategy is owner–standby. See the [implementation plan](IMPLEMENTATION_PLAN.m
 and replicate asynchronously to read-only standbys through JetStream.
 Writes default to local commit. Each namespace can require publication, standby
 receipt or standby application. Standby reads can lag unless given a token.
-There is no promotion, fencing, failover, or distributed transaction support.
+Managed owners support cooperative retirement. Ownership transfer, promotion,
+failover and distributed transactions remain disabled.
 
 Use a fresh data directory. The controller rejects older protocol versions,
 and the writer rejects incompatible namespace schemas. Keep existing data
@@ -183,6 +184,58 @@ pending work. A restart reads current authority before resuming. A missing
 or replaced control stream blocks an initialized controller. This experiment
 assumes trusted operators, a single owner process and a dedicated account.
 It provides no ownership transfer, promotion or distributed fencing.
+
+### Ownership epochs and planned retirement
+
+Managed placements include `owner_identity` and `ownership_epoch`. The first
+grant uses the owner's registration sequence in the pinned JetStream control
+stream. Its scope is one namespace and one registered owner. A membership
+edit advances `revision` while preserving that grant. A terminal revocation
+advances the ownership epoch once. No operation issues a successor grant.
+
+Pass `--ownership-epoch` to `get`, `put` or `delete` to reject a different
+grant. The Go field is `OwnershipEpoch` on `ReadRequest` and `WriteRequest`.
+Zero selects the current grant at admission. Keep `--request-epoch` separate.
+That value belongs to the retry identity and must stay fixed on retries.
+Use fresh managed directories and a dedicated account for this experiment.
+Older managed assignments without identity and epoch are rejected. There
+is no automatic migration. Static replication keeps its original epoch.
+
+| Owner command | Effect |
+|---|---|
+| `nominate-standby b REV` | Record a candidate after the registered standby reports receipt and application through a sampled native owner token. |
+| `withdraw-standby b REV` | Remove the nomination while keeping the standby assigned. Required before removing a candidate. |
+| `drain` | Stop new writes on the whole local runtime and wait for accepted work, including pending batches and durability waits. |
+| `fence-owner REV` | Permanently revoke the drained local owner's grant for this namespace. **This leaves the namespace offline.** |
+
+Use `ctl --socket .local/a.sock --namespace project:alpha` before each
+namespace command. Replace `REV` with the current `placement.revision`.
+Run `ctl --socket .local/a.sock drain` without a namespace. Go callers use
+`Runtime.NominateStandby`, `WithdrawStandby`, `Drain` and `FenceOwner`.
+
+The `candidates` list records each nominated registration and its sampled
+`applied_token`. This evidence can become stale on the very next write.
+Nomination grants no promotion rights. It does not change acknowledgement
+counts or establish safety with outstanding transaction votes or resolutions.
+
+Drain keeps reads and replication running. A timeout during draining leaves
+write admission closed. Retry the drain to wait for completion. Restarting
+ends a process-local drain unless the namespace was fenced.
+
+**Use fencing only for permanent retirement in a disposable cluster.**
+After a successful drain, the owner checks the revision and waits for
+publication progress through its final native token. It closes the writer
+and records the revocation intent in controller Zova before the conditional
+JetStream update. Once recorded, the intent survives restart even if the
+command returns an error. Recovery can retry only against the original
+grant and revision. Inspect `placement` for the resulting `fence_token`.
+There is no unfence, transfer or promotion command.
+
+An isolated owner can finish a previously admitted write. Only a reachable,
+cooperating owner can run this procedure. Neither a timeout nor a higher
+epoch proves that a remote writer has stopped. Protect the original
+controller directory and its lock. Copies, rollback of durable storage and
+programs that bypass JLite are outside this experiment.
 
 ### Consistency and acknowledgement policies
 

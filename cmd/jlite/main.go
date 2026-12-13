@@ -37,17 +37,27 @@ func loadConfig(path, node string) (jlite.Config, error) {
 }
 
 type command struct {
-	Standby      string `json:"standby,omitempty"`
-	Revision     uint64 `json:"revision,omitempty"`
-	CommitToken  string `json:"commit_token,omitempty"`
-	RequestEpoch uint64 `json:"request_epoch,omitempty"`
-	Operation    string `json:"operation"`
-	Namespace    string `json:"namespace,omitempty"`
-	RequestID    string `json:"request_id,omitempty"`
-	Key          string `json:"key,omitempty"`
-	Value        string `json:"value,omitempty"`
-	MinSequence  uint64 `json:"min_sequence,omitempty"`
+	OwnershipEpoch uint64 `json:"ownership_epoch,omitempty"`
+	Standby        string `json:"standby,omitempty"`
+	Revision       uint64 `json:"revision,omitempty"`
+	CommitToken    string `json:"commit_token,omitempty"`
+	RequestEpoch   uint64 `json:"request_epoch,omitempty"`
+	Operation      string `json:"operation"`
+	Namespace      string `json:"namespace,omitempty"`
+	RequestID      string `json:"request_id,omitempty"`
+	Key            string `json:"key,omitempty"`
+	Value          string `json:"value,omitempty"`
+	MinSequence    uint64 `json:"min_sequence,omitempty"`
 }
+
+func (c command) longWait() bool {
+	switch c.Operation {
+	case "fence-owner", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby":
+		return true
+	}
+	return false
+}
+
 type response struct {
 	Placement *jlite.Placement   `json:"placement,omitempty"`
 	Error     string             `json:"error,omitempty"`
@@ -63,6 +73,18 @@ const readWait = 3 * time.Second
 
 func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	r := response{}
+	if c.Operation == "drain" {
+		if c.Namespace != "" {
+			return response{Error: "drain applies to the entire node"}
+		}
+		wait, cancel := context.WithTimeout(ctx, 62*time.Second)
+		defer cancel()
+		if err := n.Drain(wait); err != nil {
+			return response{Error: err.Error()}
+		}
+		r.Namespaces = n.Statuses()
+		return r
+	}
 	if c.Operation == "namespaces" {
 		r.Namespaces = n.Statuses()
 		return r
@@ -76,11 +98,17 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	}
 	var err error
 	switch c.Operation {
-	case "placement", "add-standby", "remove-standby":
+	case "placement", "fence-owner", "nominate-standby", "withdraw-standby", "add-standby", "remove-standby":
 		var p jlite.Placement
 		switch c.Operation {
 		case "placement":
 			p, err = n.Placement(ctx, c.Namespace)
+		case "fence-owner":
+			p, err = n.FenceOwner(ctx, c.Namespace, c.Revision)
+		case "nominate-standby":
+			p, err = n.NominateStandby(ctx, c.Namespace, c.Standby, c.Revision)
+		case "withdraw-standby":
+			p, err = n.WithdrawStandby(ctx, c.Namespace, c.Standby, c.Revision)
 		case "add-standby":
 			p, err = n.AddStandby(ctx, c.Namespace, c.Standby, c.Revision)
 		case "remove-standby":
@@ -101,7 +129,7 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	case "get":
 		var s jlite.ReadResult
 		wait, cancel := context.WithTimeout(ctx, readWait)
-		s, err = n.Read(wait, jlite.ReadRequest{Namespace: c.Namespace, Key: c.Key, MinSequence: c.MinSequence, CommitToken: c.CommitToken})
+		s, err = n.Read(wait, jlite.ReadRequest{OwnershipEpoch: c.OwnershipEpoch, Namespace: c.Namespace, Key: c.Key, MinSequence: c.MinSequence, CommitToken: c.CommitToken})
 		cancel()
 		r.Read = &s
 	case "wait-received", "wait-applied":
@@ -120,7 +148,7 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	case "put", "delete":
 		var s jlite.WriteResult
 		value := []byte(c.Value)
-		s, err = n.Write(ctx, jlite.WriteRequest{Namespace: c.Namespace, RequestID: c.RequestID, RequestEpoch: c.RequestEpoch, Mutations: []jlite.Mutation{{Operation: jlite.Operation(c.Operation), Key: c.Key, Value: value}}})
+		s, err = n.Write(ctx, jlite.WriteRequest{OwnershipEpoch: c.OwnershipEpoch, Namespace: c.Namespace, RequestID: c.RequestID, RequestEpoch: c.RequestEpoch, Mutations: []jlite.Mutation{{Operation: jlite.Operation(c.Operation), Key: c.Key, Value: value}}})
 		if s.Sequence > 0 {
 			r.Write = &s
 		}
@@ -189,7 +217,7 @@ func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
 			if err != nil {
 				reply.Error = "invalid command JSON"
 			} else {
-				if c.Operation == "put" || c.Operation == "delete" || c.Operation == "add-standby" || c.Operation == "remove-standby" {
+				if c.longWait() {
 					_ = conn.SetDeadline(time.Now().Add(65 * time.Second))
 				}
 				reply = applyCommand(ctx, n, c)
@@ -206,7 +234,7 @@ func requestSocket(path string, c command) (response, error) {
 	}
 	defer conn.Close()
 	timeout := 6 * time.Second
-	if c.Operation == "put" || c.Operation == "delete" || c.Operation == "add-standby" || c.Operation == "remove-standby" {
+	if c.longWait() {
 		timeout = 66 * time.Second
 	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
@@ -232,6 +260,7 @@ func run(ctx context.Context, args []string) error {
 	config := f.String("config", "", "cluster configuration file; the built-in demo when empty")
 	namespace := f.String("namespace", "", "ctl: target namespace; optional when the node hosts one")
 	token := f.String("token", "", "ctl: minimum native commit token for get")
+	grant := f.Uint64("ownership-epoch", 0, "ctl: expected ownership epoch for get, put or delete")
 	epoch := f.Uint64("request-epoch", 0, "ctl: request epoch for put and delete")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -263,9 +292,12 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|status|placement|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
 		}
-		c := command{Operation: a[0], Namespace: *namespace, CommitToken: *token, RequestEpoch: *epoch}
+		if *grant != 0 && a[0] != "get" && a[0] != "put" && a[0] != "delete" {
+			return errors.New("--ownership-epoch requires get, put or delete")
+		}
+		c := command{OwnershipEpoch: *grant, Operation: a[0], Namespace: *namespace, CommitToken: *token, RequestEpoch: *epoch}
 		if *token != "" && a[0] != "get" {
 			return errors.New("--token requires get")
 		}
@@ -273,8 +305,14 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("--request-epoch requires put or delete")
 		}
 		switch {
-		case a[0] == "namespaces" && len(a) == 1:
-		case (a[0] == "add-standby" || a[0] == "remove-standby") && len(a) == 3:
+		case (a[0] == "namespaces" || a[0] == "drain") && len(a) == 1:
+		case a[0] == "fence-owner" && len(a) == 2:
+			rev, err := strconv.ParseUint(a[1], 10, 64)
+			if err != nil || rev == 0 {
+				return errors.New("invalid assignment revision")
+			}
+			c.Revision = rev
+		case (a[0] == "nominate-standby" || a[0] == "withdraw-standby" || a[0] == "add-standby" || a[0] == "remove-standby") && len(a) == 3:
 			rev, err := strconv.ParseUint(a[2], 10, 64)
 			if err != nil || rev == 0 {
 				return errors.New("invalid assignment revision")

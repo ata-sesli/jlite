@@ -146,7 +146,8 @@ func (l *replicationLink) save() error {
 	return executeSQL(l.ctl.db, "INSERT INTO replication_work VALUES(?,?,0,?,?)", l.base.namespace, string(data), int64(l.number), l.pending)
 }
 
-func (r *Runtime) openReplicated(path string, a Assignment, revision uint64) (*Node, error) {
+func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
+	a, revision := p.Assignment, p.Revision
 	cfg := r.cfg
 	if revision != 0 {
 		cfg.Namespaces = []Assignment{a}
@@ -154,13 +155,13 @@ func (r *Runtime) openReplicated(path string, a Assignment, revision uint64) (*N
 	l := &replicationLink{
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller,
-		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: OwnershipEpoch, bootstrap: true},
+		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true},
 		done: make(chan struct{}), changed: make(chan struct{}),
 	}
 	if r.options.RefreshBytes != 0 {
 		l.refreshBytes = min(l.refreshBytes, r.options.RefreshBytes)
 	}
-	n := &Node{link: l, status: NodeStatus{NodeID: r.cfg.NodeID, Namespace: a.Namespace, AssignmentRevision: revision, Role: "standby"}}
+	n := &Node{epoch: p.OwnershipEpoch, link: l, status: NodeStatus{OwnershipEpoch: p.OwnershipEpoch, NodeID: r.cfg.NodeID, Namespace: a.Namespace, AssignmentRevision: revision, Role: "standby"}}
 	found, err := l.load()
 	if err != nil {
 		return nil, err

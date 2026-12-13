@@ -24,6 +24,7 @@ CREATE TABLE namespace_work (
 
 type controller struct {
 	identity, streamCreated string
+	registrationEpoch       uint64
 	db                      *zova.DB
 	lock                    *os.File
 }
@@ -112,6 +113,8 @@ func (c *controller) plan(cfg Config) (err error) {
 	}
 	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS cluster_identity (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),cluster TEXT NOT NULL,identity TEXT NOT NULL,created TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS owner_fences (
+ namespace TEXT PRIMARY KEY, intent TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS placements (
  namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, assignment TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('pending','active','removed')));

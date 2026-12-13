@@ -56,10 +56,11 @@ func (m Mutation) validate(l Limits) error {
 // all on the local owner. RequestID is scoped to Namespace and
 // must be reused unchanged when retrying the same write.
 type WriteRequest struct {
-	RequestEpoch uint64     `json:"request_epoch,omitempty"`
-	RequestID    string     `json:"request_id"`
-	Namespace    string     `json:"namespace"`
-	Mutations    []Mutation `json:"mutations"`
+	OwnershipEpoch uint64     `json:"ownership_epoch,omitempty"`
+	RequestEpoch   uint64     `json:"request_epoch,omitempty"`
+	RequestID      string     `json:"request_id"`
+	Namespace      string     `json:"namespace"`
+	Mutations      []Mutation `json:"mutations"`
 }
 
 // Validate checks request shape and configured record limits. The number of
@@ -164,10 +165,11 @@ func normalizedValue(value []byte) []byte {
 // ReadRequest addresses a local keyed record. MinSequence, when nonzero, is the
 // lowest applied position the read may be served from, typically a WriteResult's.
 type ReadRequest struct {
-	CommitToken string
-	Namespace   string
-	Key         string
-	MinSequence uint64
+	OwnershipEpoch uint64
+	CommitToken    string
+	Namespace      string
+	Key            string
+	MinSequence    uint64
 }
 
 // ReadResult is the record and contiguous applied position from one local read

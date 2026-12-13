@@ -157,8 +157,9 @@ func (r *Runtime) register(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if msg.Subject != subject || string(msg.Data) != r.controller.identity {
+	if msg.Subject != subject || msg.Sequence == 0 || msg.Sequence >= maxSequence || string(msg.Data) != r.controller.identity {
 		return ErrIdentityMismatch
 	}
+	r.controller.registrationEpoch = msg.Sequence
 	return nil
 }

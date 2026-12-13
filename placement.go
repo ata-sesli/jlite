@@ -4,22 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 var (
+	ErrOwnershipEpoch    = errors.New("stale or invalid ownership grant")
 	ErrStaticPlacement   = errors.New("managed placement requires cluster_id")
 	ErrPlacementConflict = errors.New("assignment revision changed")
 	ErrUnregistered      = errors.New("standby has not registered")
 )
 
 // Placement.Revision is the JetStream subject's last stream sequence. It
-// orders assignments, not ownership grants. Only replicas may change.
+// orders placement changes independently of the fixed owner's grant.
+// Its initial epoch is the immutable registration sequence in this stream.
 type Placement struct {
 	Assignment
-	Revision uint64 `json:"revision"`
+	Candidates     []PromotionCandidate `json:"candidates,omitempty"`
+	FenceToken     string               `json:"fence_token,omitempty"`
+	Revision       uint64               `json:"revision,omitempty"`
+	OwnerIdentity  string               `json:"owner_identity"`
+	OwnershipEpoch uint64               `json:"ownership_epoch"`
 }
 
 func (r *Runtime) checkAssignment(a Assignment) error {
@@ -43,35 +50,60 @@ func (r *Runtime) fetchPlacement(ctx context.Context, s jetstream.Stream, name s
 	if err != nil {
 		return Placement{}, err
 	}
-	var a Assignment
-	if msg.Subject != subject || msg.Sequence == 0 || msg.Sequence > maxSequence || json.Unmarshal(msg.Data, &a) != nil || a.Namespace != name {
+	var p Placement
+	if msg.Subject != subject || msg.Sequence == 0 || msg.Sequence > maxSequence || json.Unmarshal(msg.Data, &p) != nil || p.Namespace != name || p.Revision != 0 {
 		return Placement{}, ErrIdentityMismatch
 	}
-	if err = r.checkAssignment(a); err != nil {
+	if err = p.validateCandidates(); err != nil {
 		return Placement{}, err
 	}
-	return Placement{Assignment: a, Revision: msg.Sequence}, nil
+	if err = r.checkAssignment(p.Assignment); err != nil {
+		return Placement{}, err
+	}
+	registration := controlPrefix + "node." + p.Owner
+	owner, err := s.GetLastMsgForSubject(ctx, registration)
+	if err != nil {
+		return Placement{}, errors.Join(ErrOwnershipEpoch, err)
+	}
+	if owner.Subject != registration || !validID(p.OwnerIdentity) || p.OwnerIdentity != string(owner.Data) || !p.validEpoch(owner.Sequence) || owner.Sequence >= msg.Sequence || p.Owner == r.cfg.NodeID && p.OwnerIdentity != r.controller.identity {
+		return Placement{}, ErrOwnershipEpoch
+	}
+	p.Revision = msg.Sequence
+	return p, nil
+}
+
+func (r *Runtime) initialPlacement(a Assignment) Placement {
+	return Placement{Assignment: a, OwnerIdentity: r.controller.identity, OwnershipEpoch: r.controller.registrationEpoch}
 }
 
 // Always read back, including after a missing publish reply. A caller never
 // retries a write against a newly observed revision implicitly.
-func (r *Runtime) storePlacement(ctx context.Context, s jetstream.Stream, a Assignment, expected uint64) (Placement, error) {
-	if err := r.checkAssignment(a); err != nil {
+func (r *Runtime) storePlacement(ctx context.Context, s jetstream.Stream, p Placement) (Placement, error) {
+	if err := p.validateCandidates(); err != nil {
 		return Placement{}, err
 	}
-	if a.Owner != r.cfg.NodeID {
+	if err := r.checkAssignment(p.Assignment); err != nil {
+		return Placement{}, err
+	}
+	if p.Owner != r.cfg.NodeID {
 		return Placement{}, ErrNotOwner
 	}
-	data, err := json.Marshal(a)
+	if p.OwnerIdentity != r.controller.identity || !p.validEpoch(r.controller.registrationEpoch) {
+		return Placement{}, ErrOwnershipEpoch
+	}
+	expected := p.Revision
+	p.Revision = 0
+	data, err := json.Marshal(p)
 	if err != nil {
 		return Placement{}, err
 	}
-	send := r.publishControl(ctx, placementSubject(a.Namespace), data, expected)
-	actual, err := r.fetchPlacement(ctx, s, a.Namespace)
+	send := r.publishControl(ctx, placementSubject(p.Namespace), data, expected)
+	actual, err := r.fetchPlacement(ctx, s, p.Namespace)
 	if err != nil {
 		return Placement{}, errors.Join(send, err)
 	}
-	if actual.Revision <= expected || !slices.Equal(a.Replicas, actual.Replicas) {
+	p.Revision = actual.Revision
+	if actual.Revision <= expected || !reflect.DeepEqual(p, actual) {
 		return actual, errors.Join(ErrPlacementConflict, send)
 	}
 	return actual, nil
@@ -95,14 +127,14 @@ func (r *Runtime) Placement(ctx context.Context, name string) (Placement, error)
 // AddStandby changes desired placement. The new replica counts toward
 // durability only after it reports native progress for this revision.
 func (r *Runtime) AddStandby(ctx context.Context, name, node string, expected uint64) (Placement, error) {
-	return r.changeStandby(ctx, name, node, expected, true)
+	return r.changeStandby(ctx, name, node, expected, addReplica)
 }
 
 func (r *Runtime) RemoveStandby(ctx context.Context, name, node string, expected uint64) (Placement, error) {
-	return r.changeStandby(ctx, name, node, expected, false)
+	return r.changeStandby(ctx, name, node, expected, removeReplica)
 }
 
-func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected uint64, add bool) (Placement, error) {
+func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected uint64, op standbyChange) (Placement, error) {
 	if r.cluster == nil {
 		return Placement{}, ErrStaticPlacement
 	}
@@ -118,6 +150,9 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	}
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
+	if r.drained != nil {
+		return Placement{}, ErrDraining
+	}
 	if r.closed {
 		return Placement{}, ErrNodeClosed
 	}
@@ -131,6 +166,9 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if err != nil {
 		return Placement{}, err
 	}
+	if current.FenceToken != "" {
+		return current, ErrOwnerFenced
+	}
 	if expected != current.Revision {
 		return current, ErrPlacementConflict
 	}
@@ -141,28 +179,8 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if rev != expected {
 		return current, ErrPlacementConflict
 	}
-	a := current.Assignment
-	index := slices.Index(a.Replicas, node)
-	if add == (index >= 0) {
-		return current, ErrInvalidConfig
-	}
-	if add {
-		subject := controlPrefix + "node." + node
-		msg, err := s.GetLastMsgForSubject(ctx, subject)
-		if errors.Is(err, jetstream.ErrMsgNotFound) {
-			return current, ErrUnregistered
-		}
-		if err != nil {
-			return current, err
-		}
-		if msg.Subject != subject || !validID(string(msg.Data)) {
-			return current, ErrIdentityMismatch
-		}
-		a.Replicas = append(slices.Clone(a.Replicas), node)
-	} else {
-		a.Replicas = slices.Delete(slices.Clone(a.Replicas), index, index+1)
-	}
-	if err = r.checkAssignment(a); err != nil {
+	desired := current
+	if err = r.editMembership(ctx, s, &desired, node, op); err != nil {
 		return current, err
 	}
 	// Stop admission and drain before CAS. On an ambiguous result the old
@@ -170,7 +188,7 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if err = r.detach(name); err != nil {
 		return current, err
 	}
-	next, err := r.storePlacement(ctx, s, a, expected)
+	next, err := r.storePlacement(ctx, s, desired)
 	if err != nil {
 		return next, err
 	}

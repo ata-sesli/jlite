@@ -64,19 +64,21 @@ func TestManagedConditionalPlacement(t *testing.T) {
 	s, err := r.control(ctx, false)
 	checkNative(t, err)
 	a := cfg.Namespaces[0]
-	first, err := r.storePlacement(ctx, s, a, 0)
+	first, err := r.storePlacement(ctx, s, r.initialPlacement(a))
 	checkNative(t, err)
 	a.Replicas = []string{"other"}
-	next, err := r.storePlacement(ctx, s, a, first.Revision)
+	update := first
+	update.Assignment = a
+	next, err := r.storePlacement(ctx, s, update)
 	checkNative(t, err)
 	if next.Revision <= first.Revision {
 		t.Fatal("no revision advance")
 	}
-	if _, err = r.storePlacement(ctx, s, first.Assignment, first.Revision); !errors.Is(err, ErrPlacementConflict) {
+	if _, err = r.storePlacement(ctx, s, first); !errors.Is(err, ErrPlacementConflict) {
 		t.Fatalf("stale CAS: %v", err)
 	}
-	a.Owner = "replica"
-	if _, err = r.storePlacement(ctx, s, a, next.Revision); !errors.Is(err, ErrIdentityMismatch) {
+	next.Owner = "replica"
+	if _, err = r.storePlacement(ctx, s, next); !errors.Is(err, ErrIdentityMismatch) {
 		t.Fatalf("owner transfer: %v", err)
 	}
 	got, err := r.Placement(ctx, a.Namespace)
@@ -229,10 +231,10 @@ func TestManagedInterruptedPlacement(t *testing.T) {
 		checkNative(t, err)
 		checkNative(t, r.detach(ns))
 		p.Replicas = nil
-		next, err := r.storePlacement(t.Context(), s, p.Assignment, p.Revision)
+		next, err := r.storePlacement(t.Context(), s, p)
 		checkNative(t, err)
 		if os.Getenv("JLITE_PLACEMENT_STAGE") == "pending" {
-			data, err := json.Marshal(next.Assignment)
+			data, err := json.Marshal(next)
 			checkNative(t, err)
 			checkNative(t, r.controller.recordPending(next, string(data)))
 		}

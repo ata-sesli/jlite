@@ -53,7 +53,7 @@ func (id transferID) permissions(cfg Config) (SubjectPermissions, error) {
 	if err != nil {
 		return SubjectPermissions{}, err
 	}
-	if a.Owner != id.owner || id.epoch != OwnershipEpoch {
+	if a.Owner != id.owner || cfg.ClusterID == "" && id.epoch != OwnershipEpoch {
 		return SubjectPermissions{}, ErrIdentityMismatch
 	}
 	if !a.hosts(cfg.NodeID) {
@@ -259,10 +259,17 @@ func (id transferID) envelopeStream(ctx context.Context, js jetstream.JetStream)
 	return stream, nil
 }
 
+func (c *controller) publicationEpoch() uint64 {
+	if c.identity != "" {
+		return c.registrationEpoch
+	}
+	return OwnershipEpoch
+}
+
 // bindPublication seeds an empty envelope stream from a source export. The
 // first message cannot establish its own baseline or reset an existing one.
 func (c *controller) bindPublication(ctx context.Context, js jetstream.JetStream, id transferID) error {
-	if _, err := id.prefix(); err != nil || !id.bootstrap || id.epoch != OwnershipEpoch || id.number >= maxSequence {
+	if _, err := id.prefix(); err != nil || !id.bootstrap || id.epoch != c.publicationEpoch() || id.number >= maxSequence {
 		return errTransfer
 	}
 	id.bootstrap = false
@@ -290,7 +297,7 @@ func (c *controller) bindPublication(ctx context.Context, js jetstream.JetStream
 // A caller serializes publication per namespace. Never record a broker ack as
 // native standby receipt. A new history gets its own stream and checkpoint.
 func (c *controller) publishEnvelope(ctx context.Context, js jetstream.JetStream, id transferID, payload []byte, limit int64) error {
-	if _, err := id.prefix(); err != nil || id.bootstrap || id.epoch != OwnershipEpoch || id.number > maxSequence || limit <= 0 || int64(len(payload)) > limit {
+	if _, err := id.prefix(); err != nil || id.bootstrap || id.epoch != c.publicationEpoch() || id.number > maxSequence || limit <= 0 || int64(len(payload)) > limit {
 		return errTransfer
 	}
 	stream, err := id.envelopeStream(ctx, js)
@@ -348,7 +355,7 @@ func (c *controller) publicationPosition(id transferID, created string) (cursor 
 // receiveEnvelope releases a broker cursor only after Zova confirms receipt.
 // A retry after a lost cursor update may repeat the same native envelope.
 func (id transferID) receiveEnvelope(ctx context.Context, stream jetstream.Stream, previous uint64, standby *zova.Standby, limit int64) (uint64, error) {
-	if id.bootstrap || id.epoch != OwnershipEpoch || id.number == 0 {
+	if id.bootstrap || id.epoch == 0 || id.number == 0 {
 		return previous, errTransfer
 	}
 	pos, err := standby.Positions()

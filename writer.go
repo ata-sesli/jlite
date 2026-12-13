@@ -46,6 +46,7 @@ type Writer struct {
 	stop         chan struct{}
 	done         chan struct{}
 	closing      bool
+	draining     bool
 	failed       error
 	closeErr     error
 	pendingCount int
@@ -137,6 +138,12 @@ func (w *Writer) admit(ctx context.Context, r WriteRequest) (*queuedWrite, error
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if !w.managed && r.OwnershipEpoch != 0 && r.OwnershipEpoch != OwnershipEpoch {
+		return nil, ErrOwnershipEpoch
+	}
+	if w.draining {
+		return nil, ErrDraining
 	}
 	if w.pendingCount >= w.options.MaxPendingOperations {
 		return nil, ErrAdmissionFull

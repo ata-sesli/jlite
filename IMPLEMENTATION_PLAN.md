@@ -449,6 +449,19 @@ stateDiagram-v2
 
 `TestManagedRegistration`, `TestManagedConditionalPlacement` and `TestManagedReconcile` cover identity and authority. `TestManagedStandbyChanges` and `TestManagedPreservePolicy` exercise membership changes. `TestManagedInterruptedPlacement` exits a process after broker acceptance and after local journaling. `TestManagedInterruptedRetirement` checks cleanup after native registration loss. `TestManagedAuthorityLoss` checks stream loss and replacement. These experiments leave the stable qualification checklist and enablement gates open.
 
+**Planned fencing experiment — 2026-12-13.** The [runtime guide](README.md#ownership-epochs-and-planned-retirement) documents the fixed owner's grant, node-wide drain, irreversible cooperative retirement and candidate records. The durable local fence precedes publication of the revocation. A placement revision alone cannot reauthorize a retired writer.
+
+| Development check | Evidence and limit |
+|---|---|
+| Epoch binding | `TestManagedOwnershipEpoch` exercises a non-default epoch, stale requests and a stale grant. Frame and acknowledgement tests check foreign epochs. |
+| Drain and planned retirement | `TestManagedDrain` waits for queued work across namespaces. `TestManagedPlannedFence` checks drain and revision preconditions and restart protection. |
+| Candidate membership | `TestManagedCandidateMembership` requires a recorded applied cut and explicit withdrawal. Promotion eligibility and changes with outstanding votes or resolutions remain unqualified. |
+| Owner isolation | `TestManagedPartitionAfterAdmission` isolates only the owner. Admitted work can still commit. The peer cannot declare the owner fenced. |
+| Competing updates | `TestManagedCompetingControllers` races two connections using the same grant and revision. Only one conflicting change succeeds. |
+| Interrupted revocation | `TestManagedInterruptedFence` exits after local journaling, recovers the conditional update and rejects a replayed grant at a newer revision. |
+
+These checks cover a cooperative process and a single development broker. They leave unreachable-owner fencing, production durability, promotion eligibility, safe promotable membership changes and authoritative transaction decisions open. Ownership transfer, automatic failover and distributed transactions remain disabled. Revalidate against stable Zova 2.0.
+
 - [ ] Register stable node identities.
 - [ ] Store versioned namespace assignments and reconcile them with local state.
 - [ ] Add standbys dynamically and remove them safely.

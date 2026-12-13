@@ -129,4 +129,28 @@ func replicatedService(t *testing.T, managed bool) {
 	if err != nil || res.Read == nil || string(res.Read.Value) != "world" {
 		t.Fatalf("standby read: %+v %v", res, err)
 	}
+	if managed {
+		ctl := func(args ...string) {
+			t.Helper()
+			if err := run(t.Context(), append([]string{"ctl", "--socket", owner}, args...)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		revision := func() string {
+			t.Helper()
+			result, err := requestSocket(owner, command{Operation: "placement"})
+			if err != nil || result.Placement == nil {
+				t.Fatalf("placement %+v: %v", result, err)
+			}
+			return strconv.FormatUint(result.Placement.Revision, 10)
+		}
+		ctl("nominate-standby", "b", revision())
+		ctl("withdraw-standby", "b", revision())
+		ctl("drain")
+		ctl("fence-owner", revision())
+		blocked, err := requestSocket(owner, command{Operation: "status"})
+		if err != nil || blocked.Status == nil || blocked.Status.Ready || blocked.Status.Blocked == "" {
+			t.Fatalf("fenced status: %+v %v", blocked, err)
+		}
+	}
 }

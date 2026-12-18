@@ -16,7 +16,10 @@ import (
 
 // Phase 7 qualification only. No production constructor starts this worker.
 // Each authority revision is a full snapshot, conditionally appended to the
-// XID subject. No expiry, compaction or XID reuse, even after local cleanup.
+// XID subject. The stream keeps only the latest revision per XID, so mutation
+// payloads go once the completion record, which every participant's recorded
+// resolution precedes, replaces them. That record stays as a tombstone: no
+// expiry, deletion or XID reuse.
 const (
 	txStream   = "JLITEV3_DECISIONS"
 	txPrefix   = "jlite.v3.decision."
@@ -59,7 +62,7 @@ type txSite struct {
 
 func decisionConfig(r *Runtime) jetstream.StreamConfig {
 	return jetstream.StreamConfig{Name: txStream, Description: clusterSeed(r.cfg) + ":" + r.controller.streamCreated,
-		Subjects: []string{txPrefix + "*"}, Storage: jetstream.FileStorage, Replicas: 3,
+		Subjects: []string{txPrefix + "*"}, Storage: jetstream.FileStorage, Replicas: 3, MaxMsgsPerSubject: 1,
 		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew, DenyDelete: true, DenyPurge: true, MaxMsgSize: txMaxBytes}
 }
 
@@ -85,7 +88,7 @@ func (t *txSite) log(ctx context.Context) (jetstream.Stream, error) {
 	c, want := info.Config, decisionConfig(t.r)
 	if c.Description != want.Description || len(c.Subjects) != 1 || c.Subjects[0] != want.Subjects[0] ||
 		c.Storage != want.Storage || c.Replicas != 3 || c.Retention != want.Retention || c.Discard != want.Discard ||
-		c.MaxAge != 0 || c.MaxMsgs > 0 || c.MaxMsgsPerSubject > 0 || c.MaxBytes > 0 || c.MaxMsgSize != txMaxBytes ||
+		c.MaxAge != 0 || c.MaxMsgs > 0 || c.MaxMsgsPerSubject != 1 || c.MaxBytes > 0 || c.MaxMsgSize != txMaxBytes ||
 		!c.DenyDelete || !c.DenyPurge || c.NoAck || c.AllowRollup || c.AllowMsgTTL || c.Mirror != nil || len(c.Sources) != 0 ||
 		c.SubjectTransform != nil || c.Sealed || c.AllowDirect || info.Cluster == nil || info.Cluster.Leader == "" {
 		return nil, ErrStreamPolicy

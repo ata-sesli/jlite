@@ -306,8 +306,8 @@ ownership epoch. A repeated or concurrent call returns the same placement.
 An owner that reads its revoke record refuses writes and reads for the
 namespace and does not reopen it. A revoked owner holding a prepared
 transaction keeps the hold and the native prepare. Nothing resolves them
-until a successor exists, and the coordinator cannot commit that
-transaction.
+until a successor exists. The coordinator decides abort, and the other
+participants resolve and release their holds.
 
 **Revocation is acknowledgement fencing, not storage fencing.** Once
 `RevokeOwner` returns, the old owner can no longer obtain a confirmation, so
@@ -502,10 +502,18 @@ cursor and retry keys. Each retry reads the authoritative record again.
 
 A hold blocks ordinary writes, membership changes and public owner retirement.
 Prepare and resolution require the namespace acknowledgement
-policy and receipt by every pinned candidate on the same history. Owners
-forget native outcomes only after all participants acknowledge resolution.
-JetStream retains the full history, including earlier mutation payloads.
-Use only disposable test data and trusted publishers.
+policy and receipt by every pinned candidate on the same history. Once its
+own resolution is recorded, a participant forgets the native outcome and
+releases its hold, without waiting for the other participants (C5).
+
+Before deciding, the coordinator checks each pinned placement. If a newer
+placement revision exists, for example after `RevokeOwner`, the
+transaction can never commit, so the coordinator decides abort.
+
+The decision stream keeps only the latest revision of each transaction.
+Mutation payloads disappear once the completion record replaces them. That
+record stays as a tombstone, so an XID is never reused. Use only disposable
+test data and trusted publishers.
 
 Before reopening a managed writer, JLite checks native outstanding prepares
 against the local hold, including the XID, installation, database, history

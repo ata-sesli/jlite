@@ -606,30 +606,39 @@ func TestAuthorityRevokePreparedParticipant(t *testing.T) {
 	revoked, err := b.RevokeOwner(ctx, "alpha", grant.Revision)
 	checkNative(t, err)
 	checkRevoked(t, revoked, grant, revoked.FenceToken)
-	held := func(stage string) {
+	held := func(stage string, r *Runtime, name string) {
 		t.Helper()
-		for _, x := range []struct {
-			r    *Runtime
-			name string
-		}{{a, "alpha"}, {b, "beta"}} {
-			h, err := x.r.controller.hold(x.name)
-			if err != nil || h.Key != d.key() {
-				t.Fatalf("%s: %s hold %+v %v", stage, x.name, h, err)
-			}
-		}
-		after, err := right.read(ctx, d.key())
-		checkNative(t, err)
-		if after.Decision != "" || after.Complete {
-			t.Fatalf("%s: decided %+v", stage, after)
+		h, err := r.controller.hold(name)
+		if err != nil || h.Key != d.key() {
+			t.Fatalf("%s: %s hold %+v %v", stage, name, h, err)
 		}
 	}
-	held("after revocation")
+	held("after revocation", a, "alpha")
+	held("after revocation", b, "beta")
+	// The coordinator cannot commit across the revoked vote, so it aborts.
+	checkNative(t, left.step(ctx, d.key()))
+	decided, err := left.read(ctx, d.key())
+	checkNative(t, err)
+	if decided.Decision != txAbort {
+		t.Fatalf("decision across a revoked participant: %+v", decided)
+	}
+	// The healthy participant resolves and reclaims its hold.
+	resolved := txAwait(t, right, d.key(), func(d txRecord) bool { return d.Parts[1].Resolved })
+	if resolved.Parts[0].Resolved || resolved.Complete {
+		t.Fatalf("revoked participant resolved: %+v", resolved)
+	}
+	checkNative(t, right.step(ctx, d.key()))
+	if h, err := b.controller.hold("beta"); err != nil || h.Key != "" {
+		t.Fatalf("beta hold after resolution: %+v %v", h, err)
+	}
+	_, err = b.Write(ctx, WriteRequest{RequestID: "after", Namespace: "beta", Mutations: []Mutation{{Operation: Put, Key: "after", Value: []byte("x")}}})
+	checkNative(t, err)
+	txRead(t, right, "beta", "")
+	// The revoked holder stays offline with its hold and native prepare.
 	for range 3 {
-		if err = left.step(ctx, d.key()); !errors.Is(err, ErrPlacementConflict) {
-			t.Fatalf("committed across a revoked participant: %v", err)
-		}
+		checkNative(t, left.step(ctx, d.key()))
 	}
-	held("after steps")
+	held("after steps", a, "alpha")
 	late := WriteRequest{RequestID: "late", Namespace: "alpha", Mutations: []Mutation{{Operation: Put, Key: "late", Value: []byte("x")}}}
 	if _, err = a.Write(ctx, late); err == nil {
 		t.Fatal("revoked participant admitted a write")
@@ -637,8 +646,13 @@ func TestAuthorityRevokePreparedParticipant(t *testing.T) {
 	// The revoked holder restarts with the namespace offline.
 	checkNative(t, a.Close())
 	a = managedOpen(t, ad, txConfig("owner"), o)
-	held("after restart")
+	held("after restart", a, "alpha")
 	if _, err = a.Write(ctx, late); !errors.Is(err, ErrOwnerFenced) {
 		t.Fatalf("reopened revoked participant: %v", err)
+	}
+	final, err := right.read(ctx, d.key())
+	checkNative(t, err)
+	if final.Decision != txAbort || final.Parts[0].Resolved || final.Complete {
+		t.Fatalf("final record: %+v", final)
 	}
 }

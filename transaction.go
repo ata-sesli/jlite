@@ -127,6 +127,13 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		}
 	}
 	if mine && !d.Complete {
+		if d.Decision == "" && !rejected {
+			// A superseded participant can never vote commit, and a revoked
+			// holder cannot reject. Abort instead of waiting forever.
+			if rejected, err = t.superseded(ctx, d); err != nil {
+				return err
+			}
+		}
 		if d.Decision == "" && (all || rejected) {
 			choice := txCommit
 			if rejected {
@@ -152,15 +159,18 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		if p.Placement.OwnerIdentity != r.controller.identity {
 			return errTxInvariant
 		}
-		if !d.Complete && (p.Resolved || d.Decision == "" && (p.Rejected || p.PrepareToken != "")) {
+		if !d.Complete && !p.Resolved && d.Decision == "" && (p.Rejected || p.PrepareToken != "") {
 			continue
 		}
+		// A recorded resolution already covers C5 for this participant:
+		// the owner resolved it and every pinned candidate received it.
+		done := d.Complete || p.Resolved
 		name := p.Placement.Namespace
 		h, err := r.controller.hold(name)
 		if err != nil {
 			return err
 		}
-		if d.Complete && h.Key != key {
+		if done && h.Key != key {
 			continue
 		}
 		current, err := r.Placement(ctx, name)
@@ -169,6 +179,10 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		}
 		if current.FenceToken != "" && current.Prepared != nil && current.Prepared.Key == key {
 			// The retired copy remains quarantined, including after C5.
+			continue
+		}
+		if current.Revoked != 0 && h.Key == key {
+			// A revoked holder keeps its hold and native prepare offline.
 			continue
 		}
 		if !reflect.DeepEqual(current, p.Placement) {
@@ -198,7 +212,7 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		if err = t.local(d, p, n, status); err != nil {
 			return err
 		}
-		if d.Complete {
+		if done {
 			continue
 		}
 		if err = replicatedProof(*p, status); err != nil {
@@ -208,6 +222,21 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		return err
 	}
 	return nil
+}
+
+// Placement revisions only grow, so a pinned placement behind the current
+// revision can never become current again. A lagging read never aborts.
+func (t *txSite) superseded(ctx context.Context, d txRecord) (bool, error) {
+	for _, p := range d.Parts {
+		current, err := t.r.Placement(ctx, p.Placement.Namespace)
+		if err != nil {
+			return false, err
+		}
+		if current.Revision > p.Placement.Revision {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (t *txSite) run(ctx context.Context) error {

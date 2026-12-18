@@ -142,8 +142,10 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status NodeStatus) error 
 	if err != nil {
 		return err
 	}
+	// Reclaim as soon as this participant's resolution is recorded.
+	done := d.Complete || p.Resolved
 	if h.Key != d.key() {
-		if d.Complete {
+		if done {
 			return nil
 		}
 		if d.Decision == txAbort && p.PrepareToken == "" {
@@ -172,7 +174,7 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status NodeStatus) error 
 		return errTxInvariant
 	}
 	p.Database, p.History = h.Database, h.History
-	if d.Complete {
+	if done {
 		if _, err = w.db.ForgetPrepared(d.ID); err != nil {
 			return txNativeError(err)
 		}

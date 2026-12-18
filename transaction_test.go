@@ -252,3 +252,68 @@ func TestTransactionReplicatedRecovery(t *testing.T) {
 	checkNative(t, standby.WaitApplied(resolution, "alpha", done.Parts[0].ResolutionToken))
 	txRead(t, &txSite{r: standby}, "alpha", "durable")
 }
+
+// C5 reclaim: a participant forgets its native outcome and releases its hold
+// once its own resolution is recorded, without waiting for the others. The
+// decision stream keeps one revision per XID and ends with a tombstone.
+func TestTransactionParticipantReclaim(t *testing.T) {
+	o, _ := txBrokers(t)
+	a := managedOpen(t, t.TempDir(), txConfig("owner"), o)
+	b := managedOpen(t, t.TempDir(), txConfig("other"), o)
+	provisionDecisions(t, a)
+	left, right := txOpen(t, a), txOpen(t, b)
+	ctx := t.Context()
+	revisions := func() uint64 {
+		t.Helper()
+		s, err := left.log(ctx)
+		checkNative(t, err)
+		info, err := s.Info(ctx)
+		checkNative(t, err)
+		return info.State.Msgs
+	}
+	d, err := left.begin(ctx, newXID(), txBatch("one"))
+	checkNative(t, err)
+	checkNative(t, left.step(ctx, d.key()))
+	checkNative(t, right.step(ctx, d.key()))
+	resolved := txAwait(t, left, d.key(), func(d txRecord) bool { return d.Parts[0].Resolved })
+	if resolved.Decision != txCommit || resolved.Parts[1].Resolved || resolved.Complete {
+		t.Fatalf("resolution: %+v", resolved)
+	}
+	if n := revisions(); n != 1 {
+		t.Fatalf("decision stream holds %d revisions", n)
+	}
+	checkNative(t, left.step(ctx, d.key()))
+	if h, err := a.controller.hold("alpha"); err != nil || h.Key != "" {
+		t.Fatalf("alpha hold after its resolution: %+v %v", h, err)
+	}
+	n, err := a.node("alpha")
+	checkNative(t, err)
+	outcome, err := n.writer.db.PreparedOutcome(d.ID)
+	checkNative(t, err)
+	if outcome != zova.PreparedOutcomeUnknown {
+		t.Fatalf("alpha kept native outcome %v", outcome)
+	}
+	_, err = a.Write(ctx, WriteRequest{Namespace: "alpha", RequestID: "after", Mutations: txBatch("after")["alpha"]})
+	checkNative(t, err)
+	if _, err = b.Write(ctx, WriteRequest{Namespace: "beta", RequestID: "blocked", Mutations: txBatch("blocked")["beta"]}); !errors.Is(err, errTxHeld) {
+		t.Fatalf("beta write before its resolution: %v", err)
+	}
+	finished := txProgress(t, d.key(), right, left)
+	for _, p := range finished.Parts {
+		if p.Mutations != nil {
+			t.Fatalf("tombstone keeps mutations: %+v", finished)
+		}
+	}
+	if n := revisions(); n != 1 {
+		t.Fatalf("decision stream holds %d revisions", n)
+	}
+	txRead(t, left, "alpha", "after")
+	txRead(t, right, "beta", "one")
+	if _, err = left.begin(ctx, d.ID, txBatch("two")); err == nil {
+		t.Fatal("reused XID")
+	}
+	// Recovery walks past superseded revisions.
+	for _, s := range []*txSite{txOpen(t, a), txOpen(t, b)} {
+		checkNative(t, s.recover(ctx))
+	}
+}

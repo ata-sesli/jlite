@@ -10,6 +10,7 @@ import (
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 var errTxHeld = errors.New("namespace has outstanding distributed transaction work")
@@ -150,6 +151,12 @@ func (t *txSite) recover(ctx context.Context) error {
 	// replays the same keys, which is safe even after an uncertain resolution.
 	for range min(last-work.Cursor, 32) {
 		msg, err := s.GetMsg(ctx, work.Cursor+1)
+		if errors.Is(err, jetstream.ErrMsgNotFound) {
+			// Only a newer revision of the same XID removes a message, and
+			// the cursor reaches that revision later.
+			work.Cursor++
+			continue
+		}
 		if err != nil {
 			return err
 		}

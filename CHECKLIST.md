@@ -50,12 +50,12 @@ item when its code and tests are on `main`.
 ## Phase 7 — Distributed transactions
 
 - [ ] Public transaction API on `Runtime`, the CLI and the request format.
-- [ ] Reclaim decisions after the owner acknowledges the resolution and every
+- [x] Reclaim decisions after the owner acknowledges the resolution and every
   promotable standby has received it (condition C5).
-- [ ] Decide abort when a prepared participant's grant is revoked before the
-  decision. Today the coordinator cannot commit and never aborts, so the
-  transaction stays undecided and every participant stays held.
+- [x] Decide abort when a prepared participant's grant is revoked before the
+  decision.
 - [ ] Enable transactions once unreachable-owner fencing passes its gate.
+  The public API waits for the same gate.
 
 ## Phase 8 — Ownership transfer and failover
 

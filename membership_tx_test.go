@@ -7,7 +7,7 @@ import (
 
 // C2 and C3 hold only while the promotable set is the one a vote was counted
 // against. Every membership change waits for the owner's transaction hold, and
-// a participant whose placement changed before it prepared votes no.
+// a transaction whose pinned placement changed before it prepared aborts.
 func TestPromotableSetFrozenDuringTransaction(t *testing.T) {
 	o, _ := txBrokers(t)
 	ctx := t.Context()
@@ -53,8 +53,8 @@ func TestPromotableSetFrozenDuringTransaction(t *testing.T) {
 		t.Fatal(done)
 	}
 
-	// With no hold, a membership change is allowed, and it makes a
-	// transaction pinned to the old placement vote no before preparing.
+	// With no hold, a membership change is allowed, and it aborts a
+	// transaction pinned to the old placement before it prepares.
 	stale, err := left.begin(ctx, newXID(), txBatch("two"))
 	checkNative(t, err)
 	p, err := a.Placement(ctx, "alpha")
@@ -63,7 +63,7 @@ func TestPromotableSetFrozenDuringTransaction(t *testing.T) {
 		t.Fatalf("remove after completion: %v", err)
 	}
 	done := txProgress(t, stale.key(), left, right)
-	if done.Decision != txAbort || !done.Parts[0].Rejected || done.Parts[0].PrepareToken != "" {
+	if done.Decision != txAbort || done.Parts[0].PrepareToken != "" {
 		t.Fatalf("stale placement: %+v", done)
 	}
 	txRead(t, left, "alpha", "one")

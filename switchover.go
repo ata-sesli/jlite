@@ -49,6 +49,9 @@ func (r *Runtime) checkSuccessor(ctx context.Context, n *Node, p Placement, toke
 	if identity != m.Identity {
 		return ErrIdentityMismatch
 	}
+	if err = successorAssignment(p, target).validatePolicy(); err != nil {
+		return err
+	}
 	status, err := n.Status()
 	if err != nil {
 		return err
@@ -176,6 +179,10 @@ func (c *controller) promotionChecked(p Placement, w *promotionWork) (ok bool, e
 func (r *Runtime) promoteStandby(ctx context.Context, name string, revision uint64) (err error) {
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
+	return r.promoteLocked(ctx, name, revision)
+}
+
+func (r *Runtime) promoteLocked(ctx context.Context, name string, revision uint64) (err error) {
 	p, w, err := r.promotionSource(ctx, name, revision)
 	if err != nil {
 		return err
@@ -212,7 +219,14 @@ func (r *Runtime) promoteStandby(ctx context.Context, name string, revision uint
 	if err != nil {
 		return err
 	}
-	if count != 0 {
+	if p.Prepared != nil {
+		if !r.qualifyTransfer || count != 1 {
+			return errTxInvariant
+		}
+		if _, _, err = r.transferDecision(ctx, p, w.database); err != nil {
+			return err
+		}
+	} else if count != 0 {
 		return errTxHeld
 	}
 	reader, err := zova.OpenWithOptions(w.path, zova.OpenOptions{ReadOnly: true})
@@ -250,6 +264,10 @@ func (r *Runtime) promoteStandby(ctx context.Context, name string, revision uint
 func (r *Runtime) finishPromotion(ctx context.Context, name string, revision uint64) (source promotionWork, err error) {
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
+	return r.finishLocked(ctx, name, revision)
+}
+
+func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64) (source promotionWork, err error) {
 	p, w, err := r.promotionSource(ctx, name, revision)
 	if err != nil {
 		return source, err
@@ -268,6 +286,14 @@ func (r *Runtime) finishPromotion(ctx context.Context, name string, revision uin
 		return source, err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
+	if p.Prepared != nil {
+		if !r.qualifyTransfer {
+			return source, errTxHeld
+		}
+		if err = r.resolvePromoted(ctx, db, p, &w); err != nil {
+			return source, err
+		}
+	}
 	state, err := readWriterState(db)
 	if err != nil {
 		return source, err
@@ -304,10 +330,7 @@ func (r *Runtime) finishPromotion(ctx context.Context, name string, revision uin
 	// Only one new history can be bound to the handoff. Lost replies are
 	// recoverable by comparing the complete immutable announcement.
 	subject := controlPrefix + "successor." + name
-	data, err := json.Marshal(struct {
-		Revision, Epoch                   uint64
-		Node, Identity, Database, History string
-	}{revision, p.OwnershipEpoch, p.Successor, r.controller.identity, w.database, st.HistoryID})
+	data, err := json.Marshal(successorGrant{revision, p.OwnershipEpoch, p.Successor, r.controller.identity, w.database, st.HistoryID})
 	if err != nil {
 		return source, err
 	}

@@ -19,6 +19,9 @@ var (
 // The only transition supported today is a fixed grant to its terminal
 // revocation. No later epoch can authorize another owner or revive this one.
 func (p Placement) validEpoch(initial uint64) bool {
+	if p.Prepared != nil && (p.Successor == "" || p.Prepared.Revision == 0 || p.Prepared.Stream == "" || len(p.Prepared.Key) != 32) {
+		return false
+	}
 	if initial == 0 || initial >= maxSequence {
 		return false
 	}
@@ -75,6 +78,9 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if p.Owner != r.cfg.NodeID {
 		return p, ErrNotOwner
 	}
+	if p.grant != nil {
+		return p, ErrOwnerFenced
+	}
 	if p.FenceToken != "" {
 		return p, ErrOwnerFenced
 	}
@@ -88,10 +94,14 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if n.link.revision != expected || p.OwnershipEpoch != n.epoch {
 		return p, ErrPlacementConflict
 	}
-	if err = r.controller.requireFree(name); err != nil {
+	hold, err := r.controller.hold(name)
+	if err != nil {
 		return p, err
 	}
-	if err = n.checkPrepared(txHold{}); err != nil {
+	if hold.Key != "" && (!r.qualifyTransfer || target == "") {
+		return p, errTxHeld
+	}
+	if err = n.checkPrepared(hold); err != nil {
 		return p, err
 	}
 	token, err := n.ownerCut()
@@ -120,15 +130,20 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 			return p, err
 		}
 	}
+	intent := p
+	intent.FenceToken = token
+	intent.Successor = target
+	intent.OwnershipEpoch++
+	if hold.Key != "" {
+		if err = r.pinPrepared(ctx, n, &intent, hold); err != nil {
+			return p, err
+		}
+	}
 	if err = r.detach(name); err != nil {
 		return p, err
 	}
 	// Close the writer first, then make the local prohibition durable before
 	// publishing any revocation. From here a lost response cannot reopen it.
-	intent := p
-	intent.FenceToken = token
-	intent.Successor = target
-	intent.OwnershipEpoch++
 	if err = r.controller.recordFence(intent); err != nil {
 		return p, err
 	}
@@ -182,6 +197,7 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Plac
 			previous := intent
 			previous.FenceToken = ""
 			previous.Successor = ""
+			previous.Prepared = nil
 			previous.OwnershipEpoch--
 			if p.Owner != r.cfg.NodeID || !reflect.DeepEqual(previous, p) {
 				return ErrOwnerFenced
@@ -203,5 +219,14 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Plac
 			return err
 		}
 	}
-	return r.applyPlacement(p)
+	active, err := r.routeSuccessor(ctx, s, p)
+	if err != nil {
+		return err
+	}
+	if active.grant != nil {
+		if err = r.controller.pinSuccessor(active); err != nil {
+			return err
+		}
+	}
+	return r.applyPlacement(active)
 }

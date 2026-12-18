@@ -12,30 +12,35 @@ import (
 // Runtime hosts every namespace assigned to the local node, one Node and one
 // database per namespace, with a separate persistent controller.
 type Runtime struct {
-	drainComplete bool
-	writes        int
-	drained       chan struct{} // non-nil once admission stops, closed after the last Write returns
-	cluster       *cluster
-	dir           string
-	options       NodeOptions
-	reconcile     sync.Mutex   // serialize opens and shutdown, never held by requests
-	mu            sync.RWMutex // protects hosted, nodes, failed and write admission
-	closed        bool
-	stop          chan struct{}
-	retries       sync.WaitGroup
-	controller    *controller
-	closeOnce     sync.Once
-	closeErr      error
-	cfg           Config
-	hosted        []string
-	nodes         map[string]*Node
-	failed        map[string]error
+	qualifyTransfer bool
+	drainComplete   bool
+	writes          int
+	drained         chan struct{} // non-nil once admission stops, closed after the last Write returns
+	cluster         *cluster
+	dir             string
+	options         NodeOptions
+	reconcile       sync.Mutex   // serialize opens and shutdown, never held by requests
+	mu              sync.RWMutex // protects hosted, nodes, failed and write admission
+	closed          bool
+	stop            chan struct{}
+	retries         sync.WaitGroup
+	controller      *controller
+	closeOnce       sync.Once
+	closeErr        error
+	cfg             Config
+	hosted          []string
+	nodes           map[string]*Node
+	failed          map[string]error
 }
 
 // OpenRuntime reconciles file or JetStream assignments and reopens each hosted namespace. A namespace
 // that fails to open is reported by Status and rejects requests; it does not
 // prevent the others from starting and can be retried with RetryOpen.
 func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
+	return openRuntime(dir, cfg, o, false)
+}
+
+func openRuntime(dir string, cfg Config, o NodeOptions, qualifyTransfer bool) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -65,6 +70,7 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 	}
 	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
 	if cfg.ClusterID != "" {
+		r.qualifyTransfer = qualifyTransfer
 		r.cluster = &cluster{}
 		if err = r.startManaged(); err != nil {
 			return nil, errors.Join(err, r.Close())
@@ -121,7 +127,10 @@ func (r *Runtime) open(p Placement) error {
 	if err != nil {
 		return err
 	}
-	path, failure := namespacePath(r.dir, a.Namespace, initialized && a.Owner == r.cfg.NodeID)
+	path, failure := namespacePath(r.dir, a.Namespace, initialized && a.Owner == r.cfg.NodeID && p.grant == nil)
+	if failure == nil && p.grant != nil && a.Owner == r.cfg.NodeID {
+		path, failure = r.controller.promotedPath(p, path)
+	}
 	var n *Node
 	if failure == nil && (p.Revision != 0 || len(a.Replicas) > 0) {
 		n, failure = r.openReplicated(path, p)
@@ -135,6 +144,11 @@ func (r *Runtime) open(p Placement) error {
 		}
 		if e != nil {
 			return errors.Join(e, n.Close())
+		}
+		if p.grant != nil && p.Prepared != nil {
+			n.writer.mu.Lock()
+			n.writer.txHeld = true
+			n.writer.mu.Unlock()
 		}
 	}
 	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {

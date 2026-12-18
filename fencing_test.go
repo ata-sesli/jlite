@@ -178,38 +178,7 @@ func TestManagedPartitionAfterAdmission(t *testing.T) {
 	peer := managedConfig("other")
 	peer.Limits.BatchWait = 500 * time.Millisecond
 	other := managedOpen(t, t.TempDir(), peer, o)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	checkNative(t, err)
-	defer listener.Close()
-	target := strings.TrimPrefix(o.Broker.URL, "nats://")
-	stop := make(chan struct{})
-	var cut sync.Once
-	partition := func() { cut.Do(func() { listener.Close(); close(stop) }) }
-	defer partition()
-	go func() {
-		for {
-			client, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer client.Close()
-				upstream, err := net.DialTimeout("tcp", target, time.Second)
-				if err != nil {
-					return
-				}
-				defer upstream.Close()
-				done := make(chan struct{}, 2)
-				go func() { io.Copy(upstream, client); done <- struct{}{} }()
-				go func() { io.Copy(client, upstream); done <- struct{}{} }()
-				select {
-				case <-stop:
-				case <-done:
-				}
-			}()
-		}
-	}()
-	o.Broker.URL = "nats://" + listener.Addr().String()
+	o, partition := partitionBroker(t, o)
 	cfg := managedConfig("owner")
 	cfg.Limits.BatchWait = peer.Limits.BatchWait
 	r := managedOpen(t, t.TempDir(), cfg, o)
@@ -360,4 +329,41 @@ func TestManagedInterruptedFence(t *testing.T) {
 	if !errors.Is(err, ErrOwnerFenced) {
 		t.Fatalf("accepted stale grant: %v", err)
 	}
+}
+
+func partitionBroker(t *testing.T, o NodeOptions) (NodeOptions, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	checkNative(t, err)
+	target := strings.TrimPrefix(o.Broker.URL, "nats://")
+	stop := make(chan struct{})
+	var cut sync.Once
+	partition := func() { cut.Do(func() { listener.Close(); close(stop) }) }
+	t.Cleanup(partition)
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer client.Close()
+				upstream, err := net.DialTimeout("tcp", target, time.Second)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				done := make(chan struct{}, 2)
+				go func() { io.Copy(upstream, client); done <- struct{}{} }()
+				go func() { io.Copy(client, upstream); done <- struct{}{} }()
+				select {
+				case <-stop:
+				case <-done:
+				}
+			}()
+		}
+	}()
+	o.Broker.URL = "nats://" + listener.Addr().String()
+
+	return o, partition
 }

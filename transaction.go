@@ -37,7 +37,7 @@ func (t *txSite) begin(ctx context.Context, id zova.PreparedXID, batches map[str
 		if err != nil {
 			return d, err
 		}
-		if p.FenceToken != "" {
+		if p.FenceToken != "" || p.grant != nil {
 			return d, ErrOwnerFenced
 		}
 		d.Parts = append(d.Parts, txPart{Placement: p, Mutations: batches[name]})
@@ -166,6 +166,10 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		current, err := r.Placement(ctx, name)
 		if err != nil {
 			return err
+		}
+		if current.FenceToken != "" && current.Prepared != nil && current.Prepared.Key == key {
+			// The retired copy remains quarantined, including after C5.
+			continue
 		}
 		if !reflect.DeepEqual(current, p.Placement) {
 			// Only a participant that never started may reject a stale assignment.

@@ -36,6 +36,7 @@ type localBinding struct {
 }
 
 type replicationLink struct {
+	previousBinding  string
 	revision         uint64
 	policy           NamespacePolicy
 	refreshRequested bool
@@ -111,6 +112,23 @@ func (l *replicationLink) load() (found bool, err error) {
 	if stored.Set != "" && (!strings.HasPrefix(stored.Set, ".generation-") || filepath.Base(stored.Set) != stored.Set) {
 		return false, ErrIdentityMismatch
 	}
+	if g := l.base.grant; g != nil {
+		if stored.Database != g.Database || stored.Namespace != l.base.namespace {
+			return false, ErrIdentityMismatch
+		}
+		if stored.Owner != g.Node {
+			fence, e := l.ctl.fence(l.base.namespace)
+			if e != nil {
+				return false, e
+			}
+			cut, e := decodeToken(fence.FenceToken)
+			if e != nil || fence.Owner != stored.Owner || fence.Successor != g.Node || cut.HistoryID != stored.History || stored.Set == "" {
+				return false, ErrIdentityMismatch
+			}
+			l.previousBinding = data
+			return false, nil
+		}
+	}
 	l.binding, l.set = stored.replicationBinding, stored.Set
 	cursor, err := s.ColumnInt64(1)
 	if err != nil {
@@ -130,6 +148,9 @@ func (l *replicationLink) load() (found bool, err error) {
 
 func (l *replicationLink) setBase() error {
 	b := l.binding
+	if g := l.base.grant; g != nil && (b.History != g.History || b.Database != g.Database) {
+		return ErrIdentityMismatch
+	}
 	if b.Namespace != l.base.namespace || b.Owner != l.base.owner || !validID(b.History) || b.Database == "" || b.Created == "" || b.Cut >= maxSequence {
 		return ErrIdentityMismatch
 	}
@@ -143,6 +164,9 @@ func (l *replicationLink) save() error {
 		return err
 	}
 	l.number = l.base.number
+	if l.previousBinding != "" {
+		return executeSQL(l.ctl.db, "UPDATE replication_work SET binding=?,cursor=0,received=?,pending_export=? WHERE namespace=? AND binding=?", string(data), int64(l.number), l.pending, l.base.namespace, l.previousBinding)
+	}
 	return executeSQL(l.ctl.db, "INSERT INTO replication_work VALUES(?,?,0,?,?)", l.base.namespace, string(data), int64(l.number), l.pending)
 }
 
@@ -155,7 +179,7 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 	l := &replicationLink{
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller,
-		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true},
+		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true, grant: p.grant},
 		done: make(chan struct{}), changed: make(chan struct{}),
 	}
 	if r.options.RefreshBytes != 0 {
@@ -226,7 +250,7 @@ func (l *replicationLink) envelopes() transferID {
 func (l *replicationLink) provision(ctx context.Context, id transferID, description string) (jetstream.Stream, error) {
 	stream, err := l.js.Stream(ctx, id.streamName())
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
-		stream, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: id.streamName(), Subjects: []string{id.subject()}, Description: description, Storage: jetstream.FileStorage, MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096})
+		stream, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: id.streamName(), Subjects: []string{id.subject()}, Description: description, Storage: jetstream.FileStorage, Replicas: id.streamReplicas(), MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096})
 	}
 	if err != nil {
 		return nil, err
@@ -242,12 +266,15 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 	if err != nil {
 		return err
 	}
-	if found {
+	if found || l.base.grant != nil {
 		status, err := w.db.ReplicationStatus()
 		if err != nil {
 			return err
 		}
-		if !status.Enabled || status.Invalidated || status.HistoryID != l.base.history || state.DatabaseID != l.binding.Database {
+		if !status.Enabled || status.Invalidated || found && (status.HistoryID != l.base.history || state.DatabaseID != l.binding.Database) {
+			return ErrIdentityMismatch
+		}
+		if g := l.base.grant; g != nil && (status.HistoryID != g.History || state.DatabaseID != g.Database) {
 			return ErrIdentityMismatch
 		}
 	}
@@ -272,6 +299,9 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 			return err
 		}
 		l.base.history, l.base.number = cut.HistoryID, cut.K
+		if g := l.base.grant; g != nil && cut.HistoryID != g.History {
+			return ErrObsoleteHistory
+		}
 		stream, err := l.provision(ctx, l.envelopes(), "")
 		if err != nil {
 			return err

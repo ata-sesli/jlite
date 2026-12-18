@@ -113,7 +113,28 @@ func (r *Runtime) syncNamespace(name string) error {
 	if err != nil {
 		return err
 	}
-	return r.reconcileFence(ctx, s, p)
+	if r.qualifyTransfer && p.Successor == r.cfg.NodeID {
+		active, e := r.routeSuccessor(ctx, s, p)
+		if e != nil {
+			return e
+		}
+		if active.grant == nil {
+			// Only an explicit targeted retirement can trigger recovery.
+			if e = r.promoteLocked(ctx, name, p.Revision); e != nil {
+				return e
+			}
+			if _, e = r.finishLocked(ctx, name, p.Revision); e != nil {
+				return e
+			}
+		}
+	}
+	if err = r.reconcileFence(ctx, s, p); err != nil {
+		return err
+	}
+	if r.qualifyTransfer && p.Prepared != nil && p.Successor == r.cfg.NodeID {
+		return r.confirmPromoted(ctx, p)
+	}
+	return nil
 }
 
 func (r *Runtime) detach(name string) error {
@@ -159,8 +180,20 @@ func (r *Runtime) applyPlacement(p Placement) error {
 		return ErrPlacementConflict
 	}
 	if p.Revision != rev {
-		if err = c.requireFree(name); err != nil {
-			return err
+		h, e := c.hold(name)
+		if e != nil {
+			return e
+		}
+		if h.Key != "" {
+			// Only retire the exact holder named by a durable handoff.
+			if !r.qualifyTransfer || p.FenceToken == "" || p.Owner != r.cfg.NodeID || p.Prepared == nil ||
+				p.Prepared.Key != h.Key || p.Prepared.Revision != h.Revision || h.Revision != rev {
+				return errTxHeld
+			}
+			cut, e := decodeToken(p.FenceToken)
+			if e != nil || cut.HistoryID != h.History {
+				return errTxInvariant
+			}
 		}
 	}
 	host := p.hosts(r.cfg.NodeID)
@@ -204,7 +237,7 @@ func (r *Runtime) applyPlacement(p Placement) error {
 		return executeSQL(c.db, "UPDATE placements SET state='removed' WHERE namespace=?", name)
 	}
 	if err = executeSQL(c.db, `INSERT INTO namespace_work VALUES(?,?,(SELECT revision FROM controller),'pending',0,'')
- ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,state='pending',failure=''`, name, p.Owner); err != nil {
+ ON CONFLICT(namespace) DO UPDATE SET owner=excluded.owner,revision=excluded.revision,state='pending',failure=''`, name, p.Owner); err != nil {
 		return err
 	}
 	if err = r.open(p); err != nil {

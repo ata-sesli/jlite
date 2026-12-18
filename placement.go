@@ -22,9 +22,11 @@ var (
 // Its initial epoch is the immutable registration sequence in this stream.
 type Placement struct {
 	Assignment
+	grant          *successorGrant
 	Candidates     []PromotionCandidate `json:"candidates,omitempty"`
 	FenceToken     string               `json:"fence_token,omitempty"`
 	Successor      string               `json:"successor,omitempty"`
+	Prepared       *preparedTransfer    `json:"prepared,omitempty"`
 	Revision       uint64               `json:"revision,omitempty"`
 	OwnerIdentity  string               `json:"owner_identity"`
 	OwnershipEpoch uint64               `json:"ownership_epoch"`
@@ -122,7 +124,11 @@ func (r *Runtime) Placement(ctx context.Context, name string) (Placement, error)
 	if err != nil {
 		return Placement{}, err
 	}
-	return r.fetchPlacement(ctx, s, name)
+	p, err := r.fetchPlacement(ctx, s, name)
+	if err != nil {
+		return Placement{}, err
+	}
+	return r.routeSuccessor(ctx, s, p)
 }
 
 // AddStandby changes desired placement. The new replica counts toward

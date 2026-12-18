@@ -378,8 +378,8 @@ Owner status includes `CopyLagBytes` and `RetainedBytes`.
 ## Phase 7 transaction qualification
 
 Only the in-package tests start the transaction worker. There is no public
-transaction API, command or runtime switch. The experiment uses fixed managed
-owners, a nonzero 128-bit transaction ID and one bounded mutation batch per
+transaction API, command or runtime switch. Transactions start on fixed managed
+owners with a nonzero 128-bit transaction ID and one bounded mutation batch per
 namespace across 2–16 namespaces. A namespace admits one outstanding transaction.
 Readers can observe different namespaces at different stages of resolution.
 
@@ -392,8 +392,8 @@ resolution. If either stream disappears or changes identity, prepared work stays
 held. Controller Zova persists the stream binding, namespace holds, recovery
 cursor and retry keys. Each retry reads the authoritative record again.
 
-A hold blocks ordinary writes, membership changes and cooperative owner
-retirement. Prepare and resolution require the namespace acknowledgement
+A hold blocks ordinary writes, membership changes and public owner retirement.
+Prepare and resolution require the namespace acknowledgement
 policy and receipt by every pinned candidate on the same history. Owners
 forget native outcomes only after all participants acknowledge resolution.
 JetStream retains the full history, including earlier mutation payloads.
@@ -404,9 +404,8 @@ against the local hold, including the XID, installation, database, history
 and placement revision. An orphan prepare blocks reopening. Recover the
 matching controller and authoritative decision before resolving the hold.
 
-The tests run three brokers in one process. They do not qualify independent
-failure domains, production durability, unreachable-owner fencing, promotable
-membership changes or failover. Stable Zova 2.0 validation remains required.
+Phase 7 tests run three brokers in one process. The Phase 8 tests below also
+exercise broker processes with separate storage directories on one host.
 
 ## Planned switchover qualification
 
@@ -417,18 +416,34 @@ local fence before conditionally recording the target and next epoch in
 JetStream. An ordinary `FenceOwner` retirement designates no successor.
 
 The target rechecks its registration and the terminal assignment, closes
-the reader and verifies the exact standby generation, history and positions.
-Outstanding prepares block promotion. Controller Zova records the verified
-generation before native promotion. After a restart the target rechecks
-authority, preserves the database ID and retry state, and publishes a single
-new history for the handoff.
+the reader and verifies the standby generation, history and positions.
+Controller Zova records the generation before native promotion. The successor
+publishes a conditional grant on `jlite.v3.control.successor.<namespace>`
+binding the retirement revision, epoch, registered identity, database and new
+history. Controllers pin the accepted grant revision and recheck JetStream
+when routing requests. The retired owner stays fenced across restarts.
 
-The test exits the target process after native promotion, reopens the
-promoted writer privately and rebuilds one follower through JetStream.
-It uses a separate bootstrap stream for the new history and rejects frames
-with the old epoch or owner. The managed runtime keeps the namespace
-offline. Live routing, JetStream topology replacement, transfer with outstanding
-prepares and automatic failover remain disabled.
+Only the private qualification runtime follows this grant. It supports a
+single planned handoff. Remaining replicas install a fresh bootstrap and
+report progress against the new assignment. Bootstrap, envelope and
+acknowledgement streams for the successor require three replicas. The
+handoff is refused if removing the target from the standby list would break
+the namespace policy.
+
+For one outstanding prepared participant, the target must be the sole
+nominated candidate. The decision must already be durable. The target checks
+the original vote, resolves the same XID before enabling a new history, and
+records the resolution under the new grant after all remaining replicas
+receive the covering cut. Ordinary writes wait for transaction completion.
+The retired copy stays quarantined and the successor retains the native
+outcome. Undecided work, missing evidence and prepared transfers requiring
+individual publication block the handoff.
+
+The tests cover competing nominees, a partitioned successor, an abrupt exit
+after promotion, and simultaneous loss and restart of three broker processes.
+They do not establish multi-host durability, power-loss survival or fencing
+of an unreachable owner. Public transfer, distributed transactions and
+automatic failover remain disabled pending qualification and stable Zova 2.0.
 
 ## Local guarantees
 

@@ -20,9 +20,17 @@ const transferChunk = 256 << 10
 var errTransfer = errors.New("invalid or incomplete transfer")
 
 type transferID struct {
+	grant                     *successorGrant
 	namespace, owner, history string
 	epoch, number             uint64
 	bootstrap                 bool
+}
+
+func (id transferID) streamReplicas() int {
+	if id.grant != nil {
+		return 3
+	}
+	return 0 // Preserve the configured broker default for existing histories.
 }
 
 func (id transferID) subject() string {
@@ -37,7 +45,11 @@ func (id transferID) streamName() string {
 	// A new standby knows the namespace before it knows its source history.
 	// The bootstrap subject and every frame still bind the actual history.
 	if id.bootstrap {
-		id.history = "initial"
+		if id.grant != nil {
+			id.history = id.grant.History
+		} else {
+			id.history = "initial"
+		}
 	}
 	d := sha256.Sum256([]byte(id.subject()))
 	return fmt.Sprintf("JLITEV%d_%x", ProtocolVersion, d[:16])
@@ -251,6 +263,9 @@ func (id transferID) envelopeStream(ctx context.Context, js jetstream.JetStream)
 	}
 	info := stream.CachedInfo()
 	cfg := info.Config
+	if id.grant != nil && cfg.Replicas != 3 {
+		return nil, ErrStreamPolicy
+	}
 	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != id.subject() || cfg.Storage != jetstream.FileStorage ||
 		cfg.Discard != jetstream.DiscardNew || cfg.Retention != jetstream.LimitsPolicy || cfg.MaxBytes <= 0 ||
 		cfg.MaxAge != 0 || cfg.NoAck || cfg.Mirror != nil || len(cfg.Sources) != 0 || cfg.SubjectTransform != nil {
@@ -259,7 +274,13 @@ func (id transferID) envelopeStream(ctx context.Context, js jetstream.JetStream)
 	return stream, nil
 }
 
-func (c *controller) publicationEpoch() uint64 {
+func (c *controller) publicationEpoch(id transferID) uint64 {
+	if g := id.grant; g != nil {
+		if g.Node != id.owner || g.History != id.history || g.Identity != c.identity || c.identity == "" {
+			return 0
+		}
+		return g.Epoch
+	}
 	if c.identity != "" {
 		return c.registrationEpoch
 	}
@@ -269,7 +290,7 @@ func (c *controller) publicationEpoch() uint64 {
 // bindPublication seeds an empty envelope stream from a source export. The
 // first message cannot establish its own baseline or reset an existing one.
 func (c *controller) bindPublication(ctx context.Context, js jetstream.JetStream, id transferID) error {
-	if _, err := id.prefix(); err != nil || !id.bootstrap || id.epoch != c.publicationEpoch() || id.number >= maxSequence {
+	if _, err := id.prefix(); err != nil || !id.bootstrap || id.epoch != c.publicationEpoch(id) || id.number >= maxSequence {
 		return errTransfer
 	}
 	id.bootstrap = false
@@ -297,7 +318,7 @@ func (c *controller) bindPublication(ctx context.Context, js jetstream.JetStream
 // A caller serializes publication per namespace. Never record a broker ack as
 // native standby receipt. A new history gets its own stream and checkpoint.
 func (c *controller) publishEnvelope(ctx context.Context, js jetstream.JetStream, id transferID, payload []byte, limit int64) error {
-	if _, err := id.prefix(); err != nil || id.bootstrap || id.epoch != c.publicationEpoch() || id.number > maxSequence || limit <= 0 || int64(len(payload)) > limit {
+	if _, err := id.prefix(); err != nil || id.bootstrap || id.epoch != c.publicationEpoch(id) || id.number > maxSequence || limit <= 0 || int64(len(payload)) > limit {
 		return errTransfer
 	}
 	stream, err := id.envelopeStream(ctx, js)

@@ -32,6 +32,7 @@ var (
 )
 
 type txPart struct {
+	ResolutionGrant               *successorGrant `json:",omitempty"`
 	Placement                     Placement
 	Mutations                     []Mutation
 	Database, History             string
@@ -123,7 +124,7 @@ func (t *txSite) validate(d txRecord) error {
 	seen := map[string]bool{}
 	for _, p := range d.Parts {
 		a := p.Placement
-		if seen[a.Namespace] || a.Revision == 0 || a.FenceToken != "" || a.Successor != "" || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
+		if seen[a.Namespace] || a.Revision == 0 || a.FenceToken != "" || a.Successor != "" || a.Prepared != nil || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
 			t.r.checkAssignment(a.Assignment) != nil || a.validateCandidates() != nil {
 			return errTxInvariant
 		}
@@ -147,9 +148,16 @@ func (t *txSite) validate(d txRecord) error {
 				return errTxInvariant
 			}
 		}
+		history := p.History
+		if g := p.ResolutionGrant; g != nil {
+			if !p.Resolved || p.PrepareToken == "" || g.Database != p.Database || g.History == p.History || g.Revision <= a.Revision || g.Epoch != a.OwnershipEpoch+1 || len(a.Candidates) != 1 || a.Candidates[0].Node != g.Node || a.Candidates[0].Identity != g.Identity {
+				return errTxInvariant
+			}
+			history = g.History
+		}
 		if p.ResolutionToken != "" {
 			pos, err := decodeToken(p.ResolutionToken)
-			if err != nil || !p.Resolved || pos.HistoryID != p.History {
+			if err != nil || !p.Resolved || pos.HistoryID != history {
 				return errTxInvariant
 			}
 		}
@@ -260,7 +268,18 @@ func (t *txSite) transition(ctx context.Context, d txRecord) error {
 			continue
 		}
 		changes++
-		if a.Placement.Owner != t.r.cfg.NodeID || a.Placement.OwnerIdentity != t.r.controller.identity || a.Resolved ||
+		owner, identity := a.Placement.Owner, a.Placement.OwnerIdentity
+		if g := b.ResolutionGrant; g != nil {
+			active, e := t.r.Placement(ctx, a.Placement.Namespace)
+			if e != nil {
+				return e
+			}
+			if active.Prepared == nil || active.Prepared.Key != d.key() || active.Prepared.Stream != t.created || active.grant == nil || *active.grant != *g {
+				return errTxInvariant
+			}
+			owner, identity = g.Node, g.Identity
+		}
+		if owner != t.r.cfg.NodeID || identity != t.r.controller.identity || a.Resolved ||
 			!reflect.DeepEqual(a.Placement, b.Placement) || !reflect.DeepEqual(a.Mutations, b.Mutations) ||
 			a.Database != "" && (a.Database != b.Database || a.History != b.History) {
 			return errTxInvariant

@@ -600,7 +600,17 @@ Move writable ownership without losing required committed or prepared state.
 
 **Qualification update — 2026-12-18.** Phase 6–7 tests exercise loss of the decision leader after commit, replacement of placement authority and loss of a local hold. The transaction harness requires three replicas for both authority streams. These checks use one process for the brokers and leave independent failure domains and production durability unqualified.
 
-The [planned switchover experiment](README.md#planned-switchover-qualification) binds one nominated target to a cooperative retirement. It exercises native promotion, restart before new-history publication, rejection of stale epochs and rebuilding a follower. It refuses outstanding prepares. Only the test opens the successor writer. Public ownership transfer still requires safe routing and transport replacement, outstanding-transaction recovery and the existing qualification gates. The release checklist remains open.
+The [planned switchover experiment](README.md#planned-switchover-qualification) now exercises one cooperative handoff through a private managed runtime. JetStream binds the successor grant to the terminal placement and new history. Controller Zova pins the revision and verified generation. The runtime reconciles remaining replicas, preserves the namespace policy and rejects the retired owner.
+
+| Qualification test | Evidence |
+|---|---|
+| `TestPlannedSwitchover` | Reopen after abrupt process exit between native promotion and grant publication. |
+| `TestSuccessorInterruptedGrant` | Resume from a persisted generation check and from a published grant. Reject a replay at a later stream revision while serving and on restart. |
+| `TestSuccessorRouting` | Resume from retirement, rebuild a follower, preserve applied acknowledgement and retry identity through a three-process broker restart. |
+| `TestSuccessorPrepared` | Keep undecided work held. Recover a recorded commit or abort on the sole nominee and acknowledge resolution on the new history. |
+| `TestSuccessorCompetitionAndPartition` | Select one winner, reject the returning owner and deny new writes when the successor loses contact with JetStream. |
+
+The process tests share one Fedora host. They leave multi-host durability, independently enforceable fencing of unreachable writers, unrestricted promotable membership changes and stable Zova validation open. Public routing to a new owner, distributed transactions and automatic failover remain disabled. The release checklist below is unchanged.
 
 #### Planned transfer
 

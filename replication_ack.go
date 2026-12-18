@@ -36,12 +36,15 @@ func (l *replicationLink) openAcks(ctx context.Context) (jetstream.Stream, error
 	name, subject := l.base.ackStream(), l.base.ackSubject("*")
 	s, err := l.js.Stream(ctx, name)
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
-		s, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: name, Subjects: []string{subject}, Storage: jetstream.FileStorage, MaxMsgsPerSubject: 1, MaxBytes: 1 << 20, MaxMsgSize: 2048})
+		s, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: name, Subjects: []string{subject}, Storage: jetstream.FileStorage, Replicas: l.base.streamReplicas(), MaxMsgsPerSubject: 1, MaxBytes: 1 << 20, MaxMsgSize: 2048})
 	}
 	if err != nil {
 		return nil, err
 	}
 	c := s.CachedInfo().Config
+	if l.base.grant != nil && c.Replicas != 3 {
+		return nil, ErrStreamPolicy
+	}
 	if len(c.Subjects) != 1 || c.Subjects[0] != subject || c.Storage != jetstream.FileStorage || c.MaxMsgsPerSubject != 1 || c.Discard != jetstream.DiscardOld || c.MaxBytes <= 0 || c.MaxBytes > 1<<20 || c.MaxMsgSize != 2048 || c.NoAck || c.Mirror != nil || len(c.Sources) != 0 || c.SubjectTransform != nil {
 		return nil, ErrStreamPolicy
 	}

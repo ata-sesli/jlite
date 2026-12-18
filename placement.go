@@ -37,7 +37,7 @@ func (r *Runtime) checkAssignment(a Assignment) error {
 	if err != nil {
 		return err
 	}
-	if a.Owner != seed.Owner || a.Policy != seed.Policy {
+	if a.Owner != seed.Owner || a.Policy != seed.Policy || a.schema().canonical() != seed.schema().canonical() {
 		return ErrIdentityMismatch
 	}
 	c := r.cfg

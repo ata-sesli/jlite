@@ -44,12 +44,15 @@ func (l Limits) validate() error {
 }
 
 // Assignment fixes one namespace's owner and its additional read replicas.
-// The owner is already a host and must not also appear in Replicas.
+// The owner is already a host and must not also appear in Replicas. Stores
+// and Tables are fixed when the namespace is created.
 type Assignment struct {
 	Namespace string          `json:"namespace"`
 	Owner     string          `json:"owner"`
 	Replicas  []string        `json:"replicas"`
 	Policy    NamespacePolicy `json:"policy"`
+	Stores    []StoreSpec     `json:"stores,omitempty"`
+	Tables    []TableSpec     `json:"tables,omitempty"`
 }
 
 // NamespacePolicy selects behavior for one namespace. Zero values use
@@ -115,6 +118,12 @@ func (c Config) normalized() Config {
 	for i, a := range c.Namespaces {
 		c.Namespaces[i].Replicas = slices.Clone(a.Replicas)
 		c.Namespaces[i].Policy = a.Policy.normalized()
+		c.Namespaces[i].Stores = slices.Clone(a.Stores)
+		c.Namespaces[i].Tables = slices.Clone(a.Tables)
+		for j, t := range a.Tables {
+			c.Namespaces[i].Tables[j].Columns = slices.Clone(t.Columns)
+			c.Namespaces[i].Tables[j].PrimaryKey = slices.Clone(t.PrimaryKey)
+		}
 	}
 	return c
 }
@@ -145,6 +154,9 @@ func (c Config) Validate() error {
 		}
 		namespaces[a.Namespace] = true
 		if err := a.validatePolicy(); err != nil {
+			return err
+		}
+		if err := a.schema().validate(); err != nil {
 			return err
 		}
 		// Two of Zova's 32 registrations protect overlapping exports.
@@ -184,7 +196,10 @@ func (c Config) ValidateWrite(r WriteRequest) error {
 	if a.Owner != c.NodeID {
 		return ErrNotOwner
 	}
-	return r.Validate(c.Limits)
+	if err := r.Validate(c.Limits); err != nil {
+		return err
+	}
+	return a.schema().checkMutations(r.Mutations)
 }
 
 // ValidateRead admits local reads only on hosts assigned to the namespace.
@@ -204,6 +219,15 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	}
 	if r.CommitToken != "" && c.ClusterID == "" && len(a.Replicas) == 0 {
 		return ErrObsoleteHistory
+	}
+	if r.Table != "" {
+		if _, ok := a.schema().table(r.Table); !ok || r.Key != "" || len(r.PrimaryKey) == 0 {
+			return fmt.Errorf("%w: a row read needs a declared table and its key", ErrInvalidRequest)
+		}
+		return nil
+	}
+	if len(r.PrimaryKey) != 0 {
+		return fmt.Errorf("%w: key columns need a table", ErrInvalidRequest)
 	}
 	return validateKey(r.Key, c.Limits)
 }

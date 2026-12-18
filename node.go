@@ -140,7 +140,10 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 				return result, ErrNotApplied
 			}
 		}
-		result, err = readRecord(n.link.reader, r)
+		var a Assignment
+		if a, err = n.link.cfg.assignment(r.Namespace); err == nil {
+			result, err = readLocal(n.link.reader, a.schema(), r)
+		}
 	} else {
 		result, err = n.writer.Get(r)
 	}
@@ -159,9 +162,7 @@ func (n *Node) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
 	for {
 		var changed, stop <-chan struct{}
 		if n.writer != nil {
-			n.writer.mu.Lock()
-			changed, stop = n.writer.changed, n.writer.stop
-			n.writer.mu.Unlock()
+			changed, stop = n.writer.changes(), n.writer.stop
 		} else {
 			n.mu.Lock()
 			changed, stop = n.link.changed, n.link.done

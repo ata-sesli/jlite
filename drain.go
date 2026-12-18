@@ -53,7 +53,7 @@ func (r *Runtime) Drain(ctx context.Context) error {
 func (w *Writer) waitIdle(ctx context.Context) error {
 	for {
 		w.mu.Lock()
-		pending, changed, err := w.pendingCount, w.changed, w.available()
+		pending, changed, err := w.pendingCount, w.changes(), w.available()
 		w.mu.Unlock()
 		if err != nil || pending == 0 {
 			return err

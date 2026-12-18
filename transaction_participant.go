@@ -56,7 +56,8 @@ func (w *Writer) prepareTx(id zova.PreparedXID, p *txPart) error {
 				w.failed = errors.Join(err, rollback)
 				return w.failed
 			}
-			if errors.Is(err, ErrSequenceExhausted) {
+			// A row rejection is deterministic: vote no rather than retry.
+			if errors.Is(err, ErrSequenceExhausted) || errors.Is(err, ErrRowExists) || errors.Is(err, ErrRowNotFound) {
 				p.Rejected = true
 				return nil
 			}
@@ -93,7 +94,7 @@ func (w *Writer) txMutate(batch []Mutation) error {
 		return ErrSequenceExhausted
 	}
 	for _, m := range batch {
-		if err = applyMutation(w.db, m); err != nil {
+		if err = applyMutation(w.db, w.schema, m); err != nil {
 			return err
 		}
 	}
@@ -121,8 +122,7 @@ func (w *Writer) resolveTx(d txRecord, p *txPart) error {
 		return errTxInvariant
 	}
 	if result.Recorded {
-		close(w.changed)
-		w.changed = make(chan struct{})
+		w.signal()
 	}
 	p.ResolutionToken, err = txToken(w.db, result.Token, p.History)
 	p.Resolved = err == nil

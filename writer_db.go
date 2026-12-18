@@ -12,11 +12,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// stateVersion 3 adds the namespace schema fixed at creation.
+const stateVersion = 3
+
 const writerSchema = `
 CREATE TABLE jlite_state (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
  namespace TEXT NOT NULL, node TEXT NOT NULL, owner TEXT NOT NULL, database_id TEXT NOT NULL,
- sequence INTEGER NOT NULL CHECK(sequence>=0));
+ sequence INTEGER NOT NULL CHECK(sequence>=0), schema TEXT NOT NULL);
 CREATE TABLE jlite_records (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE jlite_requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>0));`
 
@@ -29,6 +32,7 @@ type WriterState struct {
 	Sequence          uint64
 	PendingOperations int
 	PendingBytes      int
+	schema            string
 }
 
 func lockDatabase(path string) (string, *os.File, error) {
@@ -65,13 +69,15 @@ func checkZovaABI() error {
 	return nil
 }
 
-func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error) {
+// openWriterDB creates the namespace set with its bound stores, or reopens
+// it. Stores are bound before replication can be enabled, which forbids it.
+func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*zova.DB, *os.File, string, error) {
 	if err := checkZovaABI(); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	absolute, lock, err := lockDatabase(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	var db *zova.DB
 	_, statErr := os.Stat(absolute)
@@ -80,6 +86,15 @@ func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error
 		err = statErr
 	} else if created {
 		db, err = zova.Create(absolute)
+		for _, st := range schema.Stores {
+			file := storePath(absolute, st)
+			if err == nil {
+				err = zova.CreateStore(storeRoles[st.Role], file)
+			}
+			if err == nil {
+				err = db.BindNamedStore(storeRoles[st.Role], st.Name, file)
+			}
+		}
 	} else {
 		db, err = zova.Open(absolute)
 	}
@@ -101,8 +116,18 @@ func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error
 		if err == nil {
 			err = db.Exec(writerSchema)
 		}
+		for _, st := range schema.Stores {
+			if err == nil {
+				err = db.Exec(memberBookkeeping(storeSchema(st)))
+			}
+		}
+		for _, t := range schema.Tables {
+			if err == nil {
+				err = db.Exec(t.ddl())
+			}
+		}
 		if err == nil {
-			err = executeSQL(db, "INSERT INTO jlite_state VALUES(1,2,?,?,?,?,0)", namespace, cfg.NodeID, cfg.NodeID, hex.EncodeToString(id[:]))
+			err = executeSQL(db, "INSERT INTO jlite_state VALUES(1,?,?,?,?,?,0,?)", int64(stateVersion), namespace, cfg.NodeID, cfg.NodeID, hex.EncodeToString(id[:]), schema.canonical())
 		}
 		if err == nil {
 			err = db.Commit()
@@ -114,7 +139,7 @@ func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error
 	if err == nil {
 		var s WriterState
 		s, err = readWriterState(db)
-		if err == nil && (s.Namespace != namespace || s.NodeID != cfg.NodeID || s.Owner != cfg.NodeID) {
+		if err == nil && (s.Namespace != namespace || s.NodeID != cfg.NodeID || s.Owner != cfg.NodeID || s.schema != schema.canonical()) {
 			err = ErrIdentityMismatch
 		}
 	}
@@ -123,13 +148,16 @@ func openWriterDB(path, namespace string, cfg Config) (*zova.DB, *os.File, error
 			_ = db.Close()
 		}
 		_ = lock.Close()
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	return db, lock, nil
+	return db, lock, absolute, nil
 }
 
 // applyMutation applies one mutation inside the caller's transaction.
-func applyMutation(db *zova.DB, m Mutation) error {
+func applyMutation(db *zova.DB, schema namespaceSchema, m Mutation) error {
+	if m.Table != "" {
+		return schema.applyRow(db, m)
+	}
 	switch m.Operation {
 	case Put:
 		return executeSQL(db, "INSERT INTO jlite_records(key,value) VALUES(?,coalesce(?,x'')) ON CONFLICT(key) DO UPDATE SET value=excluded.value", m.Key, m.Value)
@@ -152,6 +180,10 @@ func prepareSQL(db *zova.DB, sql string, args ...any) (*zova.Stmt, error) {
 			err = s.BindBlob(i+1, v)
 		case int64:
 			err = s.BindInt64(i+1, v)
+		case float64:
+			err = s.BindFloat64(i+1, v)
+		case nil:
+			err = s.BindNull(i + 1)
 		default:
 			err = errors.New("unsupported SQL argument")
 		}
@@ -177,7 +209,7 @@ func executeSQL(db *zova.DB, sql string, args ...any) (err error) {
 }
 
 func readWriterState(db *zova.DB) (state WriterState, err error) {
-	s, err := prepareSQL(db, `SELECT version,namespace,node,owner,database_id,sequence
+	s, err := prepareSQL(db, `SELECT version,namespace,node,owner,database_id,sequence,schema
  FROM jlite_state WHERE singleton=1`)
 	if err != nil {
 		return state, fmt.Errorf("%w: %v", ErrIdentityMismatch, err)
@@ -194,7 +226,7 @@ func readWriterState(db *zova.DB) (state WriterState, err error) {
 	if err != nil {
 		return state, err
 	}
-	if version != 2 {
+	if version != stateVersion {
 		return state, ErrIdentityMismatch
 	}
 	for i, target := range []*string{&state.Namespace, &state.NodeID, &state.Owner, &state.DatabaseID} {
@@ -215,6 +247,11 @@ func readWriterState(db *zova.DB) (state WriterState, err error) {
 		return state, ErrIdentityMismatch
 	}
 	state.Sequence = uint64(sequence)
+	schema, ok, err := s.ColumnText(6)
+	if err != nil || !ok {
+		return state, errors.Join(ErrIdentityMismatch, err)
+	}
+	state.schema = schema
 	return state, nil
 }
 

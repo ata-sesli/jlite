@@ -141,6 +141,9 @@ func (t *txSite) validate(d txRecord) error {
 			if err := request.Validate(t.r.cfg.Limits); err != nil {
 				return err
 			}
+			if err := a.schema().checkMutations(p.Mutations); err != nil {
+				return err
+			}
 		}
 		if p.PrepareToken != "" {
 			pos, err := decodeToken(p.PrepareToken)

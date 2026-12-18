@@ -96,6 +96,34 @@ directories together. A missing initialized owner database blocks that namespace
 After correcting a failed open, retry it with
 `ctl --namespace project:alpha retry-open`. This leaves healthy namespaces running.
 
+### Bound stores and relational tables
+
+A namespace can declare bound stores and relational tables. Both are fixed
+when the namespace is created; reopening with a different declaration fails
+with `ErrIdentityMismatch`.
+
+```json
+{"namespace": "project:alpha", "owner": "a",
+ "stores": [{"role": "vector", "name": "default"}, {"role": "object", "name": "media"}],
+ "tables": [{"name": "users", "primary_key": ["id"], "columns": [
+   {"name": "id", "type": "integer"}, {"name": "name", "type": "text", "not_null": true},
+   {"name": "avatar", "type": "blob"}]}]}
+```
+
+Store roles are `object`, `vector` and `graph`, at most 30 per namespace. Store
+files sit beside `main.zova` as `main.<role>.<name>.zova`, and each store member
+keeps its own request results and progress. Writing to stores arrives with
+Phase 10. Tables live in the main member. Column types are `integer`, `real`,
+`text` and `blob`.
+
+A row mutation sets `Table` and `Row`, JSON cells by column name: numbers for
+`integer` and `real`, strings for `text`, base64 strings for `blob`, and `null`.
+`insert` fails with `ErrRowExists` when the key is present, `update` fails with
+`ErrRowNotFound` when it is missing, `upsert` inserts or updates the given
+columns, and `delete` removes the row by key. A rejected request commits none of
+its mutations and does not stop the rest of its batch. Read one row with
+`ReadRequest{Table, PrimaryKey}`; `ReadResult.Row` holds its cells.
+
 ## Experimental owner and standby
 
 Use a dedicated authenticated JetStream account for the cluster. Set
@@ -452,7 +480,12 @@ automatic failover remain disabled pending qualification and stable Zova 2.0.
 - Retry with the original namespace, request epoch, ID and payload. A
   conflicting payload fails within the retry window.
 - Admission bounds pending operations and bytes. The writer batches requests
-  up to the configured operation, byte, and time limits.
+  up to the configured operation, byte, and time limits. A batch declares the
+  members it writes, so writers of other members are not excluded.
+- Reads use read-only handles and never wait for a batch or its commit.
+- When Zova reports `Busy`, `Conflict` or replication backpressure, nothing
+  commits and the writer stays healthy. A conflicting batch is retried whole a
+  bounded number of times; otherwise retry the same request.
 - A minimum sequence on a read waits for local progress. Status reports local
   readiness only. No distributed fencing or failover is enabled.
 

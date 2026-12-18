@@ -23,17 +23,44 @@ type Operation string
 const (
 	Put    Operation = "put"
 	Delete Operation = "delete"
+	// Insert, Upsert and Update change one row of a declared table. Delete
+	// with Table set deletes one row by primary key.
+	Insert Operation = "insert"
+	Upsert Operation = "upsert"
+	Update Operation = "update"
 )
 
-// Mutation is one typed operation inside a write. Operation selects the type;
-// keyed-record put and delete are the only types so far.
+// Mutation is one typed operation inside a write. Without Table it changes a
+// keyed record (put or delete). With Table it changes one row: Row holds JSON
+// cells by column name, integers and reals as numbers, text as strings, blobs
+// as base64 strings and NULL as null.
 type Mutation struct {
-	Operation Operation `json:"operation"`
-	Key       string    `json:"key"`
-	Value     []byte    `json:"value"`
+	Operation Operation                  `json:"operation"`
+	Key       string                     `json:"key"`
+	Value     []byte                     `json:"value"`
+	Table     string                     `json:"table,omitempty"`
+	Row       map[string]json.RawMessage `json:"row,omitempty"`
 }
 
 func (m Mutation) validate(l Limits) error {
+	if m.Table != "" {
+		if m.Key != "" || len(m.Value) != 0 || len(m.Row) == 0 {
+			return fmt.Errorf("%w: a row mutation carries only a table and cells", ErrInvalidRequest)
+		}
+		for _, raw := range m.Row {
+			if !json.Valid(raw) {
+				return fmt.Errorf("%w: invalid JSON cell", ErrInvalidRequest)
+			}
+		}
+		switch m.Operation {
+		case Insert, Upsert, Update, Delete:
+			return nil
+		}
+		return fmt.Errorf("%w: unsupported row operation", ErrInvalidRequest)
+	}
+	if len(m.Row) != 0 {
+		return fmt.Errorf("%w: cells need a table", ErrInvalidRequest)
+	}
 	if err := validateKey(m.Key, l); err != nil {
 		return err
 	}
@@ -79,10 +106,14 @@ func (r WriteRequest) Validate(l Limits) error {
 	// mutation contributes at least 32 bytes of JSON field names and syntax.
 	left := l.MaxRequestBytes
 	for _, m := range r.Mutations {
-		if left < 32 || len(m.Key) > left-32 || len(m.Value) > left-32-len(m.Key) {
+		size := 32 + len(m.Key) + len(m.Value) + len(m.Table)
+		for name, raw := range m.Row {
+			size += 6 + len(name) + len(raw)
+		}
+		if size > left {
 			return ErrInvalidRequest
 		}
-		left -= 32 + len(m.Key) + len(m.Value)
+		left -= size
 		if err := m.validate(l); err != nil {
 			return err
 		}
@@ -96,6 +127,13 @@ func (r WriteRequest) normalized() WriteRequest {
 	mutations := make([]Mutation, len(r.Mutations))
 	for i, m := range r.Mutations {
 		m.Value = normalizedValue(m.Value)
+		if m.Row != nil {
+			row := make(map[string]json.RawMessage, len(m.Row))
+			for name, raw := range m.Row {
+				row[name] = bytes.Clone(raw)
+			}
+			m.Row = row
+		}
 		mutations[i] = m
 	}
 	r.Mutations = mutations
@@ -162,22 +200,35 @@ func normalizedValue(value []byte) []byte {
 	return bytes.Clone(value)
 }
 
-// ReadRequest addresses a local keyed record. MinSequence, when nonzero, is the
-// lowest applied position the read may be served from, typically a WriteResult's.
+// ReadRequest addresses a local keyed record, or with Table one row by its
+// complete PrimaryKey. MinSequence, when nonzero, is the lowest applied
+// position the read may be served from, typically a WriteResult's.
 type ReadRequest struct {
 	OwnershipEpoch uint64
 	CommitToken    string
 	Namespace      string
 	Key            string
+	Table          string
+	PrimaryKey     map[string]json.RawMessage
 	MinSequence    uint64
 }
 
-// ReadResult is the record and contiguous applied position from one local read
-// snapshot. Found distinguishes a missing record from an empty value.
+// ReadResult is the record or row and contiguous applied position from one
+// local read snapshot. Found distinguishes a missing record from an empty value.
 type ReadResult struct {
 	Value           []byte
+	Row             map[string]json.RawMessage
 	Found           bool
 	AppliedSequence uint64
+}
+
+func (r WriteRequest) relational() bool {
+	for _, m := range r.Mutations {
+		if m.Table != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateKey(key string, l Limits) error {

@@ -32,15 +32,20 @@ func DefaultWriterOptions() WriterOptions {
 	return WriterOptions{MaxPendingOperations: 1024, MaxPendingBytes: 4 << 20}
 }
 
-// Writer owns one namespace database, its admission queue and batch worker.
-// All transaction calls and local reads are serialized on this handle.
+// Writer owns one namespace database, its admission queue and the batching
+// writer of the main member, the only member written so far. Transaction calls
+// are serialized on the write handle; reads use read-only handles and never
+// wait for a batch.
 type Writer struct {
 	txHeld       bool
 	managed      bool
 	mu           sync.Mutex
 	db           *zova.DB
 	lock         *os.File
+	path         string
 	cfg          Config
+	schema       namespaceSchema
+	scope        zova.PreparableScope
 	namespace    string
 	options      WriterOptions
 	queue        chan *queuedWrite
@@ -52,8 +57,20 @@ type Writer struct {
 	closeErr     error
 	pendingCount int
 	pendingBytes int
-	changed      chan struct{}
+
+	changeMu sync.Mutex
+	changed  chan struct{}
+
+	// readMu guards the reader pool: readers hold it shared while a handle
+	// is checked out, so Close waits for them before closing the pool.
+	readMu     sync.RWMutex
+	readers    *zova.Pool
+	readClosed bool
 }
+
+// conflictRetries bounds whole-batch retries after StatusConflict. A declared
+// footprint never conflicts; the retry covers handles that commit optimistically.
+const conflictRetries = 3
 
 type writeOutcome struct {
 	result WriteResult
@@ -87,7 +104,8 @@ func openWriter(path, namespace string, cfg Config, options WriterOptions, manag
 		return nil, ErrReplicationUnavailable
 	}
 	cfg = cfg.normalized()
-	db, lock, err := openWriterDB(path, namespace, cfg)
+	schema := a.schema()
+	db, lock, absolute, err := openWriterDB(path, namespace, cfg, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +121,8 @@ func openWriter(path, namespace string, cfg Config, options WriterOptions, manag
 	if err = db.Exec("CREATE INDEX IF NOT EXISTS jlite_requests_sequence ON jlite_requests(sequence)"); err != nil {
 		return nil, errors.Join(err, db.Close(), lock.Close())
 	}
-	w := &Writer{managed: managed, db: db, lock: lock, cfg: cfg, namespace: namespace, options: options,
+	w := &Writer{managed: managed, db: db, lock: lock, path: absolute, cfg: cfg, schema: schema, namespace: namespace, options: options,
+		scope: zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedMain}},
 		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{})}
 	go w.run()
 	return w, nil
@@ -155,6 +174,9 @@ func (w *Writer) admit(ctx context.Context, r WriteRequest) (*queuedWrite, error
 	if err := r.Validate(w.cfg.Limits); err != nil {
 		return nil, err
 	}
+	if err := w.schema.checkMutations(r.Mutations); err != nil {
+		return nil, err
+	}
 	wire, err := json.Marshal(r)
 	if err != nil {
 		return nil, err
@@ -192,18 +214,43 @@ func (w *Writer) stopAdmission() {
 	w.mu.Unlock()
 }
 
-// Close stops admission, drains accepted work and closes the database and lock.
-// It is safe to call more than once. No goroutine remains owned by the writer.
+// Close stops admission, drains accepted work, waits for reads and closes
+// the database, readers and lock. It is safe to call more than once. No
+// goroutine remains owned by the writer.
 func (w *Writer) Close() error {
 	w.stopAdmission()
 	<-w.done
+	w.readMu.Lock()
+	var readErr error
+	w.readClosed = true
+	if w.readers != nil {
+		readErr = w.readers.Close()
+		w.readers = nil
+	}
+	w.readMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.db != nil {
-		w.closeErr = errors.Join(w.db.Close(), w.lock.Close())
+		w.closeErr = errors.Join(readErr, w.db.Close(), w.lock.Close())
 		w.db, w.lock = nil, nil
 	}
 	return w.closeErr
+}
+
+// signal wakes readers waiting for a later commit.
+func (w *Writer) signal() {
+	w.changeMu.Lock()
+	close(w.changed)
+	w.changed = make(chan struct{})
+	w.changeMu.Unlock()
+}
+
+// changes returns a channel closed by the next commit. Capture it before
+// reading so an intervening commit can never leave a waiter asleep.
+func (w *Writer) changes() <-chan struct{} {
+	w.changeMu.Lock()
+	defer w.changeMu.Unlock()
+	return w.changed
 }
 
 func (w *Writer) run() {
@@ -245,8 +292,7 @@ func (w *Writer) run() {
 		timer.Stop()
 		w.mu.Lock()
 		outcomes := w.applyBatch(batch)
-		close(w.changed)
-		w.changed = make(chan struct{})
+		w.signal()
 		for i, q := range batch {
 			w.pendingCount--
 			w.pendingBytes -= q.bytes
@@ -258,44 +304,96 @@ func (w *Writer) run() {
 
 func (w *Writer) applyBatch(batch []*queuedWrite) []writeOutcome {
 	outcomes := make([]writeOutcome, len(batch))
-	var err error
-	if w.failed != nil {
-		err = w.failed
-	} else {
-		err = w.db.BeginImmediate()
-	}
-	began := err == nil
-	if began {
-		err = w.mutateBatch(batch, outcomes)
-	}
-	if err == nil {
-		err = w.db.Commit()
-	}
-	if err == nil {
-		w.finishCommit(outcomes)
-		return outcomes
-	}
-	if w.failed == nil {
-		var rollback error
-		if began {
-			rollback = w.db.Rollback()
+	err := w.failed
+	for attempt := 0; err == nil; attempt++ {
+		clear(outcomes)
+		var clean bool
+		if clean, err = w.tryBatch(batch, outcomes); err == nil {
+			w.finishCommit(outcomes)
+			return outcomes
 		}
 		// CWAL can refuse the first mutation after BEGIN succeeds.
 		// Only a cleanly aborted batch is safe to retry on this handle.
-		var ze *zova.Error
-		if rollback == nil && errors.As(err, &ze) && ze.Status == zova.StatusReplicationBackpressure {
+		if !clean {
+			w.failed = err
+			break
+		}
+		if zovaStatus(err) == zova.StatusConflict && attempt < conflictRetries {
+			err = nil
+			continue
+		}
+		switch zovaStatus(err) {
+		case zova.StatusReplicationBackpressure, zova.StatusBusy, zova.StatusConflict:
+			// Nothing committed: each request may be retried unchanged.
 			for i := range outcomes {
 				outcomes[i] = writeOutcome{err: err}
 			}
 			return outcomes
 		}
-		err = errors.Join(err, rollback)
 		w.failed = err
 	}
 	for i := range outcomes {
 		outcomes[i] = writeOutcome{err: errors.Join(ErrWriterFailed, err)}
 	}
 	return outcomes
+}
+
+// tryBatch commits one batch in a transaction declaring the writer's member
+// footprint, so writers of other members are not excluded. clean reports
+// that no transaction remains open on the handle.
+func (w *Writer) tryBatch(batch []*queuedWrite, outcomes []writeOutcome) (clean bool, err error) {
+	if err = w.db.BeginPreparable(w.scope); err != nil {
+		return true, err
+	}
+	if err = w.mutateBatch(batch, outcomes); err == nil {
+		err = w.db.Commit()
+	}
+	if err == nil {
+		return true, nil
+	}
+	rollback := w.db.Rollback()
+	return rollback == nil, errors.Join(err, rollback)
+}
+
+func zovaStatus(err error) zova.Status {
+	var ze *zova.Error
+	if errors.As(err, &ze) {
+		return ze.Status
+	}
+	return zova.StatusOK
+}
+
+// rejectsRequest reports errors that reject one request and leave the rest
+// of its batch to commit.
+func rejectsRequest(err error) bool {
+	return errors.Is(err, ErrRowExists) || errors.Is(err, ErrRowNotFound) || errors.Is(err, ErrInvalidRequest)
+}
+
+// applyRequest applies one request's mutations. A request with row
+// mutations runs in a savepoint, so a rejected one leaves no change.
+func (w *Writer) applyRequest(r WriteRequest) (rejected, err error) {
+	relational := r.relational()
+	if relational {
+		if err = w.db.Savepoint("jlite_request"); err != nil {
+			return nil, err
+		}
+	}
+	for _, m := range r.Mutations {
+		if err = applyMutation(w.db, w.schema, m); err != nil {
+			if !relational || !rejectsRequest(err) {
+				return nil, err
+			}
+			rejected = err
+			if err = w.db.RollbackToSavepoint("jlite_request"); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	if relational {
+		err = w.db.ReleaseSavepoint("jlite_request")
+	}
+	return rejected, err
 }
 
 func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) error {
@@ -322,10 +420,13 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 			outcomes[i].err = ErrSequenceExhausted
 			continue
 		}
-		for _, m := range r.Mutations {
-			if err := applyMutation(w.db, m); err != nil {
-				return err
-			}
+		rejected, err := w.applyRequest(r)
+		if err != nil {
+			return err
+		}
+		if rejected != nil {
+			outcomes[i].err = rejected
+			continue
 		}
 		fingerprint, err := r.Fingerprint(w.cfg.Limits)
 		if err != nil {
@@ -353,7 +454,8 @@ func (w *Writer) advanceSequence(sequence uint64) error {
 	return executeSQL(w.db, "UPDATE jlite_state SET sequence=? WHERE singleton=1", int64(sequence))
 }
 
-// Get reads a record and its applied position in one SQL snapshot.
+// Get reads a record or row and its applied position in one SQL snapshot,
+// on a read-only handle. It never waits for the batch writer.
 func (w *Writer) Get(r ReadRequest) (result ReadResult, err error) {
 	if r.Namespace != w.namespace {
 		return result, ErrUnknownNamespace
@@ -361,32 +463,73 @@ func (w *Writer) Get(r ReadRequest) (result ReadResult, err error) {
 	if err := w.cfg.ValidateRead(r); err != nil {
 		return result, err
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.available(); err != nil {
-		return result, err
+	err = w.read(func(db *zova.DB) error {
+		if r.CommitToken != "" {
+			target, err := decodeToken(r.CommitToken)
+			if err != nil {
+				return err
+			}
+			token, err := db.CommitToken()
+			if err != nil {
+				return tokenError(err)
+			}
+			pos, err := token.Position()
+			if err != nil {
+				return err
+			}
+			if pos.HistoryID != target.HistoryID {
+				return ErrObsoleteHistory
+			}
+			if pos.K < target.K {
+				return ErrNotApplied
+			}
+		}
+		result, err = readLocal(db, w.schema, r)
+		return err
+	})
+	return result, err
+}
+
+// read runs fn on a checked-out read-only handle. The pool opens on first
+// use, after setup that needs the set's only handle, such as enabling
+// replication, is done.
+func (w *Writer) read(fn func(*zova.DB) error) error {
+	w.readMu.RLock()
+	opened := w.readers != nil || w.readClosed
+	w.readMu.RUnlock()
+	if !opened {
+		w.readMu.Lock()
+		var err error
+		if w.readers == nil && !w.readClosed {
+			w.readers, err = zova.OpenPool(w.path, zova.PoolOptions{ReadOnly: true})
+		}
+		w.readMu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
-	if r.CommitToken != "" {
-		target, err := decodeToken(r.CommitToken)
-		if err != nil {
-			return result, err
-		}
-		token, err := w.db.CommitToken()
-		if err != nil {
-			return result, tokenError(err)
-		}
-		pos, err := token.Position()
-		if err != nil {
-			return result, err
-		}
-		if pos.HistoryID != target.HistoryID {
-			return result, ErrObsoleteHistory
-		}
-		if pos.K < target.K {
-			return result, ErrNotApplied
-		}
+	w.readMu.RLock()
+	defer w.readMu.RUnlock()
+	if w.readClosed {
+		return ErrWriterClosed
 	}
-	return readRecord(w.db, r)
+	db, err := w.readers.Reader(context.Background())
+	if err != nil {
+		return err
+	}
+	return errors.Join(fn(db), db.Close())
+}
+
+// readLocal serves a keyed record or, with Table, one row.
+func readLocal(db *zova.DB, s namespaceSchema, r ReadRequest) (ReadResult, error) {
+	if r.Table == "" {
+		return readRecord(db, r)
+	}
+	t, ok := s.table(r.Table)
+	if !ok {
+		return ReadResult{}, fmt.Errorf("%w: unknown table %q", ErrInvalidRequest, r.Table)
+	}
+	return readRow(db, t, r)
 }
 
 func readRecord(db *zova.DB, r ReadRequest) (result ReadResult, err error) {

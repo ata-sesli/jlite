@@ -598,6 +598,10 @@ A decided commit must never become an abort. Start with explicit, bounded transa
 
 Move writable ownership without losing required committed or prepared state.
 
+**Qualification update — 2026-12-18.** Phase 6–7 tests exercise loss of the decision leader after commit, replacement of placement authority and loss of a local hold. The transaction harness requires three replicas for both authority streams. These checks use one process for the brokers and leave independent failure domains and production durability unqualified.
+
+The [planned switchover experiment](README.md#planned-switchover-qualification) binds one nominated target to a cooperative retirement. It exercises native promotion, restart before new-history publication, rejection of stale epochs and rebuilding a follower. It refuses outstanding prepares. Only the test opens the successor writer. Public ownership transfer still requires safe routing and transport replacement, outstanding-transaction recovery and the existing qualification gates. The release checklist remains open.
+
 #### Planned transfer
 
 1. Stop admitting new writes on the current owner.

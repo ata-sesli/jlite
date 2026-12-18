@@ -24,6 +24,7 @@ type Placement struct {
 	Assignment
 	Candidates     []PromotionCandidate `json:"candidates,omitempty"`
 	FenceToken     string               `json:"fence_token,omitempty"`
+	Successor      string               `json:"successor,omitempty"`
 	Revision       uint64               `json:"revision,omitempty"`
 	OwnerIdentity  string               `json:"owner_identity"`
 	OwnershipEpoch uint64               `json:"ownership_epoch"`
@@ -181,6 +182,11 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	}
 	if err = r.controller.requireFree(name); err != nil {
 		return current, err
+	}
+	if n, e := r.node(name); e == nil && n.writer != nil {
+		if err = n.checkPrepared(txHold{}); err != nil {
+			return current, err
+		}
 	}
 	desired := current
 	if err = r.editMembership(ctx, s, &desired, node, op); err != nil {

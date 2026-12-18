@@ -3,6 +3,7 @@ package jlite
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -41,10 +42,36 @@ func (c *controller) hold(name string) (h txHold, err error) {
 	if err != nil || data == "" {
 		return h, err
 	}
-	if json.Unmarshal([]byte(data), &h) != nil || len(h.Key) != 32 || h.Database == "" || h.History == "" || h.Revision == 0 {
+	if json.Unmarshal([]byte(data), &h) != nil || len(h.Key) != 32 || strings.Trim(h.Key, "0123456789abcdef") != "" || h.Database == "" || h.History == "" || h.Revision == 0 {
 		return h, errTxInvariant
 	}
 	return h, nil
+}
+
+// A controller hold can precede prepare or outlive resolution. The reverse
+// is unsafe: an installed native prepare must always have its exact hold.
+func (n *Node) checkPrepared(h txHold) error {
+	status, err := n.Status()
+	if err != nil {
+		return err
+	}
+	w := n.writer
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.txHeld && h.Key == "" || h.Key != "" && (h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != status.AssignmentRevision) {
+		return errTxInvariant
+	}
+	prepared, err := w.db.PreparedTransactions()
+	if err != nil {
+		return txNativeError(err)
+	}
+	for _, p := range prepared {
+		if !p.Installed || hex.EncodeToString(p.XID[:]) != h.Key {
+			return errTxInvariant
+		}
+	}
+	w.txHeld = h.Key != ""
+	return nil
 }
 
 func (c *controller) requireFree(name string) error {

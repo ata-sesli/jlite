@@ -117,6 +117,9 @@ func (c *controller) plan(cfg Config) (err error) {
  name TEXT PRIMARY KEY,value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS owner_fences (
  namespace TEXT PRIMARY KEY, intent TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS promotion_work (
+ namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT NOT NULL,
+ database_id TEXT NOT NULL, sequence INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS placements (
  namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, assignment TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('pending','active','removed')));

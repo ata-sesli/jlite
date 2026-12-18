@@ -64,6 +64,14 @@ func decisionConfig(r *Runtime) jetstream.StreamConfig {
 
 // Provisioning is separate. Missing decision storage is never recreated by recovery.
 func (t *txSite) log(ctx context.Context) (jetstream.Stream, error) {
+	// A surviving decision log cannot compensate for lost placement authority.
+	control, err := t.r.control(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	if control.CachedInfo().Config.Replicas != 3 {
+		return nil, ErrStreamPolicy
+	}
 	js, err := t.r.controlBroker(ctx)
 	if err != nil {
 		return nil, err
@@ -115,7 +123,7 @@ func (t *txSite) validate(d txRecord) error {
 	seen := map[string]bool{}
 	for _, p := range d.Parts {
 		a := p.Placement
-		if seen[a.Namespace] || a.Revision == 0 || a.FenceToken != "" || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
+		if seen[a.Namespace] || a.Revision == 0 || a.FenceToken != "" || a.Successor != "" || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
 			t.r.checkAssignment(a.Assignment) != nil || a.validateCandidates() != nil {
 			return errTxInvariant
 		}

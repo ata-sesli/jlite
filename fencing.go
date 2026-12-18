@@ -23,7 +23,12 @@ func (p Placement) validEpoch(initial uint64) bool {
 		return false
 	}
 	if p.FenceToken == "" {
-		return p.OwnershipEpoch == initial
+		return p.Successor == "" && p.OwnershipEpoch == initial
+	}
+	if p.Successor != "" {
+		if _, err := p.successor(p.Successor, p.FenceToken); err != nil {
+			return false
+		}
 	}
 	_, err := decodeToken(p.FenceToken)
 	return err == nil && p.OwnershipEpoch == initial+1
@@ -46,6 +51,10 @@ func (n *Node) ownerCut() (string, error) {
 // FenceOwner permanently retires a cooperative managed owner. It cannot
 // fence an unreachable process. No authority transfer or unfence exists.
 func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) (Placement, error) {
+	return r.fenceOwner(ctx, name, expected, "")
+}
+
+func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, target string) (Placement, error) {
 	if r.cluster == nil {
 		return Placement{}, ErrStaticPlacement
 	}
@@ -82,6 +91,9 @@ func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) 
 	if err = r.controller.requireFree(name); err != nil {
 		return p, err
 	}
+	if err = n.checkPrepared(txHold{}); err != nil {
+		return p, err
+	}
 	token, err := n.ownerCut()
 	if err != nil {
 		return p, err
@@ -103,6 +115,11 @@ func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) 
 			return p, ctx.Err()
 		}
 	}
+	if target != "" {
+		if err = r.checkSuccessor(ctx, n, p, token, target); err != nil {
+			return p, err
+		}
+	}
 	if err = r.detach(name); err != nil {
 		return p, err
 	}
@@ -110,6 +127,7 @@ func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) 
 	// publishing any revocation. From here a lost response cannot reopen it.
 	intent := p
 	intent.FenceToken = token
+	intent.Successor = target
 	intent.OwnershipEpoch++
 	if err = r.controller.recordFence(intent); err != nil {
 		return p, err
@@ -121,7 +139,7 @@ func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) 
 	if err != nil {
 		return Placement{}, err
 	}
-	if confirmed.FenceToken != token || confirmed.OwnershipEpoch != intent.OwnershipEpoch || confirmed.Revision <= expected {
+	if confirmed.FenceToken != token || confirmed.Successor != target || confirmed.OwnershipEpoch != intent.OwnershipEpoch || confirmed.Revision <= expected {
 		return Placement{}, ErrPlacementConflict
 	}
 	return confirmed, nil
@@ -163,6 +181,7 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Plac
 		if p.FenceToken == "" {
 			previous := intent
 			previous.FenceToken = ""
+			previous.Successor = ""
 			previous.OwnershipEpoch--
 			if p.Owner != r.cfg.NodeID || !reflect.DeepEqual(previous, p) {
 				return ErrOwnerFenced

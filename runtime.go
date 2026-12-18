@@ -130,12 +130,12 @@ func (r *Runtime) open(p Placement) error {
 	}
 	if failure == nil && n.writer != nil && p.Revision != 0 {
 		h, e := r.controller.hold(a.Namespace)
+		if e == nil {
+			e = n.checkPrepared(h)
+		}
 		if e != nil {
 			return errors.Join(e, n.Close())
 		}
-		n.writer.mu.Lock()
-		n.writer.txHeld = h.Key != ""
-		n.writer.mu.Unlock()
 	}
 	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {
 		if n != nil {

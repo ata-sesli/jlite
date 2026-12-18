@@ -383,11 +383,12 @@ owners, a nonzero 128-bit transaction ID and one bounded mutation batch per
 namespace across 2–16 namespaces. A namespace admits one outstanding transaction.
 Readers can observe different namespaces at different stages of resolution.
 
-The tests provision a dedicated three-replica JetStream file stream,
-`JLITEV3_DECISIONS`. Conditional appends to `jlite.v3.decision.<xid>` pin
+The tests require three replicas for both the control stream and the dedicated
+JetStream decision stream `JLITEV3_DECISIONS`. The default development control
+stream remains single-replica. Conditional appends to `jlite.v3.decision.<xid>` pin
 participants, placement revisions and coordinator authority before prepare.
 Takeover requires the expected revision. Only the recorded decision authorizes
-resolution. If the stream disappears or changes identity, prepared work stays
+resolution. If either stream disappears or changes identity, prepared work stays
 held. Controller Zova persists the stream binding, namespace holds, recovery
 cursor and retry keys. Each retry reads the authoritative record again.
 
@@ -398,9 +399,36 @@ forget native outcomes only after all participants acknowledge resolution.
 JetStream retains the full history, including earlier mutation payloads.
 Use only disposable test data and trusted publishers.
 
+Before reopening a managed writer, JLite checks native outstanding prepares
+against the local hold, including the XID, installation, database, history
+and placement revision. An orphan prepare blocks reopening. Recover the
+matching controller and authoritative decision before resolving the hold.
+
 The tests run three brokers in one process. They do not qualify independent
 failure domains, production durability, unreachable-owner fencing, promotable
 membership changes or failover. Stable Zova 2.0 validation remains required.
+
+## Planned switchover qualification
+
+Only the test harness requests a targeted handoff. The owner drains and
+checks the final native cut against the namespace policy, every nominated
+standby's receipt and the selected standby's application. It persists its
+local fence before conditionally recording the target and next epoch in
+JetStream. An ordinary `FenceOwner` retirement designates no successor.
+
+The target rechecks its registration and the terminal assignment, closes
+the reader and verifies the exact standby generation, history and positions.
+Outstanding prepares block promotion. Controller Zova records the verified
+generation before native promotion. After a restart the target rechecks
+authority, preserves the database ID and retry state, and publishes a single
+new history for the handoff.
+
+The test exits the target process after native promotion, reopens the
+promoted writer privately and rebuilds one follower through JetStream.
+It uses a separate bootstrap stream for the new history and rejects frames
+with the old epoch or owner. The managed runtime keeps the namespace
+offline. Live routing, JetStream topology replacement, transfer with outstanding
+prepares and automatic failover remain disabled.
 
 ## Local guarantees
 

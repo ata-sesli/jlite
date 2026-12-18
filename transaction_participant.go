@@ -205,8 +205,14 @@ func replicatedProof(p txPart, s NodeStatus) error {
 	if err != nil {
 		return err
 	}
-	a := p.Placement
-	if s.AssignmentRevision != a.Revision || s.OwnershipEpoch != a.OwnershipEpoch || s.NodeID != a.Owner || s.DatabaseID != p.Database || s.HistoryID != pos.HistoryID || s.HistoryID != p.History {
+	if s.DatabaseID != p.Database || s.HistoryID != p.History {
+		return errTxInvariant
+	}
+	return s.confirmCandidates(p.Placement, pos)
+}
+
+func (s NodeStatus) confirmCandidates(a Placement, pos zova.ReplicationPosition) error {
+	if s.AssignmentRevision != a.Revision || s.OwnershipEpoch != a.OwnershipEpoch || s.NodeID != a.Owner || s.HistoryID != pos.HistoryID {
 		return errTxInvariant
 	}
 	for _, m := range a.Candidates {

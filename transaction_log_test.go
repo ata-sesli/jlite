@@ -17,6 +17,13 @@ import (
 // process failure domain. No external account or production credentials.
 func txBrokers(t *testing.T) (NodeOptions, []*server.Server) {
 	t.Helper()
+	o, brokers := threeBrokers(t)
+	replicatedControl(t, o, txConfig("owner"))
+	return o, brokers
+}
+
+func threeBrokers(t *testing.T) (NodeOptions, []*server.Server) {
+	t.Helper()
 	var brokers []*server.Server
 	var routes []*url.URL
 	var listeners []net.Listener
@@ -79,7 +86,7 @@ func provisionDecisions(t *testing.T, r *Runtime) {
 }
 
 func TestTransactionRejectsSingleReplica(t *testing.T) {
-	o, _ := recoveryCluster(t)
+	o, _ := txBrokers(t)
 	r := managedOpen(t, t.TempDir(), txConfig("owner"), o)
 	js, err := r.controlBroker(t.Context())
 	checkNative(t, err)

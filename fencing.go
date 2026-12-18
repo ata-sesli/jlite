@@ -79,6 +79,9 @@ func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) 
 	if n.link.revision != expected || p.OwnershipEpoch != n.epoch {
 		return p, ErrPlacementConflict
 	}
+	if err = r.controller.requireFree(name); err != nil {
+		return p, err
+	}
 	token, err := n.ownerCut()
 	if err != nil {
 		return p, err

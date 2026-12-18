@@ -158,6 +158,11 @@ func (r *Runtime) applyPlacement(p Placement) error {
 	if p.Revision < rev || p.Revision == rev && old != string(data) {
 		return ErrPlacementConflict
 	}
+	if p.Revision != rev {
+		if err = c.requireFree(name); err != nil {
+			return err
+		}
+	}
 	host := p.hosts(r.cfg.NodeID)
 	if p.FenceToken != "" {
 		if rev == p.Revision && state == "removed" {

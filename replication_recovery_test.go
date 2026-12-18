@@ -146,9 +146,12 @@ func TestRecoveryBackpressureReleasesWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "main.zova")
 	w := openTestWriter(t, path, localConfig(), DefaultWriterOptions())
 	opts := zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure, CopyLagLimitBytes: 1}
-	checkNative(t, w.db.EnableReplication(opts))
+	// Enabling replication can itself leave history adoption work to copy.
+	// Install the one-byte budget only once the first write is durable.
+	checkNative(t, w.db.EnableReplication(zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure}))
 	_, err := w.Write(t.Context(), testWrite())
 	checkNative(t, err)
+	checkNative(t, w.db.SetReplicationOptions(opts))
 	second := testWrite()
 	second.RequestID = "blocked"
 	_, err = w.Write(t.Context(), second)

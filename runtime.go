@@ -128,6 +128,15 @@ func (r *Runtime) open(p Placement) error {
 	} else if failure == nil {
 		n, failure = OpenNode(path, a.Namespace, r.cfg, r.options)
 	}
+	if failure == nil && n.writer != nil && p.Revision != 0 {
+		h, e := r.controller.hold(a.Namespace)
+		if e != nil {
+			return errors.Join(e, n.Close())
+		}
+		n.writer.mu.Lock()
+		n.writer.txHeld = h.Key != ""
+		n.writer.mu.Unlock()
+	}
 	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {
 		if n != nil {
 			return errors.Join(err, n.Close())

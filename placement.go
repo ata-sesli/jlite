@@ -179,6 +179,9 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if rev != expected {
 		return current, ErrPlacementConflict
 	}
+	if err = r.controller.requireFree(name); err != nil {
+		return current, err
+	}
 	desired := current
 	if err = r.editMembership(ctx, s, &desired, node, op); err != nil {
 		return current, err

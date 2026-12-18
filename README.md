@@ -18,7 +18,7 @@ separate. There is no automatic migration.
 ## Build and test
 
 The Linux build pins Go **1.27.1** and Zig **0.17.0**. The Go v2 bindings
-and C ABI come from the same [Zova Gate A commit](https://github.com/ata-sesli/zova/commit/0de0b5600889015807edb0defbcd086589630dce)
+and C ABI come from the same [Zova commit](https://github.com/ata-sesli/zova/commit/ba825e68288257c419f34fed6839ae94259a94f5)
 (**2.0.0-alpha.1**, format 16). The NATS Go client is **1.54.0** and the
 test server is **2.15.0**.
 
@@ -374,6 +374,33 @@ Check `LastError` for replication problems. `Ready` refers to local availability
 Compare `BootstrapCut`, `Published`, `Received` and `Applied` only within the same
 `HistoryID`. They are envelope positions, separate from `LocalSequence`.
 Owner status includes `CopyLagBytes` and `RetainedBytes`.
+
+## Phase 7 transaction qualification
+
+Only the in-package tests start the transaction worker. There is no public
+transaction API, command or runtime switch. The experiment uses fixed managed
+owners, a nonzero 128-bit transaction ID and one bounded mutation batch per
+namespace across 2–16 namespaces. A namespace admits one outstanding transaction.
+Readers can observe different namespaces at different stages of resolution.
+
+The tests provision a dedicated three-replica JetStream file stream,
+`JLITEV3_DECISIONS`. Conditional appends to `jlite.v3.decision.<xid>` pin
+participants, placement revisions and coordinator authority before prepare.
+Takeover requires the expected revision. Only the recorded decision authorizes
+resolution. If the stream disappears or changes identity, prepared work stays
+held. Controller Zova persists the stream binding, namespace holds, recovery
+cursor and retry keys. Each retry reads the authoritative record again.
+
+A hold blocks ordinary writes, membership changes and cooperative owner
+retirement. Prepare and resolution require the namespace acknowledgement
+policy and receipt by every pinned candidate on the same history. Owners
+forget native outcomes only after all participants acknowledge resolution.
+JetStream retains the full history, including earlier mutation payloads.
+Use only disposable test data and trusted publishers.
+
+The tests run three brokers in one process. They do not qualify independent
+failure domains, production durability, unreachable-owner fencing, promotable
+membership changes or failover. Stable Zova 2.0 validation remains required.
 
 ## Local guarantees
 

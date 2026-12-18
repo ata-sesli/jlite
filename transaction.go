@@ -1,0 +1,225 @@
+package jlite
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"slices"
+	"time"
+
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
+)
+
+// The caller keeps the XID before sending the first conditional write.
+// Participants discover work from JetStream, never from an RPC decision.
+func (t *txSite) begin(ctx context.Context, id zova.PreparedXID, batches map[string][]Mutation) (txRecord, error) {
+	r := t.r
+	r.reconcile.Lock()
+	defer r.reconcile.Unlock()
+	if r.closed {
+		return txRecord{}, ErrNodeClosed
+	}
+	if r.drained != nil {
+		return txRecord{}, ErrDraining
+	}
+	d := txRecord{ID: id, Coordinator: r.cfg.NodeID, Session: t.session}
+	if len(batches) < 2 || len(batches) > 16 {
+		return d, ErrInvalidRequest
+	}
+	names := make([]string, 0, len(batches))
+	for name := range batches {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		p, err := r.Placement(ctx, name)
+		if err != nil {
+			return d, err
+		}
+		if p.FenceToken != "" {
+			return d, ErrOwnerFenced
+		}
+		d.Parts = append(d.Parts, txPart{Placement: p, Mutations: batches[name]})
+	}
+	// Reserve space for both proofs and lineage on every participant.
+	if err := t.validate(d); err != nil {
+		return d, err
+	}
+	data, err := json.Marshal(d)
+	if err != nil || len(data) > txMaxBytes-1024*len(d.Parts) {
+		return d, ErrInvalidRequest
+	}
+	return t.append(ctx, d)
+}
+
+func (t *txSite) decide(ctx context.Context, d txRecord, decision string) (txRecord, error) {
+	if d.Session != t.session || d.Coordinator != t.r.cfg.NodeID {
+		return d, errTxConflict
+	}
+	if d.Decision != "" {
+		if d.Decision == decision {
+			return d, nil
+		}
+		return d, errTxInvariant
+	}
+	if decision != txCommit && decision != txAbort {
+		return d, errTxInvariant
+	}
+	if decision == txCommit {
+		for _, p := range d.Parts {
+			if p.PrepareToken == "" || p.Rejected {
+				return d, errTxPending
+			}
+			current, err := t.r.Placement(ctx, p.Placement.Namespace)
+			if err != nil {
+				return d, err
+			}
+			if !reflect.DeepEqual(current, p.Placement) {
+				return d, ErrPlacementConflict
+			}
+		}
+	}
+	d.Decision = decision
+	return t.append(ctx, d)
+}
+
+// Takeover is explicit. Even an old coordinator that retained its process
+// session has lost the CAS once this revision is accepted.
+func (t *txSite) takeover(ctx context.Context, key string, expected uint64) (txRecord, error) {
+	d, err := t.read(ctx, key)
+	if err != nil {
+		return d, err
+	}
+	if d.revision != expected || d.Complete {
+		return d, errTxConflict
+	}
+	d.Session, d.Coordinator = t.session, t.r.cfg.NodeID
+	return t.append(ctx, d)
+}
+
+// Perform one durable transition. The same lock protects placement, drain,
+// local prepare, resolution and cleanup, including requests delayed in transit.
+func (t *txSite) step(ctx context.Context, key string) error {
+	r := t.r
+	r.reconcile.Lock()
+	defer r.reconcile.Unlock()
+	if r.closed {
+		return ErrNodeClosed
+	}
+	return t.stepLocked(ctx, key)
+}
+
+func (t *txSite) stepLocked(ctx context.Context, key string) error {
+	r := t.r
+	d, err := t.read(ctx, key)
+	if err != nil {
+		return err
+	}
+	mine := d.Coordinator == r.cfg.NodeID && d.Session == t.session
+	all := true
+	rejected := false
+	for i := range d.Parts {
+		p := &d.Parts[i]
+		rejected = rejected || p.Rejected
+		if d.Decision == "" && p.PrepareToken == "" || d.Decision != "" && !p.Resolved {
+			all = false
+		}
+	}
+	if mine && !d.Complete {
+		if d.Decision == "" && (all || rejected) {
+			choice := txCommit
+			if rejected {
+				choice = txAbort
+			}
+			_, err = t.decide(ctx, d, choice)
+			return err
+		}
+		if d.Decision != "" && all {
+			d.Complete = true
+			for i := range d.Parts {
+				d.Parts[i].Mutations = nil
+			}
+			_, err = t.append(ctx, d)
+			return err
+		}
+	}
+	for i := range d.Parts {
+		p := &d.Parts[i]
+		if p.Placement.Owner != r.cfg.NodeID {
+			continue
+		}
+		if p.Placement.OwnerIdentity != r.controller.identity {
+			return errTxInvariant
+		}
+		if !d.Complete && (p.Resolved || d.Decision == "" && (p.Rejected || p.PrepareToken != "")) {
+			continue
+		}
+		name := p.Placement.Namespace
+		h, err := r.controller.hold(name)
+		if err != nil {
+			return err
+		}
+		if d.Complete && h.Key != key {
+			continue
+		}
+		current, err := r.Placement(ctx, name)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current, p.Placement) {
+			// Only a participant that never started may reject a stale assignment.
+			if h.Key == key || p.PrepareToken != "" || d.Decision == txCommit {
+				return ErrPlacementConflict
+			}
+			if d.Decision == txAbort {
+				p.Resolved = true
+			} else {
+				p.Rejected = true
+			}
+			_, err = t.append(ctx, d)
+			return err
+		}
+		n, err := r.node(name)
+		if err != nil {
+			return err
+		}
+		if n.writer == nil || n.epoch != current.OwnershipEpoch || n.link.revision != current.Revision {
+			return ErrPlacementConflict
+		}
+		status, err := n.Status()
+		if err != nil {
+			return err
+		}
+		if err = t.local(d, p, n, status); err != nil {
+			return err
+		}
+		if d.Complete {
+			continue
+		}
+		if err = replicatedProof(*p, status); err != nil {
+			return err
+		}
+		_, err = t.append(ctx, d)
+		return err
+	}
+	return nil
+}
+
+func (t *txSite) run(ctx context.Context) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err := t.recover(ctx)
+		if errors.Is(err, errTxInvariant) || errors.Is(err, ErrNodeClosed) || errors.Is(err, ErrStreamIdentity) || errors.Is(err, ErrStreamPolicy) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.r.stop:
+			return ErrNodeClosed
+		case <-ticker.C:
+		}
+	}
+}

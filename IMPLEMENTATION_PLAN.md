@@ -485,6 +485,10 @@ Before transferring authority, prove the previous writer can no longer commit, i
 
 Support atomic commitment across independently owned Zova namespaces. Zova provides durable prepared transactions. JLite coordinates the participants.
 
+**Implementation update — 2026-12-18.** The [Phase 7 qualification harness](README.md#phase-7-transaction-qualification) exercises bounded mutation batches, conditional JetStream decisions, native prepared participants, replicated votes, explicit coordinator takeover, resolution, controller-backed recovery and local cleanup. The Go bindings and C ABI are pinned together at [ba825e6](https://github.com/ata-sesli/zova/commit/ba825e68288257c419f34fed6839ae94259a94f5). Tests cover process exits before and after the decision, competing decisions, quorum loss, stream replacement, and offline candidates during prepare and resolution. Decision history remains retained.
+
+These are experimental checks under fixed ownership. The checklist below tracks release qualification. Distributed transactions, promotion and automatic failover remain disabled pending effective fencing, promotion eligibility, durability, safe promotable membership changes and authoritative decision storage qualification. Revalidate all assumed APIs and guarantees against stable Zova 2.0.
+
 #### Authoritative decision storage
 
 Use a dedicated, replicated JetStream decision store keyed by the non-reusable transaction ID. Before prepare, durably record the participant set, applicable assignment revisions, promotable membership, and coordinator authority. Use a conditional transition from undecided to exactly one immutable outcome. Fence competing coordinators with the current authority revision. Require confirmed durable persistence before sending any resolution.

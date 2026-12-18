@@ -1,0 +1,272 @@
+package jlite
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"time"
+
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Phase 7 qualification only. No production constructor starts this worker.
+// Each authority revision is a full snapshot, conditionally appended to the
+// XID subject. No expiry, compaction or XID reuse, even after local cleanup.
+const (
+	txStream   = "JLITEV3_DECISIONS"
+	txPrefix   = "jlite.v3.decision."
+	txMaxBytes = 512 << 10
+	txCommit   = "commit"
+	txAbort    = "abort"
+)
+
+var (
+	errTxConflict  = errors.New("transaction authority revision changed")
+	errTxInvariant = errors.New("transaction invariant violated, intervention required")
+	errTxPending   = errors.New("transaction awaiting durable evidence")
+)
+
+type txPart struct {
+	Placement                     Placement
+	Mutations                     []Mutation
+	Database, History             string
+	PrepareToken, ResolutionToken string
+	Rejected, Resolved            bool
+}
+
+type txRecord struct {
+	ID                   zova.PreparedXID
+	Coordinator, Session string
+	Parts                []txPart
+	Decision             string
+	Complete             bool
+	revision             uint64
+}
+
+func (d txRecord) key() string { return hex.EncodeToString(d.ID[:]) }
+
+type txSite struct {
+	r       *Runtime
+	session string
+	created string
+}
+
+func decisionConfig(r *Runtime) jetstream.StreamConfig {
+	return jetstream.StreamConfig{Name: txStream, Description: clusterSeed(r.cfg) + ":" + r.controller.streamCreated,
+		Subjects: []string{txPrefix + "*"}, Storage: jetstream.FileStorage, Replicas: 3,
+		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew, DenyDelete: true, DenyPurge: true, MaxMsgSize: txMaxBytes}
+}
+
+// Provisioning is separate. Missing decision storage is never recreated by recovery.
+func (t *txSite) log(ctx context.Context) (jetstream.Stream, error) {
+	js, err := t.r.controlBroker(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s, err := js.Stream(ctx, txStream)
+	if err != nil {
+		return nil, err
+	}
+	info := s.CachedInfo()
+	c, want := info.Config, decisionConfig(t.r)
+	if c.Description != want.Description || len(c.Subjects) != 1 || c.Subjects[0] != want.Subjects[0] ||
+		c.Storage != want.Storage || c.Replicas != 3 || c.Retention != want.Retention || c.Discard != want.Discard ||
+		c.MaxAge != 0 || c.MaxMsgs > 0 || c.MaxMsgsPerSubject > 0 || c.MaxBytes > 0 || c.MaxMsgSize != txMaxBytes ||
+		!c.DenyDelete || !c.DenyPurge || c.NoAck || c.AllowRollup || c.AllowMsgTTL || c.Mirror != nil || len(c.Sources) != 0 ||
+		c.SubjectTransform != nil || c.Sealed || c.AllowDirect || info.Cluster == nil || info.Cluster.Leader == "" {
+		return nil, ErrStreamPolicy
+	}
+	if t.created != "" && info.Created.UTC().Format(time.RFC3339Nano) != t.created {
+		return nil, ErrStreamIdentity
+	}
+	return s, nil
+}
+
+func (t *txSite) read(ctx context.Context, key string) (txRecord, error) {
+	var d txRecord
+	if len(key) != 32 || strings.Trim(key, "0123456789abcdef") != "" {
+		return d, ErrInvalidRequest
+	}
+	s, err := t.log(ctx)
+	if err != nil {
+		return d, err
+	}
+	msg, err := s.GetLastMsgForSubject(ctx, txPrefix+key)
+	if err != nil {
+		return d, err
+	}
+	if msg.Subject != txPrefix+key || json.Unmarshal(msg.Data, &d) != nil || d.key() != key || msg.Sequence == 0 {
+		return txRecord{}, errTxInvariant
+	}
+	d.revision = msg.Sequence
+	return d, t.validate(d)
+}
+
+func (t *txSite) validate(d txRecord) error {
+	if d.ID == (zova.PreparedXID{}) || !validID(d.Session) || !validID(d.Coordinator) || len(d.Parts) < 2 || len(d.Parts) > 16 ||
+		(d.Decision != "" && d.Decision != txCommit && d.Decision != txAbort) {
+		return errTxInvariant
+	}
+	seen := map[string]bool{}
+	for _, p := range d.Parts {
+		a := p.Placement
+		if seen[a.Namespace] || a.Revision == 0 || a.FenceToken != "" || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
+			t.r.checkAssignment(a.Assignment) != nil || a.validateCandidates() != nil {
+			return errTxInvariant
+		}
+		seen[a.Namespace] = true
+		if !d.Complete {
+			request := WriteRequest{Namespace: a.Namespace, RequestID: d.key(), Mutations: p.Mutations}
+			if len(p.Mutations) > t.r.cfg.Limits.MaxBatchOperations {
+				return ErrInvalidRequest
+			}
+			wire, err := json.Marshal(request)
+			if err != nil || len(wire) > t.r.cfg.Limits.MaxRequestBytes {
+				return ErrInvalidRequest
+			}
+			if err := request.Validate(t.r.cfg.Limits); err != nil {
+				return err
+			}
+		}
+		if p.PrepareToken != "" {
+			pos, err := decodeToken(p.PrepareToken)
+			if err != nil || p.Rejected || p.Database == "" || pos.HistoryID != p.History {
+				return errTxInvariant
+			}
+		}
+		if p.ResolutionToken != "" {
+			pos, err := decodeToken(p.ResolutionToken)
+			if err != nil || !p.Resolved || pos.HistoryID != p.History {
+				return errTxInvariant
+			}
+		}
+		if d.Decision == txCommit && p.PrepareToken == "" || d.Complete && !p.Resolved || p.Resolved && (d.Decision == "" || p.PrepareToken != "" && p.ResolutionToken == "") {
+			return errTxInvariant
+		}
+	}
+	return nil
+}
+
+// On a lost publish reply, only an exact authoritative readback can establish
+// success. Never retry a transition against a newer revision automatically.
+func (t *txSite) append(ctx context.Context, d txRecord) (txRecord, error) {
+	if err := t.validate(d); err != nil {
+		return txRecord{}, err
+	}
+	if err := t.transition(ctx, d); err != nil {
+		return txRecord{}, err
+	}
+	if _, err := t.log(ctx); err != nil {
+		return txRecord{}, err
+	}
+	data, err := json.Marshal(d)
+	if err != nil || len(data) > txMaxBytes {
+		return txRecord{}, ErrInvalidRequest
+	}
+	js, err := t.r.controlBroker(ctx)
+	if err != nil {
+		return txRecord{}, err
+	}
+	ack, send := js.Publish(ctx, txPrefix+d.key(), data, jetstream.WithExpectStream(txStream), jetstream.WithExpectLastSequencePerSubject(d.revision), jetstream.WithRetryAttempts(0))
+	current, err := t.read(ctx, d.key())
+	if err != nil {
+		return txRecord{}, errors.Join(send, err)
+	}
+	if current.revision <= d.revision || ack != nil && ack.Sequence != current.revision {
+		return current, errTxConflict
+	}
+	d.revision = current.revision
+	if !reflect.DeepEqual(d, current) {
+		return current, errors.Join(errTxConflict, send)
+	}
+	return current, nil
+}
+
+func newXID() zova.PreparedXID {
+	var id zova.PreparedXID
+	for id == (zova.PreparedXID{}) {
+		rand.Read(id[:])
+	}
+	return id
+}
+
+// Validate changes against the exact predecessor as well as using the broker
+// CAS. A takeover can change authority only. A decision is never rewritten.
+func (t *txSite) transition(ctx context.Context, d txRecord) error {
+	mine := d.Coordinator == t.r.cfg.NodeID && d.Session == t.session
+	if d.revision == 0 {
+		if !mine || d.Complete || d.Decision != "" {
+			return errTxInvariant
+		}
+		for _, p := range d.Parts {
+			if p.Rejected || p.Resolved || p.PrepareToken != "" || p.ResolutionToken != "" || p.Database != "" || p.History != "" {
+				return errTxInvariant
+			}
+		}
+		return nil
+	}
+	old, err := t.read(ctx, d.key())
+	if err != nil {
+		return err
+	}
+	if old.revision != d.revision {
+		return errTxConflict
+	}
+	if old.Complete || len(old.Parts) != len(d.Parts) {
+		return errTxInvariant
+	}
+	if old.Session != d.Session || old.Coordinator != d.Coordinator {
+		old.Coordinator, old.Session = d.Coordinator, d.Session
+		if !mine || !reflect.DeepEqual(old, d) {
+			return errTxConflict
+		}
+		return nil
+	}
+	if old.Decision != d.Decision {
+		if old.Decision != "" || !mine || d.Complete || !reflect.DeepEqual(old.Parts, d.Parts) {
+			return errTxInvariant
+		}
+		return nil
+	}
+	if d.Complete {
+		if !mine || d.Decision == "" {
+			return errTxInvariant
+		}
+		for i := range old.Parts {
+			old.Parts[i].Mutations = nil
+		}
+		if !reflect.DeepEqual(old.Parts, d.Parts) {
+			return errTxInvariant
+		}
+		return nil
+	}
+	changes := 0
+	for i, a := range old.Parts {
+		b := d.Parts[i]
+		if reflect.DeepEqual(a, b) {
+			continue
+		}
+		changes++
+		if a.Placement.Owner != t.r.cfg.NodeID || a.Placement.OwnerIdentity != t.r.controller.identity || a.Resolved ||
+			!reflect.DeepEqual(a.Placement, b.Placement) || !reflect.DeepEqual(a.Mutations, b.Mutations) ||
+			a.Database != "" && (a.Database != b.Database || a.History != b.History) {
+			return errTxInvariant
+		}
+		if d.Decision == "" {
+			if a.Rejected || a.PrepareToken != "" || !b.Rejected && b.PrepareToken == "" {
+				return errTxInvariant
+			}
+		} else if !b.Resolved || b.Rejected != a.Rejected || a.PrepareToken != b.PrepareToken {
+			return errTxInvariant
+		}
+	}
+	if changes != 1 {
+		return errTxInvariant
+	}
+	return nil
+}

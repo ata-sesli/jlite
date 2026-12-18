@@ -113,6 +113,8 @@ func (c *controller) plan(cfg Config) (err error) {
 	}
 	if err = c.db.Exec(`CREATE TABLE IF NOT EXISTS cluster_identity (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),cluster TEXT NOT NULL,identity TEXT NOT NULL,created TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS transaction_work (
+ name TEXT PRIMARY KEY,value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS owner_fences (
  namespace TEXT PRIMARY KEY, intent TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS placements (

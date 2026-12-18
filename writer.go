@@ -35,6 +35,7 @@ func DefaultWriterOptions() WriterOptions {
 // Writer owns one namespace database, its admission queue and batch worker.
 // All transaction calls and local reads are serialized on this handle.
 type Writer struct {
+	txHeld       bool
 	managed      bool
 	mu           sync.Mutex
 	db           *zova.DB
@@ -141,6 +142,9 @@ func (w *Writer) admit(ctx context.Context, r WriteRequest) (*queuedWrite, error
 	}
 	if !w.managed && r.OwnershipEpoch != 0 && r.OwnershipEpoch != OwnershipEpoch {
 		return nil, ErrOwnershipEpoch
+	}
+	if w.txHeld {
+		return nil, errTxHeld
 	}
 	if w.draining {
 		return nil, ErrDraining
@@ -337,12 +341,16 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 	if initial == state.Sequence {
 		return nil
 	}
-	if state.Sequence > RequestWindow {
-		if err := executeSQL(w.db, "DELETE FROM jlite_requests WHERE sequence<=?", int64(state.Sequence-RequestWindow)); err != nil {
+	return w.advanceSequence(state.Sequence)
+}
+
+func (w *Writer) advanceSequence(sequence uint64) error {
+	if sequence > RequestWindow {
+		if err := executeSQL(w.db, "DELETE FROM jlite_requests WHERE sequence<=?", int64(sequence-RequestWindow)); err != nil {
 			return err
 		}
 	}
-	return executeSQL(w.db, "UPDATE jlite_state SET sequence=? WHERE singleton=1", int64(state.Sequence))
+	return executeSQL(w.db, "UPDATE jlite_state SET sequence=? WHERE singleton=1", int64(sequence))
 }
 
 // Get reads a record and its applied position in one SQL snapshot.

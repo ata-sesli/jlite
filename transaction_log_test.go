@@ -22,8 +22,12 @@ func txBrokers(t *testing.T) (NodeOptions, []*server.Server) {
 	return o, brokers
 }
 
+// Tests on these brokers step transactions by hand unless they call
+// txWorkerOn.
 func threeBrokers(t *testing.T) (NodeOptions, []*server.Server) {
 	t.Helper()
+	txWorkerOff = true
+	t.Cleanup(func() { txWorkerOff = false })
 	var brokers []*server.Server
 	var routes []*url.URL
 	var listeners []net.Listener

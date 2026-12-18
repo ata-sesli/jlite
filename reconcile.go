@@ -49,6 +49,10 @@ func (r *Runtime) startManaged() error {
 			return err
 		}
 	}
+	if !txWorkerOff && !r.qualifyTransfer {
+		r.retries.Add(1)
+		go r.runTransactions()
+	}
 	r.retries.Add(1)
 	go func() {
 		defer r.retries.Done()

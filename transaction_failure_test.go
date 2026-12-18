@@ -16,6 +16,8 @@ import (
 // No deferred Close runs in either child.
 func TestTransactionProcessRecovery(t *testing.T) {
 	if stage := os.Getenv("JLITE_TX_STAGE"); stage != "" {
+		// The child steps by hand; a worker would adopt and abort its work.
+		txWorkerOff = true
 		o := DefaultNodeOptions()
 		o.Broker.URL, o.Broker.Username, o.Broker.Password = os.Getenv("JLITE_TX_URL"), "test", "password"
 		site := txOpen(t, managedOpen(t, os.Getenv("JLITE_TX_DIR"), txConfig("owner"), o))

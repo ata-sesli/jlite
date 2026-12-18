@@ -117,6 +117,9 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		return err
 	}
 	mine := d.Coordinator == r.cfg.NodeID && d.Session == t.session
+	if t.adopt && !mine && !d.Complete && d.Coordinator == r.cfg.NodeID {
+		return t.adoptLocked(ctx, d)
+	}
 	all := true
 	rejected := false
 	for i := range d.Parts {
@@ -215,7 +218,13 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		if done {
 			continue
 		}
-		if err = replicatedProof(*p, status); err != nil {
+		err = replicatedProof(*p, status)
+		if errors.Is(err, errTxPending) {
+			if status, err = awaitConfirmed(ctx, n, *p, r.options.Broker.RequestTimeout); err == nil {
+				err = replicatedProof(*p, status)
+			}
+		}
+		if err != nil {
 			return err
 		}
 		_, err = t.append(ctx, d)

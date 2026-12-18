@@ -8,8 +8,9 @@ strategy is owner–standby. See the [implementation plan](IMPLEMENTATION_PLAN.m
 and replicate asynchronously to read-only standbys through JetStream.
 Writes default to local commit. Each namespace can require publication, standby
 receipt or standby application. Standby reads can lag unless given a token.
-Managed owners support cooperative retirement. Ownership transfer, promotion,
-failover and distributed transactions remain disabled.
+Managed owners support cooperative retirement. Ownership transfer, promotion
+and failover remain disabled. Distributed transactions under fixed ownership
+are experimental and not production-ready.
 
 Use a fresh data directory. The controller rejects older protocol versions,
 and the writer rejects incompatible namespace schemas. Keep existing data
@@ -485,11 +486,31 @@ Owner status includes `CopyLagBytes` and `RetainedBytes`.
 
 ## Phase 7 transaction qualification
 
-Only the in-package tests start the transaction worker. There is no public
-transaction API, command or runtime switch. Transactions start on fixed managed
-owners with a nonzero 128-bit transaction ID and one bounded mutation batch per
-namespace across 2–16 namespaces. A namespace admits one outstanding transaction.
+Transactions are experimental and not production-ready. They run under fixed
+ownership: every participant keeps its owner, and unplanned promotion stays
+disabled. `Runtime.ProvisionTransactions` creates the decision stream once per
+cluster. Managed runtimes then run a transaction worker that drives prepare,
+resolution and recovery.
+
+`Runtime.Transact` takes a caller-chosen ID of 32 lowercase hex characters and
+one bounded mutation batch per namespace across 2–16 namespaces. It returns
+once the decision is durable; participants apply it afterwards. Retrying the
+same ID resumes the transaction. Reusing it for different content fails with
+`ErrRequestConflict`. If the context ends before a decision, `Transact` records
+an abort unless a commit is already recorded. If the coordinator process
+restarts first, the transaction aborts, even when the caller retries.
+`TransactionStatus` reads the outcome, and `Complete` reports that every
+participant resolved it. A namespace admits one outstanding transaction.
 Readers can observe different namespaces at different stages of resolution.
+
+```sh
+jlite ctl provision-transactions
+jlite ctl transact request.json   # or - for stdin; a missing id is generated
+jlite ctl transaction 0123456789abcdef0123456789abcdef
+```
+
+The request is `{"id": "...", "writes": [{"namespace": "...", "mutations":
+[...]}]}`. Mutations use the `WriteRequest` format, so `value` is base64.
 
 The tests require three replicas for both the control stream and the dedicated
 JetStream decision stream `JLITEV3_DECISIONS`. The default development control
@@ -502,13 +523,20 @@ cursor and retry keys. Each retry reads the authoritative record again.
 
 A hold blocks ordinary writes, membership changes and public owner retirement.
 Prepare and resolution require the namespace acknowledgement
-policy and receipt by every pinned candidate on the same history. Once its
+policy and receipt by every pinned candidate on the same history. Each counted
+vote and resolution also needs confirmation on the owner's authority chain,
+even with no pinned candidate, so it lies within any later revocation's cut.
+Once its
 own resolution is recorded, a participant forgets the native outcome and
 releases its hold, without waiting for the other participants (C5).
 
 Before deciding, the coordinator checks each pinned placement. If a newer
 placement revision exists, for example after `RevokeOwner`, the
-transaction can never commit, so the coordinator decides abort.
+transaction can never commit, so the coordinator decides abort. Revocation
+aborts only while no decision exists. A recorded commit stays: healthy
+participants apply it, and the revoked participant keeps its hold offline. The
+transaction stays incomplete until that namespace has an owner again;
+atomicity takes priority over availability.
 
 The decision stream keeps only the latest revision of each transaction.
 Mutation payloads disappear once the completion record replaces them. That
@@ -558,8 +586,8 @@ individual publication block the handoff.
 The tests cover competing nominees, a partitioned successor, an abrupt exit
 after promotion, and simultaneous loss and restart of three broker processes.
 They do not establish multi-host durability, power-loss survival or fencing
-of an unreachable owner. Public transfer, distributed transactions and
-automatic failover remain disabled pending qualification and stable Zova 2.0.
+of an unreachable owner. Public transfer and automatic failover remain
+disabled pending qualification and stable Zova 2.0.
 
 ## Local guarantees
 

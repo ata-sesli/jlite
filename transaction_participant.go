@@ -1,9 +1,11 @@
 package jlite
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
@@ -81,6 +83,8 @@ func (w *Writer) prepareTx(id zova.PreparedXID, p *txPart) error {
 	default:
 		return errTxInvariant
 	}
+	// Wake the replication worker so it confirms the prepare.
+	w.signal()
 	p.PrepareToken, err = txToken(w.db, token, p.History)
 	return err
 }
@@ -192,6 +196,8 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status NodeStatus) error 
 
 // C2 and C5 require every pinned candidate, independent of the namespace's
 // ordinary acknowledgement threshold. Re-sample on retry without reapplying.
+// The token must also be authoritative, even with no pinned candidate, so a
+// counted vote is never past a later revocation's cut.
 func replicatedProof(p txPart, s NodeStatus) error {
 	token := p.PrepareToken
 	if p.Resolved {
@@ -210,7 +216,30 @@ func replicatedProof(p txPart, s NodeStatus) error {
 	if s.DatabaseID != p.Database || s.HistoryID != p.History {
 		return errTxInvariant
 	}
+	if s.Confirmed < pos.K {
+		return errTxPending
+	}
 	return s.confirmCandidates(p.Placement, pos)
+}
+
+// awaitConfirmed waits, as a write does, for the authority chain to confirm
+// the participant's token, then samples the status again. A failure leaves
+// the proof pending.
+func awaitConfirmed(ctx context.Context, n *Node, p txPart, timeout time.Duration) (NodeStatus, error) {
+	token := p.PrepareToken
+	if p.Resolved {
+		token = p.ResolutionToken
+	}
+	pos, err := decodeToken(token)
+	if err != nil {
+		return NodeStatus{}, errTxPending
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err = n.waitConfirmed(ctx, pos); err != nil {
+		return NodeStatus{}, errors.Join(errTxPending, err)
+	}
+	return n.Status()
 }
 
 func (s NodeStatus) confirmCandidates(a Placement, pos zova.ReplicationPosition) error {

@@ -43,26 +43,37 @@ item when its code and tests are on `main`.
 - [x] Revoke an unreachable owner's authority: a conditional confirmation chain
   on `jlite.v3.control.authority.<namespace>`, `RevokeOwner` and
   `revoke-owner`, leaving the namespace offline.
-- [ ] Effective storage fencing of an unreachable owner. Until it observes the
-  revocation, an isolated owner can still commit admitted work locally and
-  serve reads, including unconfirmed commits.
+- Storage fencing of an unreachable owner is not pursued. Until it observes
+  the revocation, an isolated owner can still commit admitted work locally and
+  serve reads, including unconfirmed commits. Phase 8 excludes that work from
+  successor history instead.
 
 ## Phase 7 — Distributed transactions
 
-- [ ] Public transaction API on `Runtime`, the CLI and the request format.
+- [x] Experimental public transaction API on `Runtime`, the CLI and the
+  request format, with a managed transaction worker. Not production-ready.
 - [x] Reclaim decisions after the owner acknowledges the resolution and every
   promotable standby has received it (condition C5).
 - [x] Decide abort when a prepared participant's grant is revoked before the
   decision.
-- [ ] Enable transactions once unreachable-owner fencing passes its gate.
-  The public API waits for the same gate.
+- [x] Separate the fixed-ownership transaction gate from the unplanned
+  failover gate.
+- [x] Count a vote or resolution only after authority confirmation, including
+  namespaces with no pinned standby.
+- [x] Revocation tests before prepare, after prepare, during decision
+  recording and after commit.
+- [ ] Production qualification: durability at each acknowledgement level, safe
+  promotable membership changes, decision storage on independent failure
+  domains and stable Zova 2.0.
 
 ## Phase 8 — Ownership transfer and failover
 
 - [ ] Public planned switchover through `Runtime` and the CLI.
 - [ ] Automatic failover: detect, choose, fence, promote and publish the grant.
-- [ ] Unplanned promotion: build the successor from the revoked `fence_token`
-  and prove that the stale owner's later commits cannot enter its history.
+- [ ] Unplanned promotion through authoritative history fencing: build the
+  successor from the revoked `fence_token` cut and prove that stale-owner
+  activity (local commits, envelopes, acknowledgements, votes) cannot
+  contaminate its authoritative state. Disabled until then.
 - [ ] Revoke a successor grant (`RevokeOwner` refuses one today).
 
 ## Phase 9 — Change tracking and subscriptions

@@ -58,6 +58,7 @@ type txSite struct {
 	r       *Runtime
 	session string
 	created string
+	adopt   bool // adopt this node's transactions from earlier processes
 }
 
 func decisionConfig(r *Runtime) jetstream.StreamConfig {

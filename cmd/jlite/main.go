@@ -48,11 +48,14 @@ type command struct {
 	Key            string `json:"key,omitempty"`
 	Value          string `json:"value,omitempty"`
 	MinSequence    uint64 `json:"min_sequence,omitempty"`
+	// Transaction is set by "transact"; TransactionID by "transaction".
+	Transaction   *jlite.TransactionRequest `json:"transaction,omitempty"`
+	TransactionID string                    `json:"transaction_id,omitempty"`
 }
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby":
+	case "fence-owner", "revoke-owner", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "transact":
 		return true
 	}
 	return false
@@ -64,6 +67,8 @@ type response struct {
 	Write     *jlite.WriteResult `json:"write,omitempty"`
 	Read      *jlite.ReadResult  `json:"read,omitempty"`
 	Status    *jlite.NodeStatus  `json:"status,omitempty"`
+	// Transaction is set by "transact" and "transaction", also with an error.
+	Transaction *jlite.TransactionResult `json:"transaction,omitempty"`
 	// Namespaces is set only by the "namespaces" operation.
 	Namespaces []jlite.NodeStatus `json:"namespaces,omitempty"`
 }
@@ -87,6 +92,37 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	}
 	if c.Operation == "namespaces" {
 		r.Namespaces = n.Statuses()
+		return r
+	}
+	// Transactions span namespaces and take no namespace argument.
+	switch c.Operation {
+	case "provision-transactions":
+		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		if err := n.ProvisionTransactions(wait); err != nil {
+			return response{Error: err.Error()}
+		}
+		return r
+	case "transact", "transaction":
+		var t jlite.TransactionResult
+		var err error
+		if c.Operation == "transact" {
+			if c.Transaction == nil {
+				return response{Error: "transaction required"}
+			}
+			// End before the socket deadline so an undecided transaction aborts.
+			wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+			defer cancel()
+			t, err = n.Transact(wait, *c.Transaction)
+		} else {
+			wait, cancel := context.WithTimeout(ctx, readWait)
+			defer cancel()
+			t, err = n.TransactionStatus(wait, c.TransactionID)
+		}
+		r.Transaction = &t
+		if err != nil {
+			r.Error = err.Error()
+		}
 		return r
 	}
 	// A node hosting one namespace needs no namespace argument.
@@ -205,7 +241,8 @@ func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
 			cancel := context.AfterFunc(ctx, func() { conn.Close() })
 			defer cancel()
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			decoder := json.NewDecoder(io.LimitReader(conn, int64(2*jlite.DefaultLimits().MaxRequestBytes+1)))
+			// A transaction carries up to 16 batches.
+			decoder := json.NewDecoder(io.LimitReader(conn, 2<<20+1))
 			decoder.DisallowUnknownFields()
 			var c command
 			err := decoder.Decode(&c)
@@ -227,6 +264,30 @@ func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
 			_ = json.NewEncoder(conn).Encode(reply)
 		}()
 	}
+}
+
+// readTransaction reads a TransactionRequest from a file, or "-" for stdin.
+// A missing ID is generated; the result reports it for retries.
+func readTransaction(path string) (jlite.TransactionRequest, error) {
+	var t jlite.TransactionRequest
+	in := os.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return t, err
+		}
+		defer f.Close()
+		in = f
+	}
+	decoder := json.NewDecoder(io.LimitReader(in, 2<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&t); err != nil {
+		return t, fmt.Errorf("invalid transaction JSON: %w", err)
+	}
+	if t.ID == "" {
+		t.ID = jlite.NewTransactionID()
+	}
+	return t, nil
 }
 
 func requestSocket(path string, c command) (response, error) {
@@ -294,7 +355,7 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id")
 		}
 		if *grant != 0 && a[0] != "get" && a[0] != "put" && a[0] != "delete" {
 			return errors.New("--ownership-epoch requires get, put or delete")
@@ -307,7 +368,15 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("--request-epoch requires put or delete")
 		}
 		switch {
-		case (a[0] == "namespaces" || a[0] == "drain") && len(a) == 1:
+		case (a[0] == "namespaces" || a[0] == "drain" || a[0] == "provision-transactions") && len(a) == 1:
+		case a[0] == "transact" && len(a) == 2:
+			t, err := readTransaction(a[1])
+			if err != nil {
+				return err
+			}
+			c.Transaction = &t
+		case a[0] == "transaction" && len(a) == 2:
+			c.TransactionID = a[1]
 		case (a[0] == "fence-owner" || a[0] == "revoke-owner") && len(a) == 2:
 			rev, err := strconv.ParseUint(a[1], 10, 64)
 			if err != nil || rev == 0 {

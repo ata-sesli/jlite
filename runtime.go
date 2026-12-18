@@ -26,6 +26,9 @@ type Runtime struct {
 	stop            chan struct{}
 	retries         sync.WaitGroup
 	controller      *controller
+	txMu            sync.Mutex // protects tx and txErr
+	tx              *txSite
+	txErr           error
 	closeOnce       sync.Once
 	closeErr        error
 	cfg             Config

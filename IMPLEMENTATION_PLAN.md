@@ -499,9 +499,9 @@ This is acknowledgement fencing, not storage fencing. An isolated owner can comm
 
 Use versioned JetStream coordination records with conditional updates for assignment changes. Bind each grant to the namespace, node identity, and epoch. Reject stale requests and acknowledgments. A revision check at request admission alone leaves a window for an old writer to commit after revocation.
 
-Before transferring authority, prove the previous writer can no longer commit, including through in-flight requests, an isolated process, or a restart. For planned transfer, drain and disable the old writer and verify it cannot reopen under a stale grant. For an unreachable owner, refuse promotion unless an independently enforceable fence has been verified. A timeout or a higher epoch alone is insufficient.
+Before transferring authority, prove the previous writer can no longer commit, including through in-flight requests, an isolated process, or a restart. For planned transfer, drain and disable the old writer and verify it cannot reopen under a stale grant. For an unreachable owner, refuse promotion unless the successor starts from an authoritative cut that excludes everything the stale owner can still commit (see Phase 8). A timeout or a higher epoch alone is insufficient.
 
-**Enablement gate** — Require effective fencing and the authoritative decision storage specified in phase 7 before enabling distributed transactions or automatic failover. Verify both under partition, restart, and competing-controller tests. Keep these features disabled if the chosen JetStream configuration or fencing mechanism cannot meet the requirements.
+**Enablement gates** — The two gates are separate. Distributed transactions under fixed ownership require acknowledgement fencing, authoritative confirmation of every counted vote and the authoritative decision storage specified in phase 7 (see the Phase 7 fixed-ownership gate). Unplanned promotion and automatic failover also require the Phase 8 successor cut. Verify each under partition, restart, and competing-controller tests. Keep a feature disabled if the chosen JetStream configuration or fencing mechanism cannot meet its requirements.
 
 **Completion criterion** — A cluster can add and remove namespace replicas through durable, recoverable assignment changes.
 
@@ -511,9 +511,27 @@ Support atomic commitment across independently owned Zova namespaces. Zova provi
 
 **Implementation update — 2026-12-18.** The [Phase 7 qualification harness](README.md#phase-7-transaction-qualification) exercises bounded mutation batches, conditional JetStream decisions, native prepared participants, replicated votes, explicit coordinator takeover, resolution, controller-backed recovery and local cleanup. The Go bindings and C ABI are pinned together at [ba825e6](https://github.com/ata-sesli/zova/commit/ba825e68288257c419f34fed6839ae94259a94f5). Tests cover process exits before and after the decision, competing decisions, quorum loss, stream replacement, and offline candidates during prepare and resolution.
 
-**Reclaim and revoked participants — 2026-12-18.** Each participant forgets its native outcome and releases its hold once its own resolution is recorded. That record already requires the owner's resolution and receipt by every pinned candidate (C5). The decision stream keeps one revision per transaction. Its completion record carries no mutations and stays as a tombstone against XID reuse. Before deciding, the coordinator aborts if any pinned placement has a newer revision, so a revoked participant no longer leaves the transaction undecided. `TestTransactionParticipantReclaim` and `TestAuthorityRevokePreparedParticipant` cover both. The public API and enabling transactions wait for effective storage fencing.
+**Reclaim and revoked participants — 2026-12-18.** Each participant forgets its native outcome and releases its hold once its own resolution is recorded. That record already requires the owner's resolution and receipt by every pinned candidate (C5). The decision stream keeps one revision per transaction. Its completion record carries no mutations and stays as a tombstone against XID reuse. Before deciding, the coordinator aborts if any pinned placement has a newer revision, so a revoked participant no longer leaves the transaction undecided. `TestTransactionParticipantReclaim` and `TestAuthorityRevokePreparedParticipant` cover both.
 
-These are experimental checks under fixed ownership. The checklist below tracks release qualification. Distributed transactions, promotion and automatic failover remain disabled pending effective fencing, promotion eligibility, durability, safe promotable membership changes and authoritative decision storage qualification. Revalidate all assumed APIs and guarantees against stable Zova 2.0.
+**Fixed-ownership gate and public API — 2026-12-18.** Distributed transactions now have their own gate, separate from unplanned failover. Under fixed ownership no participant's state is rebuilt on another node, so atomicity does not need storage fencing of a stale owner. It rests on three rules:
+
+1. A prepare vote or resolution counts only after the owner's authority chain confirms its commit position, including on namespaces with no pinned standby. No confirmation can follow a revocation, so every counted vote lies within the revoked `fence_token` cut.
+2. Revocation leads to abort only while no decision is recorded. The conditional decision append never rewrites a decision, so a durable commit stays immutable and recoverable.
+3. A revoked participant keeps its hold and native prepare offline. An unavailable participant blocks completion; atomicity is never traded for availability.
+
+| Test | Evidence |
+|---|---|
+| `TestFixedVoteNeedsConfirmation` | A prepare on a namespace with no pinned standby is not counted while its confirmation is held. The test fails without rule 1. |
+| `TestFixedRevokeBeforePrepare` | Abort with no votes; both holds released. |
+| `TestFixedRevokeAfterPrepare` | The counted vote lies within the cut. Abort; the healthy participant releases, the revoked one stays held. |
+| `TestFixedRevokeDuringDecision` | A commit recorded after the revocation stands across steps, restart and an attempted abort. The healthy participant commits. |
+| `TestFixedRevokeRacesDecision` | Concurrent revocation and decision. Either outcome; a commit counted only votes within the cut. |
+| `TestFixedRevokeAfterCommit` | The commit stands and the record stays incomplete while the revoked participant is held. |
+| `TestTransactionAPI` | Round trip, idempotent retry, conflicting ID reuse, abort at the deadline and recovery when the offline participant returns. |
+
+`Runtime.Transact`, `TransactionStatus`, `ProvisionTransactions`, the CLI commands and the managed transaction worker are experimental. The single-host tests above qualify them; they are not production-ready.
+
+The checklist below tracks release qualification. Production use of distributed transactions still waits for durability at each acknowledgement level, safe promotable membership changes, authoritative decision storage on independent failure domains and stable Zova 2.0. Promotion and automatic failover also wait for the Phase 8 successor cut. Revalidate all assumed APIs and guarantees against stable Zova 2.0.
 
 #### Authoritative decision storage
 
@@ -656,6 +674,16 @@ The process tests share one Fedora host. They leave multi-host durability, indep
 
 Automatic promotion requires proof that the previous owner is fenced, the target has the required durable state, outstanding prepared votes are preserved, acknowledged durability guarantees hold, and the new assignment is authoritative.
 
+**Approach — 2026-12-18.** Fence an unreachable owner through authoritative history and a safe successor cut, not by physically preventing every stale local write. The successor starts from the revoked `fence_token`, the last commit the authority chain confirmed. Anything the stale owner commits locally after that cut stays outside authoritative history. Prove each of the following before enabling unplanned promotion:
+
+- The successor's history ends exactly at the cut and forks a new history there.
+- Replication envelopes, acknowledgements, votes and resolutions from the stale lineage beyond the cut are rejected by history and epoch.
+- Every counted prepare vote and resolution lies within the cut. The Phase 7 fixed-ownership gate already enforces this.
+- No client received a confirmed result for work beyond the cut.
+- Tests show that stale-owner activity after revocation cannot contaminate the successor's authoritative state.
+
+Unplanned promotion stays disabled until these pass.
+
 Zova's planned promotion mechanism moves path overrides into node-local state so a prepared hold on the main member need not block promotion. See [#402](https://github.com/ata-sesli/zova/issues/402), [#406](https://github.com/ata-sesli/zova/issues/406), and [#416](https://github.com/ata-sesli/zova/issues/416).
 
 - [ ] Implement promotion eligibility checks and planned switchover.
@@ -664,7 +692,7 @@ Zova's planned promotion mechanism moves path overrides into node-local state so
 - [ ] Reconcile outstanding prepared transactions.
 - [ ] Rebootstrap followers against the new history.
 - [ ] Reject returning stale owners.
-- [ ] Introduce automatic failover only after the phase 6 fencing and phase 7 decision-store guarantees pass safety qualification.
+- [ ] Introduce automatic failover only after the successor-cut proofs above and the phase 7 decision-store guarantees pass safety qualification.
 
 **Completion criterion** — Ownership transfers safely with ordinary writes and outstanding distributed transactions.
 
@@ -908,7 +936,7 @@ These exclusions bound the first strategy and release plan. They do not restrict
 | Initial concurrency | One batching writer per written member, multi-writer CWAL across members, and read-only handles for reads |
 | Distributed commit | Two-phase commit using native prepared transactions |
 | Transaction decision storage | Dedicated replicated JetStream records with verified single-decision semantics and safe retention |
-| Failover | Planned transfer first. Require effective fencing and authoritative decision storage before automatic failover. |
+| Failover | Planned transfer first. Require authoritative history fencing with a safe successor cut, and authoritative decision storage, before unplanned promotion or automatic failover. Fixed-ownership transactions do not wait for failover. |
 | Change subscriptions | Native Zova change tracking |
 | Legacy compatibility | Clean protocol break |
 

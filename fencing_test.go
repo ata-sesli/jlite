@@ -205,7 +205,10 @@ func TestManagedPartitionAfterAdmission(t *testing.T) {
 		}
 	}
 	partition()
-	checkNative(t, <-done)
+	// Committed locally, but its confirmation cannot reach the broker.
+	if err = <-done; !errors.Is(err, ErrUnconfirmed) {
+		t.Fatalf("partitioned commit: %v", err)
+	}
 	req.RequestID = "partitioned"
 	if _, err = r.Write(ctx, req); err == nil {
 		t.Fatal("new request used cached authority")
@@ -261,7 +264,8 @@ func TestManagedCompetingControllers(t *testing.T) {
 	}
 	actual, err := r.Placement(ctx, ns)
 	checkNative(t, err)
-	if actual.Revision != p.Revision+1 || actual.OwnershipEpoch != p.OwnershipEpoch {
+	// Authority records share the control stream, so revisions are not dense.
+	if actual.Revision <= p.Revision || actual.OwnershipEpoch != p.OwnershipEpoch {
 		t.Fatal(actual)
 	}
 	checkNative(t, r.RetryOpen(ns))

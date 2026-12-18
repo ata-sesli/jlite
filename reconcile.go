@@ -184,7 +184,9 @@ func (r *Runtime) applyPlacement(p Placement) error {
 		if e != nil {
 			return e
 		}
-		if h.Key != "" {
+		// A revoked holder goes offline with its hold and native prepare
+		// intact. Nothing here deletes them.
+		if h.Key != "" && p.Revoked == 0 {
 			// Only retire the exact holder named by a durable handoff.
 			if !r.qualifyTransfer || p.FenceToken == "" || p.Owner != r.cfg.NodeID || p.Prepared == nil ||
 				p.Prepared.Key != h.Key || p.Prepared.Revision != h.Revision || h.Revision != rev {
@@ -197,7 +199,7 @@ func (r *Runtime) applyPlacement(p Placement) error {
 		}
 	}
 	host := p.hosts(r.cfg.NodeID)
-	if p.FenceToken != "" {
+	if p.fenced() {
 		if rev == p.Revision && state == "removed" {
 			if _, e := r.node(name); !host || errors.Is(e, ErrOwnerFenced) {
 				return nil
@@ -261,7 +263,7 @@ func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) 
 	if err != nil {
 		return nil, err
 	}
-	if p.FenceToken != "" {
+	if p.fenced() {
 		return nil, ErrOwnerFenced
 	}
 	if !p.hosts(r.cfg.NodeID) {

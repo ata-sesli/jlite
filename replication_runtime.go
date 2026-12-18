@@ -64,6 +64,9 @@ type replicationLink struct {
 	js                      jetstream.JetStream
 	cancel                  context.CancelFunc
 	done, changed           chan struct{}
+	// auth is the owner's authority chain in managed mode. Nothing is
+	// published past its confirmed cut.
+	auth *authority
 }
 
 func (l *replicationLink) close() (err error) {
@@ -197,7 +200,11 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 	defer cancel()
 	if a.Owner == r.cfg.NodeID {
 		n.status.Role = "owner"
-		if found {
+		if r.cluster != nil {
+			l.auth = &authority{r: r, grant: authorityGrant{namespace: a.Namespace, owner: r.cfg.NodeID, identity: r.controller.identity, epoch: p.OwnershipEpoch}}
+			err = l.auth.attach(ctx)
+		}
+		if found && err == nil {
 			_, err = os.Stat(path)
 		}
 		if err == nil {
@@ -214,6 +221,9 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 		}
 		n.status.Published = l.number
 		n.status.SkippedThrough = l.binding.SkippedThrough
+		if l.auth != nil {
+			n.status.Confirmed = l.auth.through.K
+		}
 	} else {
 		err = l.openStandby(ctx, path, found)
 		if err == nil {
@@ -322,6 +332,12 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 		}
 		keep = true
 	}
+	if l.auth != nil {
+		l.auth.history = l.base.history
+		if l.auth.through.HistoryID != l.auth.history {
+			l.auth.through = zova.ReplicationPosition{}
+		}
+	}
 	if err = l.loadRefresh(); err != nil {
 		return err
 	}
@@ -343,6 +359,12 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 	if l.pending != "" {
 		tmp := filepath.Join(filepath.Dir(path), l.pending)
 		export := filepath.Join(tmp, "data")
+		if l.auth != nil {
+			// An export ships state. Confirm its cut before it leaves.
+			if err = l.auth.confirm(ctx, w, l.binding.Cut); err != nil {
+				return err
+			}
+		}
 		if err = l.ctl.bindPublication(ctx, l.js, l.base); err != nil {
 			return err
 		}
@@ -597,12 +619,21 @@ func (n *Node) replicate(ctx context.Context) {
 		step, cancel := context.WithTimeout(ctx, timeout)
 		var err error
 		var more bool
+		// Captured before publishing so a commit during the pass wakes the
+		// next one. Confirmation then follows the commit without polling.
+		var wake <-chan struct{}
+		if n.writer != nil {
+			wake = n.writer.changes()
+		}
 		if l.nc == nil || !l.nc.IsConnected() {
 			err = l.connect()
 		}
 		if err == nil {
 			if n.writer != nil {
-				more, err = n.maintainSource(step)
+				err = n.confirmLocal(step)
+				if err == nil {
+					more, err = n.maintainSource(step)
+				}
 				if err == nil {
 					// Publication does not depend on a responding standby.
 					if l.policy.Write == "published" {
@@ -635,9 +666,13 @@ func (n *Node) replicate(ctx context.Context) {
 		if err != nil {
 			delay = time.Second
 		}
+		if err != nil {
+			wake = nil
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
 		case <-time.After(delay):
 		}
 	}
@@ -677,6 +712,13 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 	w.mu.Unlock()
 	if err != nil || pos.K < id.number {
 		return false, err
+	}
+	if l.auth != nil {
+		err = l.auth.confirm(ctx, w, id.number)
+		n.noteAuthority()
+		if err != nil {
+			return false, err
+		}
 	}
 	if err = l.ctl.publishEnvelope(ctx, l.js, id, data, envelopeLimit); err != nil {
 		return false, err

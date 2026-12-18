@@ -124,7 +124,7 @@ func (t *txSite) validate(d txRecord) error {
 	seen := map[string]bool{}
 	for _, p := range d.Parts {
 		a := p.Placement
-		if seen[a.Namespace] || a.Revision == 0 || a.FenceToken != "" || a.Successor != "" || a.Prepared != nil || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
+		if seen[a.Namespace] || a.Revision == 0 || a.fenced() || a.Successor != "" || a.Prepared != nil || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
 			t.r.checkAssignment(a.Assignment) != nil || a.validateCandidates() != nil {
 			return errTxInvariant
 		}

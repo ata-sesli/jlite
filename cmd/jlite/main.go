@@ -52,7 +52,7 @@ type command struct {
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby":
+	case "fence-owner", "revoke-owner", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby":
 		return true
 	}
 	return false
@@ -98,13 +98,15 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	}
 	var err error
 	switch c.Operation {
-	case "placement", "fence-owner", "nominate-standby", "withdraw-standby", "add-standby", "remove-standby":
+	case "placement", "fence-owner", "revoke-owner", "nominate-standby", "withdraw-standby", "add-standby", "remove-standby":
 		var p jlite.Placement
 		switch c.Operation {
 		case "placement":
 			p, err = n.Placement(ctx, c.Namespace)
 		case "fence-owner":
 			p, err = n.FenceOwner(ctx, c.Namespace, c.Revision)
+		case "revoke-owner":
+			p, err = n.RevokeOwner(ctx, c.Namespace, c.Revision)
 		case "nominate-standby":
 			p, err = n.NominateStandby(ctx, c.Namespace, c.Standby, c.Revision)
 		case "withdraw-standby":
@@ -292,7 +294,7 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key")
 		}
 		if *grant != 0 && a[0] != "get" && a[0] != "put" && a[0] != "delete" {
 			return errors.New("--ownership-epoch requires get, put or delete")
@@ -306,7 +308,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		switch {
 		case (a[0] == "namespaces" || a[0] == "drain") && len(a) == 1:
-		case a[0] == "fence-owner" && len(a) == 2:
+		case (a[0] == "fence-owner" || a[0] == "revoke-owner") && len(a) == 2:
 			rev, err := strconv.ParseUint(a[1], 10, 64)
 			if err != nil || rev == 0 {
 				return errors.New("invalid assignment revision")

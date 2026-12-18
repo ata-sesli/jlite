@@ -463,11 +463,28 @@ stateDiagram-v2
 | Epoch binding | `TestManagedOwnershipEpoch` exercises a non-default epoch, stale requests and a stale grant. Frame and acknowledgement tests check foreign epochs. |
 | Drain and planned retirement | `TestManagedDrain` waits for queued work across namespaces. `TestManagedPlannedFence` checks drain and revision preconditions and restart protection. |
 | Candidate membership | `TestManagedCandidateMembership` requires a recorded applied cut and explicit withdrawal. Promotion eligibility and changes with outstanding votes or resolutions remain unqualified. |
-| Owner isolation | `TestManagedPartitionAfterAdmission` isolates only the owner. Admitted work can still commit. The peer cannot declare the owner fenced. |
+| Owner isolation | `TestManagedPartitionAfterAdmission` isolates only the owner. Admitted work still commits locally but returns `ErrUnconfirmed`. A cooperative fence from the peer is refused. |
 | Competing updates | `TestManagedCompetingControllers` races two connections using the same grant and revision. Only one conflicting change succeeds. |
 | Interrupted revocation | `TestManagedInterruptedFence` exits after local journaling, recovers the conditional update and rejects a replayed grant at a newer revision. |
 
 These checks cover a cooperative process and a single development broker. They leave unreachable-owner fencing, production durability, promotion eligibility, safe promotable membership changes and authoritative transaction decisions open. Ownership transfer, automatic failover and distributed transactions remain disabled. Revalidate against stable Zova 2.0.
+
+**Promotable membership and authority revocation — 2026-12-18.** `TestPromotableSetFrozenDuringTransaction` shows that every standby change waits while a vote or resolution is open, and that a participant whose placement changed before it prepared votes no (C2, C3).
+
+The [authority chain](README.md#authority-confirmation-and-revocation) adds revocation of an unreachable owner. The owner appends a conditional confirmation to `jlite.v3.control.authority.<namespace>` before it acknowledges a write or publishes an envelope. Each record binds the owner, its registration identity, the ownership epoch, the native commit token and the request sequence. `RevokeOwner` appends a terminal record to the same subject, then publishes the revoked placement with the last confirmed cut and the next epoch. A write result separates the local commit, its confirmation and the policy acknowledgement. Unconfirmed commits are never published.
+
+| Development check | Evidence |
+|---|---|
+| Revocation timing | `TestAuthorityRevokeBeforeCommit`, `TestAuthorityRevokeBeforeConfirmation` and `TestAuthorityRevokeAfterConfirmation` revoke before the local commit, between the commit and its confirmation, and after a stored confirmation whose reply was lost. |
+| Concurrent writes | `TestAuthorityRevocationDuringTraffic` revokes under eight writers. Every success is within the revoked cut, and nothing past it is published. |
+| Lost replies and stale views | `TestAuthorityLostReplyOutsideDedup` finds a stored record after deduplication. `TestAuthorityStaleHead` appends from stale heads and a foreign lineage. |
+| Partition and leader loss | `TestAuthorityPartitionedOwner` revokes an isolated owner. `TestAuthorityControlLeaderLoss` kills the control stream leader of three brokers. |
+| Restart and takeover races | `TestAuthorityConfirmsAcrossRestart` and `TestAuthorityInterruptedRevocation` reopen owners and complete an interrupted revocation from two concurrent nodes. |
+| Prepared transactions | `TestAuthorityRevokePreparedParticipant` keeps both holds and leaves the decision open. The coordinator cannot commit. It does not abort either. The revoked holder reopens with the namespace offline and its hold and native prepare intact. |
+
+`TestAuthorityCostDiagnostic` (opt-in through `JLITE_AUTHORITY_DIAGNOSTIC_OUTPUT`) compares 1,024 writes against `ab45f81` on one Fedora host with a single local broker using `SyncAlways`. It covers 1 or 32 mutations per request and 1, 8 or 64 callers, with six samples per case. Median throughput moved between −10% and +15%, in both directions and within run-to-run variation on a shared host. A single conditional append measured 0.1–0.7 ms. The measurement does not cover a networked or three-replica control stream, where each confirmed batch adds a broker round trip and its replication.
+
+This is acknowledgement fencing, not storage fencing. An isolated owner can commit admitted work locally and serve reads until it observes the revocation. A successor grant cannot be revoked. Unplanned promotion stays disabled until Phase 8 builds a successor from the revoked cut and shows that stale-owner commits cannot enter its history.
 
 - [ ] Register stable node identities.
 - [ ] Store versioned namespace assignments and reconcile them with local state.

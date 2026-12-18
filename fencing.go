@@ -25,6 +25,16 @@ func (p Placement) validEpoch(initial uint64) bool {
 	if initial == 0 || initial >= maxSequence {
 		return false
 	}
+	if p.Revoked != 0 {
+		if p.Successor != "" || p.Prepared != nil || p.OwnershipEpoch != initial+1 {
+			return false
+		}
+		if p.FenceToken == "" {
+			return true
+		}
+		_, err := decodeToken(p.FenceToken)
+		return err == nil
+	}
 	if p.FenceToken == "" {
 		return p.Successor == "" && p.OwnershipEpoch == initial
 	}
@@ -81,7 +91,7 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if p.grant != nil {
 		return p, ErrOwnerFenced
 	}
-	if p.FenceToken != "" {
+	if p.fenced() {
 		return p, ErrOwnerFenced
 	}
 	if expected != p.Revision {
@@ -179,7 +189,7 @@ func (c *controller) fence(name string) (p Placement, err error) {
 		return p, err
 	}
 	data, ok, err := s.ColumnText(0)
-	if err != nil || !ok || json.Unmarshal([]byte(data), &p) != nil || p.Namespace != name || p.FenceToken == "" || p.Revision == 0 {
+	if err != nil || !ok || json.Unmarshal([]byte(data), &p) != nil || p.Namespace != name || !p.fenced() || p.Revision == 0 {
 		return Placement{}, errors.Join(ErrIdentityMismatch, err)
 	}
 	return p, nil
@@ -192,18 +202,28 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Plac
 	if err != nil {
 		return err
 	}
-	if intent.FenceToken != "" {
-		if p.FenceToken == "" {
+	if intent.fenced() {
+		if !p.fenced() {
 			previous := intent
 			previous.FenceToken = ""
 			previous.Successor = ""
 			previous.Prepared = nil
+			previous.Revoked = 0
 			previous.OwnershipEpoch--
 			if p.Owner != r.cfg.NodeID || !reflect.DeepEqual(previous, p) {
 				return ErrOwnerFenced
 			}
 			if err = r.detach(p.Namespace); err != nil {
 				return err
+			}
+			// End the chain at the drained cut before publishing the fence.
+			// A revocation that won the race keeps its own, earlier cut.
+			_, end, e := r.revoke(ctx, authorityGrant{namespace: p.Namespace, owner: p.Owner, identity: p.OwnerIdentity, epoch: p.OwnershipEpoch})
+			if e != nil {
+				return e
+			}
+			if !sameCut(end.Token, intent.FenceToken) {
+				return ErrOwnerFenced
 			}
 			p, err = r.storePlacement(ctx, s, intent)
 			if err != nil {
@@ -214,7 +234,7 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Plac
 		if !reflect.DeepEqual(intent, p) {
 			return ErrOwnerFenced
 		}
-	} else if p.FenceToken != "" {
+	} else if p.fenced() {
 		if err = r.controller.recordFence(p); err != nil {
 			return err
 		}

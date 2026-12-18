@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strconv"
-	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
@@ -147,12 +146,6 @@ func (n *Node) waitDurability(ctx context.Context, p NamespacePolicy, token stri
 	if err != nil {
 		return err
 	}
-	timeout := time.Duration(p.TimeoutMS) * time.Millisecond
-	if timeout == 0 {
-		timeout = 3 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	for {
 		n.mu.Lock()
 		ok, err := n.status.confirmed(p, pos)

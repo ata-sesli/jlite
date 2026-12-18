@@ -38,22 +38,32 @@ item when its code and tests are on `main`.
 
 ## Phase 6 — Cluster control plane
 
-- [ ] Block or reconcile changes to the promotable standby set while prepare
+- [x] Block or reconcile changes to the promotable standby set while prepare
   votes or resolutions are open (conditions C2 and C3).
-- [ ] Design and implement fencing of an unreachable owner, with proof that it
-  cannot commit (for example a renewed lease or broker-enforced revocation).
+- [x] Revoke an unreachable owner's authority: a conditional confirmation chain
+  on `jlite.v3.control.authority.<namespace>`, `RevokeOwner` and
+  `revoke-owner`, leaving the namespace offline.
+- [ ] Effective storage fencing of an unreachable owner. Until it observes the
+  revocation, an isolated owner can still commit admitted work locally and
+  serve reads, including unconfirmed commits.
 
 ## Phase 7 — Distributed transactions
 
 - [ ] Public transaction API on `Runtime`, the CLI and the request format.
 - [ ] Reclaim decisions after the owner acknowledges the resolution and every
   promotable standby has received it (condition C5).
+- [ ] Decide abort when a prepared participant's grant is revoked before the
+  decision. Today the coordinator cannot commit and never aborts, so the
+  transaction stays undecided and every participant stays held.
 - [ ] Enable transactions once unreachable-owner fencing passes its gate.
 
 ## Phase 8 — Ownership transfer and failover
 
 - [ ] Public planned switchover through `Runtime` and the CLI.
 - [ ] Automatic failover: detect, choose, fence, promote and publish the grant.
+- [ ] Unplanned promotion: build the successor from the revoked `fence_token`
+  and prove that the stale owner's later commits cannot enter its history.
+- [ ] Revoke a successor grant (`RevokeOwner` refuses one today).
 
 ## Phase 9 — Change tracking and subscriptions
 

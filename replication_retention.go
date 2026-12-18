@@ -201,6 +201,14 @@ func (l *replicationLink) beginRefresh(ctx context.Context, reset bool) error {
 func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 	work := l.refresh
 	next := work.Next
+	if l.auth != nil {
+		// The export ships state through its cut. Confirm it first.
+		err := l.auth.confirm(ctx, n.writer, next.Cut)
+		n.noteAuthority()
+		if err != nil {
+			return err
+		}
+	}
 	id := l.base
 	id.number = next.Cut
 	var stream jetstream.Stream

@@ -50,10 +50,14 @@ type NodeStatus struct {
 	CopyLagBytes       uint64
 	HistoryID          string
 	Published          uint64
-	Received           uint64
-	Applied            uint64
-	LastError          string
-	Blocked            string
+	// Confirmed is the last local commit the owner made authoritative.
+	Confirmed uint64 `json:",omitempty"`
+	// Revoked reports that this owner can no longer confirm commits.
+	Revoked   bool `json:",omitempty"`
+	Received  uint64
+	Applied   uint64
+	LastError string
+	Blocked   string
 }
 
 // Node hosts a local namespace. Replicated nodes are opened by Runtime.
@@ -65,6 +69,7 @@ type Node struct {
 	status    NodeStatus
 	closeOnce sync.Once
 	closeErr  error
+	authEnd   error
 }
 
 func OpenNode(path, namespace string, cfg Config, o NodeOptions) (*Node, error) {
@@ -92,6 +97,9 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 	if r.OwnershipEpoch != 0 && r.OwnershipEpoch != n.epoch {
 		return WriteResult{}, ErrOwnershipEpoch
 	}
+	if n.revoked() {
+		return WriteResult{}, ErrOwnerRevoked
+	}
 	result, err := n.writer.Write(ctx, r)
 	if errors.Is(err, ErrWriterClosed) {
 		return WriteResult{}, ErrNodeClosed
@@ -99,7 +107,26 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 	if err != nil || n.link == nil {
 		return result, err
 	}
+	// Three separate facts: the local commit above, its authoritative
+	// confirmation, and the policy's durability acknowledgement. One
+	// deadline covers the last two.
 	p := n.link.policy
+	timeout := time.Duration(p.TimeoutMS) * time.Millisecond
+	if timeout == 0 {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if n.link.auth != nil {
+		pos, err := decodeToken(result.CommitToken)
+		if err != nil {
+			return result, err
+		}
+		if err = n.waitConfirmed(ctx, pos); err != nil {
+			return result, err
+		}
+		result.Confirmed = true
+	}
 	if p.Write != "local" {
 		if err = n.waitDurability(ctx, p, result.CommitToken); err != nil {
 			return result, err
@@ -109,9 +136,20 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 	return result, nil
 }
 
+// revoked reports an owner that can no longer confirm. It may hold local
+// commits that are not authoritative, so it serves nothing.
+func (n *Node) revoked() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.writer != nil && n.status.Revoked
+}
+
 func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 	if r.OwnershipEpoch != 0 && r.OwnershipEpoch != n.epoch {
 		return ReadResult{}, ErrOwnershipEpoch
+	}
+	if n.revoked() {
+		return ReadResult{}, ErrOwnerRevoked
 	}
 	var result ReadResult
 	var err error

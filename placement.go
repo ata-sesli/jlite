@@ -22,14 +22,18 @@ var (
 // Its initial epoch is the immutable registration sequence in this stream.
 type Placement struct {
 	Assignment
-	grant          *successorGrant
-	Candidates     []PromotionCandidate `json:"candidates,omitempty"`
-	FenceToken     string               `json:"fence_token,omitempty"`
-	Successor      string               `json:"successor,omitempty"`
-	Prepared       *preparedTransfer    `json:"prepared,omitempty"`
-	Revision       uint64               `json:"revision,omitempty"`
-	OwnerIdentity  string               `json:"owner_identity"`
-	OwnershipEpoch uint64               `json:"ownership_epoch"`
+	grant      *successorGrant
+	Candidates []PromotionCandidate `json:"candidates,omitempty"`
+	FenceToken string               `json:"fence_token,omitempty"`
+	Successor  string               `json:"successor,omitempty"`
+	Prepared   *preparedTransfer    `json:"prepared,omitempty"`
+	Revision   uint64               `json:"revision,omitempty"`
+	// Revoked is the authority record that ended the owner's grant
+	// without its cooperation. FenceToken is then the confirmed cut, and is
+	// empty when nothing was confirmed.
+	Revoked        uint64 `json:"revoked,omitempty"`
+	OwnerIdentity  string `json:"owner_identity"`
+	OwnershipEpoch uint64 `json:"ownership_epoch"`
 }
 
 func (r *Runtime) checkAssignment(a Assignment) error {
@@ -44,6 +48,9 @@ func (r *Runtime) checkAssignment(a Assignment) error {
 	c.Namespaces = []Assignment{a}
 	return c.Validate()
 }
+
+// fenced reports a terminal placement: a cooperative fence or a revocation.
+func (p Placement) fenced() bool { return p.FenceToken != "" || p.Revoked != 0 }
 
 func placementSubject(name string) string { return controlPrefix + "assignment." + name }
 
@@ -68,7 +75,7 @@ func (r *Runtime) fetchPlacement(ctx context.Context, s jetstream.Stream, name s
 	if err != nil {
 		return Placement{}, errors.Join(ErrOwnershipEpoch, err)
 	}
-	if owner.Subject != registration || !validID(p.OwnerIdentity) || p.OwnerIdentity != string(owner.Data) || !p.validEpoch(owner.Sequence) || owner.Sequence >= msg.Sequence || p.Owner == r.cfg.NodeID && p.OwnerIdentity != r.controller.identity {
+	if owner.Subject != registration || !validID(p.OwnerIdentity) || p.OwnerIdentity != string(owner.Data) || !p.validEpoch(owner.Sequence) || owner.Sequence >= msg.Sequence || p.Revoked >= msg.Sequence || p.Owner == r.cfg.NodeID && p.OwnerIdentity != r.controller.identity {
 		return Placement{}, ErrOwnershipEpoch
 	}
 	p.Revision = msg.Sequence
@@ -173,7 +180,7 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if err != nil {
 		return Placement{}, err
 	}
-	if current.FenceToken != "" {
+	if current.fenced() {
 		return current, ErrOwnerFenced
 	}
 	if expected != current.Revision {

@@ -56,7 +56,7 @@ var wireErrors = []struct {
 	{"durability_timeout", ErrDurabilityTimeout}, {"publication_gap", ErrPublicationGap},
 	{"sequence_exhausted", ErrSequenceExhausted}, {"writer_failed", ErrWriterFailed}, {"admission_full", ErrAdmissionFull},
 	{"identity_mismatch", ErrIdentityMismatch}, {"unsupported_version", ErrUnsupportedVersion},
-	{"owner_unreachable", ErrOwnerUnreachable}, {"replication_unavailable", ErrReplicationUnavailable},
+	{"owner_unreachable", ErrOwnerUnreachable}, {"owner_revoked", ErrOwnerRevoked}, {"unconfirmed", ErrUnconfirmed}, {"replication_unavailable", ErrReplicationUnavailable},
 	{"deadline_exceeded", context.DeadlineExceeded}, {"canceled", context.Canceled},
 }
 
@@ -116,7 +116,7 @@ func (r *Runtime) currentOwner(ctx context.Context, namespace string) (string, u
 	if err != nil {
 		return "", 0, err
 	}
-	if p.FenceToken != "" {
+	if p.fenced() {
 		return "", 0, ErrOwnerFenced
 	}
 	return p.Owner, p.OwnershipEpoch, nil

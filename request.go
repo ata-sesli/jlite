@@ -145,8 +145,11 @@ func (r WriteRequest) normalized() WriteRequest {
 type WriteResult struct {
 	CommitToken  string `json:",omitempty"`
 	Acknowledged string
-	Namespace    string
-	Sequence     uint64
+	// Confirmed reports a managed owner's authoritative confirmation of the
+	// local commit. Acknowledged reports the policy's durability level.
+	Confirmed bool `json:",omitempty"`
+	Namespace string
+	Sequence  uint64
 }
 
 // StoredWrite is the durable retry metadata committed with a write's data.

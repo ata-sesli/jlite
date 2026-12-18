@@ -235,11 +235,13 @@ is no automatic migration. Static replication keeps its original epoch.
 | `withdraw-standby b REV` | Remove the nomination while keeping the standby assigned. Required before removing a candidate. |
 | `drain` | Stop new writes on the whole local runtime and wait for accepted work, including pending batches and durability waits. |
 | `fence-owner REV` | Permanently revoke the drained local owner's grant for this namespace. **This leaves the namespace offline.** |
+| `revoke-owner REV` | Revoke the owner's grant from any managed node, without the owner's cooperation. **This leaves the namespace offline.** See [authority confirmation](#authority-confirmation-and-revocation). |
 
 Use `ctl --socket .local/a.sock --namespace project:alpha` before each
 namespace command. Replace `REV` with the current `placement.revision`.
 Run `ctl --socket .local/a.sock drain` without a namespace. Go callers use
-`Runtime.NominateStandby`, `WithdrawStandby`, `Drain` and `FenceOwner`.
+`Runtime.NominateStandby`, `WithdrawStandby`, `Drain`, `FenceOwner` and
+`RevokeOwner`.
 
 The `candidates` list records each nominated registration and its sampled
 `applied_token`. This evidence can become stale on the very next write.
@@ -259,11 +261,61 @@ command returns an error. Recovery can retry only against the original
 grant and revision. Inspect `placement` for the resulting `fence_token`.
 There is no unfence, transfer or promotion command.
 
-An isolated owner can finish a previously admitted write. Only a reachable,
-cooperating owner can run this procedure. Neither a timeout nor a higher
-epoch proves that a remote writer has stopped. Protect the original
-controller directory and its lock. Copies, rollback of durable storage and
-programs that bypass JLite are outside this experiment.
+Only a reachable, cooperating owner can run this procedure. It also ends
+the owner's authority chain at the drained cut. An isolated owner can still
+commit a previously admitted write locally, but it cannot confirm it. Neither
+a timeout nor a higher epoch proves that a remote writer has stopped. Protect
+the original controller directory and its lock. Copies, rollback of durable
+storage and programs that bypass JLite are outside this experiment.
+
+### Authority confirmation and revocation
+
+A managed owner confirms its local commits before it acknowledges a write or
+publishes an envelope. Each confirmation is a record on
+`jlite.v3.control.authority.<namespace>` in the control stream. It names the
+owner, its registration identity, the ownership epoch, the native commit token
+and the request sequence. The stream stores it only if the subject's last
+record is still the one the owner built on, so the subject holds one chain.
+Concurrent batches share a confirmation. A record whose reply was lost is
+resent unchanged and is found again by its message ID or as the chain head.
+
+A write result reports three separate facts:
+
+| Fact | Evidence |
+|---|---|
+| Local commit | Nonzero `Sequence` and `CommitToken` |
+| Authoritative confirmation | `Confirmed` is true |
+| Durability acknowledgement | `Acknowledged` names the namespace policy that was met |
+
+The policy wait starts after confirmation, and both share one timeout
+(default 3 seconds). `ErrUnconfirmed` means the commit is local and its
+confirmation outcome is unknown, for example when the owner cannot reach the
+broker. Retry the same request. `ErrOwnerRevoked` means the grant was revoked
+before this commit was confirmed. That commit stays in the owner's database
+but is never published or acknowledged. A revoked owner refuses every later
+write, including retries of confirmed requests. A commit token at or below
+the placement's `fence_token` was confirmed.
+Owner status reports `Confirmed`, the last confirmed native position, and
+`Revoked`.
+
+`revoke-owner REV` (Go: `Runtime.RevokeOwner`) works from any managed node,
+including while the owner is unreachable. It appends a terminal revoke record
+to the chain. It then updates the placement with `revoked`, the last
+confirmed cut as `fence_token` (empty if nothing was confirmed) and the next
+ownership epoch. A repeated or concurrent call returns the same placement.
+An owner that reads its revoke record refuses writes and reads for the
+namespace and does not reopen it. A revoked owner holding a prepared
+transaction keeps the hold and the native prepare. Nothing resolves them
+until a successor exists, and the coordinator cannot commit that
+transaction.
+
+**Revocation is acknowledgement fencing, not storage fencing.** Once
+`RevokeOwner` returns, the old owner can no longer obtain a confirmation, so
+no later write succeeds. An isolated owner can still commit admitted work
+locally until it observes the revocation. It does not fence reads per
+request either: until then, it can serve its local snapshot, including
+unconfirmed commits. No standby becomes promotable, there is no unrevoke, and
+a successor grant from a planned switchover cannot be revoked.
 
 ### Consistency and acknowledgement policies
 
@@ -281,6 +333,9 @@ one runtime and controller.
   ]
 }
 ```
+
+In managed mode, every policy first waits for
+[authority confirmation](#authority-confirmation-and-revocation).
 
 | Write policy | When JLite returns success |
 |---|---|
@@ -381,7 +436,10 @@ a forwarded request has the same authority as a client request on the owner.
 
 Managed nodes also need info and message get for `JLITEV3_CONTROL` and
 publish access to their own `jlite.v3.control.node.<node>`. Only the fixed
-owner of a namespace may publish `jlite.v3.control.assignment.<namespace>`.
+owner of a namespace and the nodes trusted to revoke it may publish
+`jlite.v3.control.assignment.<namespace>` and
+`jlite.v3.control.authority.<namespace>`. The stream orders records on these
+subjects but does not authenticate their contents.
 Let a trusted initial node create the control stream. Deny ordinary nodes
 permission to delete, purge or reconfigure it. The stream keeps the latest
 record per subject on disk. Registration identifies a node across restarts
@@ -509,7 +567,8 @@ automatic failover remain disabled pending qualification and stable Zova 2.0.
   commits and the writer stays healthy. A conflicting batch is retried whole a
   bounded number of times; otherwise retry the same request.
 - A minimum sequence on a read waits for local progress. Status reports local
-  readiness only. No distributed fencing or failover is enabled.
+  readiness only. Managed revocation fences acknowledgements, not storage, and
+  no failover is enabled.
 
 ## Transport development
 

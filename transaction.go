@@ -37,7 +37,7 @@ func (t *txSite) begin(ctx context.Context, id zova.PreparedXID, batches map[str
 		if err != nil {
 			return d, err
 		}
-		if p.fenced() || p.grant != nil {
+		if p.fenced() {
 			return d, ErrOwnerFenced
 		}
 		d.Parts = append(d.Parts, txPart{Placement: p, Mutations: batches[name]})

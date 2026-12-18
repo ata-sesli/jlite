@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
@@ -49,7 +50,7 @@ func (r *Runtime) startManaged() error {
 			return err
 		}
 	}
-	if !txWorkerOff && !r.qualifyTransfer {
+	if !txWorkerOff && !r.manualTx {
 		r.retries.Add(1)
 		go r.runTransactions()
 	}
@@ -117,25 +118,23 @@ func (r *Runtime) syncNamespace(name string) error {
 	if err != nil {
 		return err
 	}
-	if r.qualifyTransfer && p.Successor == r.cfg.NodeID {
-		active, e := r.routeSuccessor(ctx, s, p)
-		if e != nil {
-			return e
+	if p.fenced() && p.Successor == r.cfg.NodeID {
+		// Only a terminal record naming this node can trigger promotion. A
+		// failed attempt leaves the namespace offline here, not the runtime.
+		if err = r.promoteLocked(ctx, name, p.Revision); err == nil {
+			_, err = r.finishLocked(ctx, name, p.Revision)
 		}
-		if active.grant == nil {
-			// Only an explicit targeted retirement can trigger recovery.
-			if e = r.promoteLocked(ctx, name, p.Revision); e != nil {
-				return e
-			}
-			if _, e = r.finishLocked(ctx, name, p.Revision); e != nil {
-				return e
-			}
+		if err != nil {
+			return fmt.Errorf("%w: promotion: %w", ErrNodeBlocked, err)
+		}
+		if p, err = r.fetchPlacement(ctx, s, name); err != nil {
+			return err
 		}
 	}
 	if err = r.reconcileFence(ctx, s, p); err != nil {
 		return err
 	}
-	if r.qualifyTransfer && p.Prepared != nil && p.Successor == r.cfg.NodeID {
+	if p.Prepared != nil && !p.fenced() && p.Owner == r.cfg.NodeID {
 		return r.confirmPromoted(ctx, p)
 	}
 	return nil
@@ -183,16 +182,17 @@ func (r *Runtime) applyPlacement(p Placement) error {
 	if p.Revision < rev || p.Revision == rev && old != string(data) {
 		return ErrPlacementConflict
 	}
+	host := p.hosts(r.cfg.NodeID)
 	if p.Revision != rev {
 		h, e := c.hold(name)
 		if e != nil {
 			return e
 		}
-		// A revoked holder goes offline with its hold and native prepare
-		// intact. Nothing here deletes them.
-		if h.Key != "" && p.Revoked == 0 {
+		// A revoked or superseded holder goes offline with its hold and
+		// native prepare intact. Nothing here deletes them.
+		if h.Key != "" && p.Revoked == 0 && host {
 			// Only retire the exact holder named by a durable handoff.
-			if !r.qualifyTransfer || p.FenceToken == "" || p.Owner != r.cfg.NodeID || p.Prepared == nil ||
+			if p.FenceToken == "" || p.Owner != r.cfg.NodeID || p.Prepared == nil ||
 				p.Prepared.Key != h.Key || p.Prepared.Revision != h.Revision || h.Revision != rev {
 				return errTxHeld
 			}
@@ -202,7 +202,6 @@ func (r *Runtime) applyPlacement(p Placement) error {
 			}
 		}
 	}
-	host := p.hosts(r.cfg.NodeID)
 	if p.fenced() {
 		if rev == p.Revision && state == "removed" {
 			if _, e := r.node(name); !host || errors.Is(e, ErrOwnerFenced) {

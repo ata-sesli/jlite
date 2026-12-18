@@ -124,32 +124,49 @@ func (r *Runtime) resolvePromoted(ctx context.Context, db *zova.DB, p Placement,
 	return nil
 }
 
+// carriedDecision finds the vote a successor carries in its own placement.
+// The grant binds it to the predecessor's database, owner and cut.
+func (r *Runtime) carriedDecision(ctx context.Context, p Placement) (txRecord, int, error) {
+	ref, g := p.Prepared, p.Grant
+	site := txSite{r: r, created: ref.Stream}
+	d, err := site.read(ctx, ref.Key)
+	if err != nil {
+		return d, 0, err
+	}
+	cut, err := decodeToken(g.Cut)
+	if err != nil || d.Decision == "" {
+		return d, 0, errors.Join(errTxInvariant, err)
+	}
+	for i, part := range d.Parts {
+		if part.Placement.Namespace != p.Namespace {
+			continue
+		}
+		vote, e := decodeToken(part.PrepareToken)
+		if e != nil || part.Database != g.Database || vote.HistoryID != cut.HistoryID || vote.K > cut.K || part.Placement.Revision != ref.Revision || part.Placement.Owner != g.Source {
+			return d, 0, errTxInvariant
+		}
+		return d, i, nil
+	}
+	return d, 0, errTxInvariant
+}
+
 // The original vote stays bound to its original history. Record a separate
 // current-lineage resolution only after the replacement topology catches up.
-// Keep both native outcomes and the decision log for later reclamation.
+// Keep both native outcomes and the decision log for later reclamation. Once
+// the transaction completes, drop the reference from the placement.
 func (r *Runtime) confirmPromoted(ctx context.Context, p Placement) error {
 	n, err := r.node(p.Namespace)
 	if err != nil {
 		return err
 	}
-	if n.writer == nil {
+	if n.writer == nil || p.Grant == nil {
 		return ErrNotOwner
 	}
-	w := n.writer
-	w.mu.Lock()
-	held := w.txHeld
-	w.mu.Unlock()
-	if !held {
-		return nil
-	}
-	active, err := r.Placement(ctx, p.Namespace)
-	if err != nil {
-		return err
-	}
-	if active.grant == nil || active.grant.Revision != p.Revision || active.Revision != n.link.revision {
+	if p.Revision != n.link.revision {
 		return ErrPlacementConflict
 	}
-	d, i, err := r.transferDecision(ctx, p, active.grant.Database)
+	w := n.writer
+	d, i, err := r.carriedDecision(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -168,15 +185,22 @@ func (r *Runtime) confirmPromoted(ctx context.Context, p Placement) error {
 		return errTxInvariant
 	}
 	if part.Resolved {
-		if part.ResolutionGrant == nil || *part.ResolutionGrant != *active.grant {
+		if part.ResolutionGrant == nil || *part.ResolutionGrant != *p.Grant {
 			return errTxInvariant
 		}
-		if d.Complete {
-			w.mu.Lock()
-			w.txHeld = false
-			w.mu.Unlock()
+		if !d.Complete {
+			return nil
 		}
-		return nil
+		s, err := r.control(ctx, false)
+		if err != nil {
+			return err
+		}
+		next := p
+		next.Prepared = nil
+		if next, err = r.storePlacement(ctx, s, next); err != nil {
+			return err
+		}
+		return r.applyPlacement(next)
 	}
 	token, err := n.ownerCut()
 	if err != nil {
@@ -190,20 +214,21 @@ func (r *Runtime) confirmPromoted(ctx context.Context, p Placement) error {
 	if err != nil {
 		return err
 	}
-	if status.DatabaseID != active.grant.Database || pos.HistoryID != active.grant.History {
+	if status.DatabaseID != p.Grant.Database || pos.HistoryID != p.Grant.History {
 		return errTxInvariant
 	}
-	if err = status.confirmCandidates(active, pos); errors.Is(err, errTxPending) {
+	if err = status.confirmCandidates(p, pos); errors.Is(err, errTxPending) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	for _, node := range active.Replicas {
+	for _, node := range p.Replicas {
 		if !slices.ContainsFunc(status.Standbys, func(a StandbyProgress) bool { return a.NodeID == node && a.Received >= pos.K }) {
 			return nil
 		}
 	}
-	part.Resolved, part.ResolutionToken, part.ResolutionGrant = true, token, active.grant
+	grant := *p.Grant
+	part.Resolved, part.ResolutionToken, part.ResolutionGrant = true, token, &grant
 	site := txSite{r: r, created: p.Prepared.Stream}
 	_, err = site.append(ctx, d)
 	if errors.Is(err, errTxConflict) {

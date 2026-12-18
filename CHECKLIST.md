@@ -68,13 +68,18 @@ item when its code and tests are on `main`.
 
 ## Phase 8 — Ownership transfer and failover
 
-- [ ] Public planned switchover through `Runtime` and the CLI.
-- [ ] Automatic failover: detect, choose, fence, promote and publish the grant.
-- [ ] Unplanned promotion through authoritative history fencing: build the
-  successor from the revoked `fence_token` cut and prove that stale-owner
-  activity (local commits, envelopes, acknowledgements, votes) cannot
-  contaminate its authoritative state. Disabled until then.
-- [ ] Revoke a successor grant (`RevokeOwner` refuses one today).
+- [x] Public planned switchover through `Runtime` and the CLI. Experimental.
+- [x] Record the successor grant in the placement record, so a successor is a
+  regular owner: repeated handoffs, membership changes and revocation.
+- [x] Revoke a successor grant.
+- [x] Operator-triggered unplanned promotion (`Runtime.Promote`, `promote`)
+  from the revoked `fence_token` cut. Experimental. `TestPromotionLineage`
+  shows that commits an isolated, revoked owner makes past the cut stay out of
+  the successor's history and that retired owners do not rejoin.
+- [ ] Automatic failover: detect, choose, revoke, promote and publish the
+  grant.
+- [ ] Multi-host qualification of switchover and promotion, and validation
+  against stable Zova 2.0.
 
 ## Phase 9 — Change tracking and subscriptions
 

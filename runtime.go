@@ -12,7 +12,8 @@ import (
 // Runtime hosts every namespace assigned to the local node, one Node and one
 // database per namespace, with a separate persistent controller.
 type Runtime struct {
-	qualifyTransfer bool
+	// manualTx leaves transaction recovery to the caller (tests only).
+	manualTx bool
 	drainComplete   bool
 	writes          int
 	drained         chan struct{} // non-nil once admission stops, closed after the last Write returns
@@ -44,7 +45,7 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 	return openRuntime(dir, cfg, o, false)
 }
 
-func openRuntime(dir string, cfg Config, o NodeOptions, qualifyTransfer bool) (*Runtime, error) {
+func openRuntime(dir string, cfg Config, o NodeOptions, manualTx bool) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -80,7 +81,7 @@ func openRuntime(dir string, cfg Config, o NodeOptions, qualifyTransfer bool) (*
 		r.startRPC()
 	}
 	if cfg.ClusterID != "" {
-		r.qualifyTransfer = qualifyTransfer
+		r.manualTx = manualTx
 		r.cluster = &cluster{}
 		if err = r.startManaged(); err != nil {
 			return nil, errors.Join(err, r.Close())
@@ -137,8 +138,8 @@ func (r *Runtime) open(p Placement) error {
 	if err != nil {
 		return err
 	}
-	path, failure := namespacePath(r.dir, a.Namespace, initialized && a.Owner == r.cfg.NodeID && p.grant == nil)
-	if failure == nil && p.grant != nil && a.Owner == r.cfg.NodeID {
+	path, failure := namespacePath(r.dir, a.Namespace, initialized && a.Owner == r.cfg.NodeID && p.Grant == nil)
+	if failure == nil && p.Grant != nil && a.Owner == r.cfg.NodeID {
 		path, failure = r.controller.promotedPath(p, path)
 	}
 	var n *Node
@@ -155,7 +156,7 @@ func (r *Runtime) open(p Placement) error {
 		if e != nil {
 			return errors.Join(e, n.Close())
 		}
-		if p.grant != nil && p.Prepared != nil {
+		if p.Grant != nil && p.Prepared != nil {
 			n.writer.mu.Lock()
 			n.writer.txHeld = true
 			n.writer.mu.Unlock()

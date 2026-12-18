@@ -1,11 +1,12 @@
 package jlite
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
+	"sync/atomic"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
@@ -76,8 +77,17 @@ func (r *Runtime) checkSuccessor(ctx context.Context, n *Node, p Placement, toke
 	return ErrStandbyBehind
 }
 
-// Qualification only. The runtime keeps the terminal placement offline.
-// No automatic reconciliation path can invoke native promotion.
+// promotionFault interrupts promotion at a named step (tests only).
+var promotionFault atomic.Pointer[func(stage string) error]
+
+func promotionStep(stage string) error {
+	if f := promotionFault.Load(); f != nil {
+		return (*f)(stage)
+	}
+	return nil
+}
+
+// Only a terminal record naming this node as successor starts promotion.
 type promotionWork struct {
 	path, database string
 	sequence       uint64
@@ -220,7 +230,7 @@ func (r *Runtime) promoteLocked(ctx context.Context, name string, revision uint6
 		return err
 	}
 	if p.Prepared != nil {
-		if !r.qualifyTransfer || count != 1 {
+		if count != 1 {
 			return errTxInvariant
 		}
 		if _, _, err = r.transferDecision(ctx, p, w.database); err != nil {
@@ -245,7 +255,7 @@ func (r *Runtime) promoteLocked(ctx context.Context, name string, revision uint6
 			return err
 		}
 	}
-	if err = ctx.Err(); err != nil {
+	if err = errors.Join(ctx.Err(), promotionStep("checked")); err != nil {
 		return err
 	}
 	applied, err := standby.Promote()
@@ -256,7 +266,7 @@ func (r *Runtime) promoteLocked(ctx context.Context, name string, revision uint6
 	if applied != cut {
 		return ErrIdentityMismatch
 	}
-	return nil
+	return promotionStep("promoted")
 }
 
 // Re-read the terminal grant after any interruption. The successor starts
@@ -287,9 +297,6 @@ func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	if p.Prepared != nil {
-		if !r.qualifyTransfer {
-			return source, errTxHeld
-		}
 		if err = r.resolvePromoted(ctx, db, p, &w); err != nil {
 			return source, err
 		}
@@ -327,28 +334,150 @@ func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64
 	if !st.Enabled || st.Invalidated || st.HistoryID == "" || st.HistoryID == previous.HistoryID {
 		return source, ErrObsoleteHistory
 	}
-	// Only one new history can be bound to the handoff. Lost replies are
-	// recoverable by comparing the complete immutable announcement.
-	subject := controlPrefix + "successor." + name
-	data, err := json.Marshal(successorGrant{revision, p.OwnershipEpoch, p.Successor, r.controller.identity, w.database, st.HistoryID})
-	if err != nil {
+	// Only one placement can replace the terminal record. Its grant binds the
+	// new history; a lost reply is recovered by reading the record back.
+	g := successorGrant{Revision: revision, Epoch: p.OwnershipEpoch, Node: p.Successor, Identity: r.controller.identity,
+		Database: w.database, History: st.HistoryID, Source: p.Owner, Cut: p.FenceToken}
+	next := Placement{Assignment: successorAssignment(p, p.Successor), Grant: &g, Prepared: p.Prepared,
+		OwnerIdentity: g.Identity, OwnershipEpoch: g.Epoch, Revision: revision}
+	if err = promotionStep("enabled"); err != nil {
 		return source, err
 	}
-	send := r.publishControl(ctx, subject, data, 0)
 	s, err := r.control(ctx, false)
 	if err != nil {
-		return source, errors.Join(send, err)
-	}
-	current, err := r.fetchPlacement(ctx, s, name)
-	if err != nil {
 		return source, err
 	}
-	if current.Revision != revision || s.CachedInfo().Config.Replicas != 3 {
-		return source, ErrPlacementConflict
+	if s.CachedInfo().Config.Replicas != 3 {
+		return source, ErrStreamPolicy
 	}
-	msg, err := s.GetLastMsgForSubject(ctx, subject)
-	if err != nil || msg.Subject != subject || msg.Sequence <= revision || !bytes.Equal(msg.Data, data) {
-		return source, errors.Join(ErrPlacementConflict, err, send)
+	if _, err = r.storePlacement(ctx, s, next); err != nil {
+		return source, err
 	}
 	return w, nil
+}
+
+var ErrNotPromotable = errors.New("namespace has no revoked owner cut to promote from")
+
+// Promote makes this standby the owner of a namespace whose owner was
+// revoked. The standby must be a nominated candidate holding exactly the
+// revoked owner's confirmed cut. Anything the revoked owner commits after
+// that cut stays on its abandoned history: it was never confirmed, so it was
+// never acknowledged or published, and the successor starts a new history.
+// A prepared participant inside the cut blocks promotion. Nothing invokes
+// this automatically.
+func (r *Runtime) Promote(ctx context.Context, name string, expected uint64) (Placement, error) {
+	if r.cluster == nil {
+		return Placement{}, ErrStaticPlacement
+	}
+	r.reconcile.Lock()
+	defer r.reconcile.Unlock()
+	if r.closed {
+		return Placement{}, ErrNodeClosed
+	}
+	s, err := r.control(ctx, false)
+	if err != nil {
+		return Placement{}, err
+	}
+	if s.CachedInfo().Config.Replicas != 3 {
+		return Placement{}, ErrStreamPolicy
+	}
+	p, err := r.fetchPlacement(ctx, s, name)
+	if err != nil {
+		return Placement{}, err
+	}
+	if p.Revision != expected {
+		return p, ErrPlacementConflict
+	}
+	self := r.cfg.NodeID
+	if p.Revoked == 0 || p.FenceToken == "" || p.Successor != "" && p.Successor != self {
+		return p, ErrNotPromotable
+	}
+	if p.Successor == "" {
+		m, err := p.successor(self, p.FenceToken)
+		if err != nil {
+			return p, err
+		}
+		identity, err := registeredStandby(ctx, s, self)
+		if err != nil {
+			return p, err
+		}
+		if identity != m.Identity || identity != r.controller.identity {
+			return p, ErrIdentityMismatch
+		}
+		if err = successorAssignment(p, self).validatePolicy(); err != nil {
+			return p, err
+		}
+		if err = r.controller.requireFree(name); err != nil {
+			return p, err
+		}
+		// Applying the revoked record closes the local standby.
+		if err = r.reconcileFence(ctx, s, p); err != nil {
+			return p, err
+		}
+		if err = r.checkCut(name, p); err != nil {
+			return p, err
+		}
+		desired := p
+		desired.Successor, desired.Revision = self, 0
+		data, err := json.Marshal(desired)
+		if err != nil {
+			return p, err
+		}
+		send := r.publishControl(ctx, placementSubject(name), data, expected)
+		actual, err := r.fetchPlacement(ctx, s, name)
+		if err != nil {
+			return Placement{}, errors.Join(send, err)
+		}
+		desired.Revision = actual.Revision
+		if actual.Revision <= expected || !reflect.DeepEqual(desired, actual) {
+			return actual, errors.Join(ErrPlacementConflict, send)
+		}
+		p = actual
+	}
+	if err = r.syncNamespace(name); err != nil {
+		return Placement{}, err
+	}
+	return r.fetchPlacement(ctx, s, name)
+}
+
+// checkCut reads the closed standby copy before this node names itself. The
+// copy never holds more than the cut, which bounds everything the revoked
+// owner confirmed or published. Every copy of the cut holds the same prepared
+// participants, so one there blocks any successor.
+func (r *Runtime) checkCut(name string, p Placement) error {
+	cut, err := decodeToken(p.FenceToken)
+	if err != nil {
+		return err
+	}
+	l := replicationLink{ctl: r.controller, base: transferID{namespace: name, owner: p.Owner}}
+	found, err := l.load()
+	if err != nil {
+		return err
+	}
+	if !found || l.set == "" || l.binding.History != cut.HistoryID {
+		return ErrStandbyBehind
+	}
+	path, err := namespacePath(r.dir, name, false)
+	if err != nil {
+		return err
+	}
+	standby, err := zova.OpenStandby(filepath.Join(filepath.Dir(path), l.set, filepath.Base(path)))
+	if err != nil {
+		return err
+	}
+	pos, err := standby.Positions()
+	var count uint32
+	if err == nil {
+		count, err = standby.OpenPreparedRecords()
+	}
+	if err = errors.Join(err, standby.Close()); err != nil {
+		return err
+	}
+	if pos.Received != cut || pos.Applied != cut {
+		return ErrStandbyBehind
+	}
+	if count != 0 {
+		return errTxHeld
+	}
+	return nil
 }

@@ -16,27 +16,41 @@ var (
 	ErrDrainRequired = errors.New("complete a node drain before fencing")
 )
 
-// The only transition supported today is a fixed grant to its terminal
-// revocation. No later epoch can authorize another owner or revive this one.
-func (p Placement) validEpoch(initial uint64) bool {
-	if p.Prepared != nil && (p.Successor == "" || p.Prepared.Revision == 0 || p.Prepared.Stream == "" || len(p.Prepared.Key) != 32) {
+// Epochs grow by one at every terminal record. The seed owner starts at its
+// registration sequence; a successor starts at the epoch of the terminal
+// record its grant replaced. No record can revive an earlier epoch.
+func (p Placement) validEpoch(registration uint64) bool {
+	base := registration
+	if g := p.Grant; g != nil {
+		if g.Node != p.Owner || g.Identity != p.OwnerIdentity || g.Source == "" || g.Source == g.Node || g.Revision == 0 || g.Revision >= maxSequence || !validID(g.Database) || !validID(g.History) {
+			return false
+		}
+		cut, err := decodeToken(g.Cut)
+		if err != nil || cut.HistoryID == g.History {
+			return false
+		}
+		base = g.Epoch
+	}
+	if base == 0 || base >= maxSequence-1 {
 		return false
 	}
-	if initial == 0 || initial >= maxSequence {
+	if p.Prepared != nil && (p.Prepared.Revision == 0 || p.Prepared.Stream == "" || len(p.Prepared.Key) != 32) {
 		return false
 	}
 	if p.Revoked != 0 {
-		if p.Successor != "" || p.Prepared != nil || p.OwnershipEpoch != initial+1 {
+		// A revoked record may name the standby promoting from its cut.
+		if p.Prepared != nil || p.OwnershipEpoch != base+1 || p.FenceToken == "" && p.Successor != "" {
 			return false
 		}
 		if p.FenceToken == "" {
 			return true
 		}
-		_, err := decodeToken(p.FenceToken)
-		return err == nil
-	}
-	if p.FenceToken == "" {
-		return p.Successor == "" && p.OwnershipEpoch == initial
+	} else if p.FenceToken == "" {
+		// Only a successor carries its predecessor's prepared participant,
+		// until the transaction completes.
+		return p.Successor == "" && p.OwnershipEpoch == base && (p.Prepared == nil || p.Grant != nil)
+	} else if p.OwnershipEpoch != base+1 || p.Prepared != nil && p.Successor == "" {
+		return false
 	}
 	if p.Successor != "" {
 		if _, err := p.successor(p.Successor, p.FenceToken); err != nil {
@@ -44,7 +58,7 @@ func (p Placement) validEpoch(initial uint64) bool {
 		}
 	}
 	_, err := decodeToken(p.FenceToken)
-	return err == nil && p.OwnershipEpoch == initial+1
+	return err == nil
 }
 
 func (n *Node) ownerCut() (string, error) {
@@ -62,9 +76,19 @@ func (n *Node) ownerCut() (string, error) {
 }
 
 // FenceOwner permanently retires a cooperative managed owner. It cannot
-// fence an unreachable process. No authority transfer or unfence exists.
+// fence an unreachable process and designates no successor.
 func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) (Placement, error) {
 	return r.fenceOwner(ctx, name, expected, "")
+}
+
+// Switchover permanently retires this drained owner and binds its final cut
+// to target, a nominated standby that applied that cut. The target promotes
+// itself when it next reconciles and starts a new history.
+func (r *Runtime) Switchover(ctx context.Context, name, target string, expected uint64) (Placement, error) {
+	if target == "" {
+		return Placement{}, ErrInvalidConfig
+	}
+	return r.fenceOwner(ctx, name, expected, target)
 }
 
 func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, target string) (Placement, error) {
@@ -88,14 +112,14 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if p.Owner != r.cfg.NodeID {
 		return p, ErrNotOwner
 	}
-	if p.grant != nil {
-		return p, ErrOwnerFenced
-	}
 	if p.fenced() {
 		return p, ErrOwnerFenced
 	}
 	if expected != p.Revision {
 		return p, ErrPlacementConflict
+	}
+	if p.Prepared != nil {
+		return p, errTxHeld
 	}
 	n, err := r.node(name)
 	if err != nil {
@@ -108,7 +132,7 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if err != nil {
 		return p, err
 	}
-	if hold.Key != "" && (!r.qualifyTransfer || target == "") {
+	if hold.Key != "" && target == "" {
 		return p, errTxHeld
 	}
 	if err = n.checkPrepared(hold); err != nil {
@@ -154,7 +178,7 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	}
 	// Close the writer first, then make the local prohibition durable before
 	// publishing any revocation. From here a lost response cannot reopen it.
-	if err = r.controller.recordFence(intent); err != nil {
+	if err = r.controller.recordFence(intent, r.cfg.NodeID); err != nil {
 		return p, err
 	}
 	if err = r.syncNamespace(name); err != nil {
@@ -170,12 +194,24 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	return confirmed, nil
 }
 
-func (c *controller) recordFence(p Placement) error {
+// The first terminal record of self's own grant is permanent. A record of
+// another owner gives way to self's own or to any later terminal record.
+func (c *controller) recordFence(p Placement, self string) error {
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
-	return executeSQL(c.db, "INSERT INTO owner_fences VALUES(?,?)", p.Namespace, string(data))
+	old, err := c.fence(p.Namespace)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !old.fenced():
+		return executeSQL(c.db, "INSERT INTO owner_fences VALUES(?,?)", p.Namespace, string(data))
+	case old.Owner != self && (p.Owner == self || p.Revision > old.Revision):
+		return executeSQL(c.db, "UPDATE owner_fences SET intent=? WHERE namespace=?", string(data), p.Namespace)
+	}
+	return nil
 }
 
 func (c *controller) fence(name string) (p Placement, err error) {
@@ -196,21 +232,24 @@ func (c *controller) fence(name string) (p Placement, err error) {
 }
 
 // Recovery may retry only the original CAS against its exact predecessor.
-// An observed terminal record also pins standbys against a replayed grant.
+// Once its own grant ended, a node never serves the namespace again: a later
+// lineage's placement only detaches it.
 func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Placement) error {
+	self := r.cfg.NodeID
 	intent, err := r.controller.fence(p.Namespace)
 	if err != nil {
 		return err
 	}
-	if intent.fenced() {
-		if !p.fenced() {
+	if intent.fenced() && intent.Owner == self {
+		switch {
+		case !p.fenced() && p.Owner == self:
 			previous := intent
 			previous.FenceToken = ""
 			previous.Successor = ""
 			previous.Prepared = nil
 			previous.Revoked = 0
 			previous.OwnershipEpoch--
-			if p.Owner != r.cfg.NodeID || !reflect.DeepEqual(previous, p) {
+			if intent.Revoked != 0 || !reflect.DeepEqual(previous, p) {
 				return ErrOwnerFenced
 			}
 			if err = r.detach(p.Namespace); err != nil {
@@ -225,28 +264,29 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Plac
 			if !sameCut(end.Token, intent.FenceToken) {
 				return ErrOwnerFenced
 			}
-			p, err = r.storePlacement(ctx, s, intent)
-			if err != nil {
+			if p, err = r.storePlacement(ctx, s, intent); err != nil {
 				return err
 			}
-		}
-		intent.Revision = p.Revision
-		if !reflect.DeepEqual(intent, p) {
+			fallthrough
+		case p.fenced() && p.Owner == self && p.Revoked == 0:
+			intent.Revision = p.Revision
+			if !reflect.DeepEqual(intent, p) {
+				return ErrOwnerFenced
+			}
+		case p.fenced() && p.Owner == self:
+			// The same revocation, possibly naming the standby that
+			// promotes from its cut.
+			if intent.Revoked != 0 && p.Revoked != intent.Revoked {
+				return ErrOwnerFenced
+			}
+		case p.Revision <= intent.Revision || p.Owner == self || !p.fenced() && p.hosts(self):
+			// A retired copy cannot rejoin as a standby.
 			return ErrOwnerFenced
 		}
 	} else if p.fenced() {
-		if err = r.controller.recordFence(p); err != nil {
+		if err = r.controller.recordFence(p, self); err != nil {
 			return err
 		}
 	}
-	active, err := r.routeSuccessor(ctx, s, p)
-	if err != nil {
-		return err
-	}
-	if active.grant != nil {
-		if err = r.controller.pinSuccessor(active); err != nil {
-			return err
-		}
-	}
-	return r.applyPlacement(active)
+	return r.applyPlacement(p)
 }

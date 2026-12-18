@@ -130,5 +130,5 @@ func (r *Runtime) editMembership(ctx context.Context, s jetstream.Stream, p *Pla
 	default:
 		return ErrInvalidConfig
 	}
-	return r.checkAssignment(p.Assignment)
+	return r.checkPlacement(*p)
 }

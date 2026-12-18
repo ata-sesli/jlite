@@ -1,13 +1,14 @@
 package jlite
 
 import (
+	"encoding/json"
 	"errors"
-	"path/filepath"
 	"testing"
 )
 
-// Interrupt after the local generation check, then after grant publication
-// but before the managed runtime can bind its source and start replication.
+// Interrupt after the local generation check, then after the new history is
+// enabled but before the successor placement is recorded. A restart resumes
+// each step; a replayed terminal record cannot reactivate either lineage.
 func TestSuccessorInterruptedGrant(t *testing.T) {
 	o, _ := threeBrokers(t)
 	replicatedControl(t, o, managedConfig("owner"))
@@ -31,28 +32,38 @@ func TestSuccessorInterruptedGrant(t *testing.T) {
 	checkNative(t, err)
 	covered()
 	checkNative(t, a.Drain(ctx))
-	fence, err := a.fenceOwner(ctx, ns, nominated.Revision, "replica")
-	checkNative(t, err)
-	b.reconcile.Lock()
-	_, work, err := b.promotionSource(ctx, ns, fence.Revision)
-	if err == nil {
-		err = executeSQL(b.controller.db, "INSERT INTO promotion_work VALUES(?,?,?,?,?)", ns, int64(fence.Revision), filepath.Base(filepath.Dir(work.path)), work.database, int64(result.Sequence))
+	stop := func(at string) func() {
+		halt := func(stage string) error {
+			if stage == at {
+				return errors.New("halted at " + stage)
+			}
+			return nil
+		}
+		promotionFault.Store(&halt)
+		return func() { promotionFault.Store(nil) }
 	}
-	b.reconcile.Unlock()
+	release := stop("checked")
+	fence, err := a.Switchover(ctx, ns, "replica", nominated.Revision)
 	checkNative(t, err)
+	if err = b.RetryOpen(ns); !errors.Is(err, ErrNodeBlocked) {
+		t.Fatalf("halted promotion: %v", err)
+	}
 	checkNative(t, b.Close())
+	release()
+	release = stop("enabled")
 	b = managedOpen(t, bd, managedConfig("replica"), o)
-	checkNative(t, b.promoteStandby(ctx, ns, fence.Revision))
-	_, err = b.finishPromotion(ctx, ns, fence.Revision)
-	checkNative(t, err)
-	if _, err = b.Write(ctx, req); !errors.Is(err, ErrOwnerFenced) {
-		t.Fatalf("public activation: %v", err)
+	if err = b.RetryOpen(ns); !errors.Is(err, ErrNodeBlocked) {
+		t.Fatalf("halted promotion: %v", err)
+	}
+	if terminal, e := b.Placement(ctx, ns); e != nil || terminal.Revision != fence.Revision {
+		t.Fatal("recorded before enabling", e)
 	}
 	checkNative(t, b.Close())
-	b = switchOpen(t, bd, managedConfig("replica"), o)
+	release()
+	b = managedOpen(t, bd, managedConfig("replica"), o)
 	active, err := b.Placement(ctx, ns)
 	checkNative(t, err)
-	if active.Owner != "replica" || active.Revision <= fence.Revision {
+	if active.Owner != "replica" || active.Revision <= fence.Revision || active.Grant == nil || active.Grant.Revision != fence.Revision {
 		t.Fatal(active)
 	}
 	again, err := b.Write(ctx, req)
@@ -60,23 +71,24 @@ func TestSuccessorInterruptedGrant(t *testing.T) {
 	if again.Sequence != result.Sequence {
 		t.Fatal("duplicated prior request")
 	}
+	// Simulate a privileged replay of the terminal record. It takes the
+	// namespace offline; neither the successor nor the retired owner serves.
 	stream, err := b.control(ctx, false)
 	checkNative(t, err)
-	subject := controlPrefix + "successor." + ns
-	msg, err := stream.GetLastMsgForSubject(ctx, subject)
+	msg, err := stream.GetLastMsgForSubject(ctx, placementSubject(ns))
 	checkNative(t, err)
-	// Simulate a privileged replay. Neither the live path nor a restart may
-	// adopt the new sequence as another authorization for the same history.
-	checkNative(t, b.publishControl(ctx, subject, msg.Data, msg.Sequence))
-	if _, err = b.Write(ctx, req); !errors.Is(err, ErrPlacementConflict) {
-		t.Fatalf("live replay: %v", err)
+	fence.Revision = 0
+	data, err := json.Marshal(fence)
+	checkNative(t, err)
+	checkNative(t, b.publishControl(ctx, placementSubject(ns), data, msg.Sequence))
+	if err = b.RetryOpen(ns); err == nil {
+		t.Fatal("replayed terminal record promoted again")
 	}
-	checkNative(t, b.Close())
-	reopened, err := openRuntime(bd, managedConfig("replica"), o, true)
-	if reopened != nil {
-		reopened.Close()
+	if _, err = b.Write(ctx, req); err == nil {
+		t.Fatal("successor served under a replayed terminal record")
 	}
-	if !errors.Is(err, ErrPlacementConflict) {
-		t.Fatalf("replay after restart: %v", err)
+	checkNative(t, a.RetryOpen(ns))
+	if _, err = a.Write(ctx, req); err == nil {
+		t.Fatal("retired owner served under a replayed terminal record")
 	}
 }

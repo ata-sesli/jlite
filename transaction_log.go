@@ -129,7 +129,7 @@ func (t *txSite) validate(d txRecord) error {
 	for _, p := range d.Parts {
 		a := p.Placement
 		if seen[a.Namespace] || a.Revision == 0 || a.fenced() || a.Successor != "" || a.Prepared != nil || a.OwnershipEpoch == 0 || !validID(a.OwnerIdentity) ||
-			t.r.checkAssignment(a.Assignment) != nil || a.validateCandidates() != nil {
+			t.r.checkPlacement(a) != nil || a.validateCandidates() != nil {
 			return errTxInvariant
 		}
 		seen[a.Namespace] = true
@@ -281,7 +281,7 @@ func (t *txSite) transition(ctx context.Context, d txRecord) error {
 			if e != nil {
 				return e
 			}
-			if active.Prepared == nil || active.Prepared.Key != d.key() || active.Prepared.Stream != t.created || active.grant == nil || *active.grant != *g {
+			if active.Prepared == nil || active.Prepared.Key != d.key() || active.Prepared.Stream != t.created || active.Grant == nil || *active.Grant != *g {
 				return errTxInvariant
 			}
 			owner, identity = g.Node, g.Identity

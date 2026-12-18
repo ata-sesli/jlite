@@ -306,9 +306,9 @@ func (r *Runtime) revoke(ctx context.Context, g authorityGrant) (uint64, authori
 
 // RevokeOwner ends the owner's grant without its cooperation and takes the
 // namespace offline. Once it returns, the owner can no longer confirm a
-// commit. It does not stop an isolated owner from committing locally, and it
-// does not make any standby promotable. Revoking a revoked namespace returns
-// its placement.
+// commit. It does not stop an isolated owner from committing locally; Promote
+// on a candidate holding the revoked cut starts a successor history that
+// excludes those commits. Revoking a revoked namespace returns its placement.
 func (r *Runtime) RevokeOwner(ctx context.Context, name string, expected uint64) (Placement, error) {
 	if r.cluster == nil {
 		return Placement{}, ErrStaticPlacement
@@ -334,6 +334,11 @@ func (r *Runtime) RevokeOwner(ctx context.Context, name string, expected uint64)
 	}
 	if p.Revision != expected {
 		return p, ErrPlacementConflict
+	}
+	// A successor resolving its predecessor's prepared participant cannot
+	// pass it on; that transaction blocks revocation until it completes.
+	if p.Prepared != nil {
+		return p, errTxHeld
 	}
 	seq, rec, err := r.revoke(ctx, authorityGrant{namespace: name, owner: p.Owner, identity: p.OwnerIdentity, epoch: p.OwnershipEpoch})
 	if err != nil {

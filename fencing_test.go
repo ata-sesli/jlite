@@ -287,7 +287,7 @@ func TestManagedInterruptedFence(t *testing.T) {
 		checkNative(t, err)
 		p.OwnershipEpoch++
 		checkNative(t, r.detach(p.Namespace))
-		checkNative(t, r.controller.recordFence(p))
+		checkNative(t, r.controller.recordFence(p, r.cfg.NodeID))
 		os.Exit(29)
 	}
 	o, _ := recoveryCluster(t)

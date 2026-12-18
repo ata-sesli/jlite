@@ -18,11 +18,12 @@ var (
 )
 
 // Placement.Revision is the JetStream subject's last stream sequence. It
-// orders placement changes independently of the fixed owner's grant.
-// Its initial epoch is the immutable registration sequence in this stream.
+// orders placement changes independently of the owner's grant. The seed
+// owner's epoch is its immutable registration sequence in this stream; a
+// successor's comes from its Grant.
 type Placement struct {
 	Assignment
-	grant      *successorGrant
+	Grant      *successorGrant      `json:"grant,omitempty"`
 	Candidates []PromotionCandidate `json:"candidates,omitempty"`
 	FenceToken string               `json:"fence_token,omitempty"`
 	Successor  string               `json:"successor,omitempty"`
@@ -36,16 +37,21 @@ type Placement struct {
 	OwnershipEpoch uint64 `json:"ownership_epoch"`
 }
 
-func (r *Runtime) checkAssignment(a Assignment) error {
-	seed, err := r.cfg.assignment(a.Namespace)
+// Only the seed owner holds a placement without a grant.
+func (r *Runtime) checkPlacement(p Placement) error {
+	seed, err := r.cfg.assignment(p.Namespace)
 	if err != nil {
 		return err
 	}
-	if a.Owner != seed.Owner || a.Policy != seed.Policy || a.schema().canonical() != seed.schema().canonical() {
+	owner := seed.Owner
+	if p.Grant != nil {
+		owner = p.Grant.Node
+	}
+	if p.Owner != owner || p.Policy != seed.Policy || p.schema().canonical() != seed.schema().canonical() {
 		return ErrIdentityMismatch
 	}
 	c := r.cfg
-	c.Namespaces = []Assignment{a}
+	c.Namespaces = []Assignment{p.Assignment}
 	return c.Validate()
 }
 
@@ -67,7 +73,7 @@ func (r *Runtime) fetchPlacement(ctx context.Context, s jetstream.Stream, name s
 	if err = p.validateCandidates(); err != nil {
 		return Placement{}, err
 	}
-	if err = r.checkAssignment(p.Assignment); err != nil {
+	if err = r.checkPlacement(p); err != nil {
 		return Placement{}, err
 	}
 	registration := controlPrefix + "node." + p.Owner
@@ -75,7 +81,7 @@ func (r *Runtime) fetchPlacement(ctx context.Context, s jetstream.Stream, name s
 	if err != nil {
 		return Placement{}, errors.Join(ErrOwnershipEpoch, err)
 	}
-	if owner.Subject != registration || !validID(p.OwnerIdentity) || p.OwnerIdentity != string(owner.Data) || !p.validEpoch(owner.Sequence) || owner.Sequence >= msg.Sequence || p.Revoked >= msg.Sequence || p.Owner == r.cfg.NodeID && p.OwnerIdentity != r.controller.identity {
+	if owner.Subject != registration || !validID(p.OwnerIdentity) || p.OwnerIdentity != string(owner.Data) || !p.validEpoch(owner.Sequence) || owner.Sequence >= msg.Sequence || p.Revoked >= msg.Sequence || p.Grant != nil && p.Grant.Revision >= msg.Sequence || p.Owner == r.cfg.NodeID && p.OwnerIdentity != r.controller.identity {
 		return Placement{}, ErrOwnershipEpoch
 	}
 	p.Revision = msg.Sequence
@@ -92,7 +98,7 @@ func (r *Runtime) storePlacement(ctx context.Context, s jetstream.Stream, p Plac
 	if err := p.validateCandidates(); err != nil {
 		return Placement{}, err
 	}
-	if err := r.checkAssignment(p.Assignment); err != nil {
+	if err := r.checkPlacement(p); err != nil {
 		return Placement{}, err
 	}
 	if p.Owner != r.cfg.NodeID {
@@ -131,11 +137,7 @@ func (r *Runtime) Placement(ctx context.Context, name string) (Placement, error)
 	if err != nil {
 		return Placement{}, err
 	}
-	p, err := r.fetchPlacement(ctx, s, name)
-	if err != nil {
-		return Placement{}, err
-	}
-	return r.routeSuccessor(ctx, s, p)
+	return r.fetchPlacement(ctx, s, name)
 }
 
 // AddStandby changes desired placement. The new replica counts toward
@@ -152,14 +154,10 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if r.cluster == nil {
 		return Placement{}, ErrStaticPlacement
 	}
-	seed, err := r.cfg.assignment(name)
-	if err != nil {
+	if _, err := r.cfg.assignment(name); err != nil {
 		return Placement{}, err
 	}
-	if seed.Owner != r.cfg.NodeID {
-		return Placement{}, ErrNotOwner
-	}
-	if node == seed.Owner || !slices.Contains(r.cfg.Nodes, node) {
+	if !slices.Contains(r.cfg.Nodes, node) {
 		return Placement{}, ErrInvalidConfig
 	}
 	r.reconcile.Lock()
@@ -183,8 +181,19 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if current.fenced() {
 		return current, ErrOwnerFenced
 	}
+	if current.Owner != r.cfg.NodeID {
+		return current, ErrNotOwner
+	}
+	if node == current.Owner {
+		return current, ErrInvalidConfig
+	}
 	if expected != current.Revision {
 		return current, ErrPlacementConflict
+	}
+	// A successor still carrying its predecessor's prepared participant
+	// keeps its membership until the transaction completes.
+	if current.Prepared != nil {
+		return current, errTxHeld
 	}
 	rev, _, _, err := r.controller.checkpoint(name)
 	if err != nil {

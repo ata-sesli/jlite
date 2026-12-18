@@ -8,9 +8,10 @@ strategy is owner–standby. See the [implementation plan](IMPLEMENTATION_PLAN.m
 and replicate asynchronously to read-only standbys through JetStream.
 Writes default to local commit. Each namespace can require publication, standby
 receipt or standby application. Standby reads can lag unless given a token.
-Managed owners support cooperative retirement. Ownership transfer, promotion
-and failover remain disabled. Distributed transactions under fixed ownership
-are experimental and not production-ready.
+Managed owners support cooperative retirement, planned switchover and
+operator-triggered promotion after revocation. Both are experimental.
+Automatic failover is disabled. Distributed transactions under fixed
+ownership are experimental and not production-ready.
 
 Use a fresh data directory. The controller rejects older protocol versions,
 and the writer rejects incompatible namespace schemas. Keep existing data
@@ -237,12 +238,14 @@ is no automatic migration. Static replication keeps its original epoch.
 | `drain` | Stop new writes on the whole local runtime and wait for accepted work, including pending batches and durability waits. |
 | `fence-owner REV` | Permanently revoke the drained local owner's grant for this namespace. **This leaves the namespace offline.** |
 | `revoke-owner REV` | Revoke the owner's grant from any managed node, without the owner's cooperation. **This leaves the namespace offline.** See [authority confirmation](#authority-confirmation-and-revocation). |
+| `switchover b REV` | Hand the drained local owner's grant to nominated standby `b`. See [ownership transfer](#ownership-transfer). |
+| `promote REV` | On a nominated standby, take over a revoked namespace from its confirmed cut. See [ownership transfer](#ownership-transfer). |
 
 Use `ctl --socket .local/a.sock --namespace project:alpha` before each
 namespace command. Replace `REV` with the current `placement.revision`.
 Run `ctl --socket .local/a.sock drain` without a namespace. Go callers use
-`Runtime.NominateStandby`, `WithdrawStandby`, `Drain`, `FenceOwner` and
-`RevokeOwner`.
+`Runtime.NominateStandby`, `WithdrawStandby`, `Drain`, `FenceOwner`,
+`RevokeOwner`, `Switchover` and `Promote`.
 
 The `candidates` list records each nominated registration and its sampled
 `applied_token`. This evidence can become stale on the very next write.
@@ -315,8 +318,9 @@ participants resolve and release their holds.
 no later write succeeds. An isolated owner can still commit admitted work
 locally until it observes the revocation. It does not fence reads per
 request either: until then, it can serve its local snapshot, including
-unconfirmed commits. No standby becomes promotable, there is no unrevoke, and
-a successor grant from a planned switchover cannot be revoked.
+unconfirmed commits. There is no unrevoke. `promote` builds a successor from
+the confirmed cut, which excludes that work; see
+[ownership transfer](#ownership-transfer).
 
 ### Consistency and acknowledgement policies
 
@@ -477,7 +481,7 @@ Transport failures retry automatically, including a standby starting before the
 owner. A lost envelope stream can be rebuilt from a fresh export. An unexpected
 replacement, a different database or an invalid native history blocks replication.
 Investigate the original owner and controller before recovery. JLite never
-remints the history or promotes a standby automatically.
+remints the history or promotes a standby on its own.
 
 Check `LastError` for replication problems. `Ready` refers to local availability.
 Compare `BootstrapCut`, `Published`, `Received` and `Applied` only within the same
@@ -548,46 +552,74 @@ against the local hold, including the XID, installation, database, history
 and placement revision. An orphan prepare blocks reopening. Recover the
 matching controller and authoritative decision before resolving the hold.
 
-Phase 7 tests run three brokers in one process. The Phase 8 tests below also
-exercise broker processes with separate storage directories on one host.
+Phase 7 tests run three brokers in one process. The ownership transfer tests
+below also exercise broker processes with separate storage directories on one
+host.
 
-## Planned switchover qualification
+## Ownership transfer
 
-Only the test harness requests a targeted handoff. The owner drains and
-checks the final native cut against the namespace policy, every nominated
-standby's receipt and the selected standby's application. It persists its
-local fence before conditionally recording the target and next epoch in
-JetStream. An ordinary `FenceOwner` retirement designates no successor.
+Both transfers are experimental. Every node in `nodes` must run this version.
+The placement record carries the successor's grant: the terminal record's
+revision, the previous owner, the new history and the cut it starts from. A
+successor is a regular owner. It can change its standbys, hand off again, be
+revoked and serve distributed transactions.
 
-The target rechecks its registration and the terminal assignment, closes
-the reader and verifies the standby generation, history and positions.
-Controller Zova records the generation before native promotion. The successor
-publishes a conditional grant on `jlite.v3.control.successor.<namespace>`
-binding the retirement revision, epoch, registered identity, database and new
-history. Controllers pin the accepted grant revision and recheck JetStream
-when routing requests. The retired owner stays fenced across restarts.
+**Planned switchover.** `switchover b REV` (Go: `Runtime.Switchover`) runs on
+the owner after `drain`. It checks the final native cut against the namespace
+policy, every nominated standby's receipt and the target's application. It
+persists its local fence, then records the target and next epoch in the
+placement with a conditional update. An ordinary `fence-owner` names no
+successor.
 
-Only the private qualification runtime follows this grant. It supports a
-single planned handoff. Remaining replicas install a fresh bootstrap and
-report progress against the new assignment. Bootstrap, envelope and
-acknowledgement streams for the successor require three replicas. The
+The target promotes itself when it reads that terminal record, at startup or
+on its next reconcile. It rechecks its registration, the standby generation,
+history and positions, and records the generation in controller Zova before
+native promotion. It then enables a new history and publishes the successor
+placement with a conditional update, so each terminal record yields at most
+one successor. An interrupted promotion resumes on restart. A failure leaves
+the namespace offline on that node; `retry-open` retries it. Remaining
+standbys install a fresh bootstrap from the new history. Bootstrap, envelope
+and acknowledgement streams for a successor require three replicas. The
 handoff is refused if removing the target from the standby list would break
 the namespace policy.
 
-For one outstanding prepared participant, the target must be the sole
-nominated candidate. The decision must already be durable. The target checks
-the original vote, resolves the same XID before enabling a new history, and
-records the resolution under the new grant after all remaining replicas
-receive the covering cut. Ordinary writes wait for transaction completion.
-The retired copy stays quarantined and the successor retains the native
-outcome. Undecided work, missing evidence and prepared transfers requiring
-individual publication block the handoff.
+**Promotion after revocation.** `promote REV` (Go: `Runtime.Promote`) runs on
+a nominated standby after `revoke-owner`, with the revoked record's revision.
+The standby must hold exactly the revoked `fence_token`: received and applied
+at that position on the same history. It then names itself in the revoked
+record and promotes as above. The conditional update admits one successor. A
+standby that is behind gets `ErrStandbyBehind`. A namespace that was never
+confirmed has no cut and cannot be promoted.
 
-The tests cover competing nominees, a partitioned successor, an abrupt exit
+This is authoritative history fencing, not storage fencing. An isolated owner
+can still commit locally after revocation. That work was never confirmed, so
+it was never acknowledged, published or counted as a vote. The successor
+forks a new history at the cut, and the old lineage's envelopes and epoch are
+rejected. The stale commits stay only in the revoked owner's local file.
+
+**Retired owners.** A node whose grant was fenced or revoked never hosts the
+namespace again, even after restart. Once a successor exists, it detaches
+and forwards requests. Requests carrying an older ownership epoch fail with
+`ErrOwnershipEpoch`.
+
+**Prepared transactions.** A planned switchover with one outstanding prepared
+participant requires the target to be the sole nominated candidate and the
+decision to be durable. The successor checks the original vote, resolves the
+same XID before enabling its new history, and records the resolution under
+its grant after remaining standbys receive the covering cut. While the
+placement carries that participant, writes, membership changes, switchover
+and revocation wait. Undecided work, missing evidence and prepared transfers
+needing individual publication block the handoff. A prepared participant
+inside a revoked cut blocks promotion; the namespace stays offline.
+
+The tests cover repeated handoffs, membership changes on a successor,
+revocation of an isolated successor that keeps committing locally, competing
+nominees, a partitioned successor, interrupted promotions, an abrupt exit
 after promotion, and simultaneous loss and restart of three broker processes.
-They do not establish multi-host durability, power-loss survival or fencing
-of an unreachable owner. Public transfer and automatic failover remain
-disabled pending qualification and stable Zova 2.0.
+They run on one Fedora host. They do not establish multi-host durability,
+power-loss survival or physical fencing of an unreachable owner. Automatic
+failover is disabled. Production use waits for qualification and stable Zova
+2.0.
 
 ## Local guarantees
 
@@ -603,8 +635,8 @@ disabled pending qualification and stable Zova 2.0.
   commits and the writer stays healthy. A conflicting batch is retried whole a
   bounded number of times; otherwise retry the same request.
 - A minimum sequence on a read waits for local progress. Status reports local
-  readiness only. Managed revocation fences acknowledgements, not storage, and
-  no failover is enabled.
+  readiness only. Managed revocation fences acknowledgements, not storage.
+  Promotion is operator-triggered; there is no automatic failover.
 
 ## Transport development
 

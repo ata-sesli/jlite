@@ -73,12 +73,19 @@ func TestSuccessorRouting(t *testing.T) {
 	if grant.Owner != "replica" || grant.Revision <= terminal.Revision || grant.OwnershipEpoch != terminal.OwnershipEpoch || len(grant.Replicas) != 1 || grant.Replicas[0] != "other" || grant.Policy != p.Policy {
 		t.Fatal(grant)
 	}
+	if g := grant.Grant; g == nil || g.Revision != terminal.Revision || g.Cut != terminal.FenceToken || g.Source != "owner" || grant.fenced() {
+		t.Fatal(grant)
+	}
 	c = switchOpen(t, cd, switchConfig("other"), o)
 	a = switchOpen(t, ad, switchConfig("owner"), o)
-	if _, err = a.Write(ctx, req); !errors.Is(err, ErrOwnerFenced) {
+	// The retired owner neither serves nor rejoins; it forwards at most.
+	if _, err = a.node(name); !errors.Is(err, ErrNotAssigned) {
 		t.Fatalf("returning writer: %v", err)
 	}
 	req.OwnershipEpoch = p.OwnershipEpoch
+	if _, err = a.Write(ctx, req); err == nil {
+		t.Fatal("retired epoch accepted")
+	}
 	if _, err = b.Write(ctx, req); !errors.Is(err, ErrOwnershipEpoch) {
 		t.Fatal(err)
 	}
@@ -97,12 +104,12 @@ func TestSuccessorRouting(t *testing.T) {
 	checkNative(t, a.Close())
 	checkNative(t, b.Close())
 	checkNative(t, c.Close())
-	base := transferID{bootstrap: true, namespace: name, grant: grant.grant, history: grant.grant.History}
+	base := transferID{bootstrap: true, namespace: name, grant: grant.Grant, history: grant.Grant.History}
 	boot := base.streamName()
 	base.bootstrap = false
 	restart(controlName, boot, base.streamName(), base.ackStream())
 	a = switchOpen(t, ad, switchConfig("owner"), o)
-	if _, err = a.Write(ctx, req); !errors.Is(err, ErrOwnerFenced) {
+	if _, err = a.node(name); !errors.Is(err, ErrNotAssigned) {
 		t.Fatalf("broker crash revived old grant: %v", err)
 	}
 	b = switchOpen(t, bd, switchConfig("replica"), o)
@@ -236,8 +243,11 @@ func TestSuccessorPrepared(t *testing.T) {
 			_, err = b.Write(ctx, WriteRequest{Namespace: "alpha", RequestID: "next", Mutations: txBatch("next")["alpha"]})
 			checkNative(t, err)
 			a = switchOpen(t, ad, cfg("owner"), o)
-			if _, err = a.Get(ReadRequest{Namespace: "alpha", Key: "key"}); !errors.Is(err, ErrOwnerFenced) {
+			if _, err = a.node("alpha"); !errors.Is(err, ErrNotAssigned) {
 				t.Fatal(err)
+			}
+			if final, e := b.Placement(ctx, "alpha"); e != nil || final.Prepared != nil || final.Owner != "replica" {
+				t.Fatal(final, e)
 			}
 		})
 	}
@@ -335,7 +345,8 @@ func TestSuccessorCompetitionAndPartition(t *testing.T) {
 	if _, err = c.Write(ctx, req); !errors.Is(err, ErrOwnerUnreachable) {
 		t.Fatalf("standby write: %v", err)
 	}
-	if _, err = a.Write(ctx, req); !errors.Is(err, ErrOwnerFenced) {
+	checkNative(t, a.RetryOpen(ns))
+	if _, err = a.node(ns); !errors.Is(err, ErrNotAssigned) {
 		t.Fatal(err)
 	}
 	checkNative(t, b.Close())

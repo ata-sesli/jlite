@@ -120,8 +120,6 @@ func (c *controller) plan(cfg Config) (err error) {
  CREATE TABLE IF NOT EXISTS promotion_work (
  namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT NOT NULL,
  database_id TEXT NOT NULL, sequence INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS successor_work (
- namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, grant_record TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS placements (
  namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, assignment TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('pending','active','removed')));

@@ -120,12 +120,10 @@ func (l *replicationLink) load() (found bool, err error) {
 			return false, ErrIdentityMismatch
 		}
 		if stored.Owner != g.Node {
-			fence, e := l.ctl.fence(l.base.namespace)
-			if e != nil {
-				return false, e
-			}
-			cut, e := decodeToken(fence.FenceToken)
-			if e != nil || fence.Owner != stored.Owner || fence.Successor != g.Node || cut.HistoryID != stored.History || stored.Set == "" {
+			// The successor exports from the standby generation it promoted.
+			// A standby of an earlier lineage installs the new history.
+			cut, e := decodeToken(g.Cut)
+			if l.cfg.NodeID == g.Node && (e != nil || stored.Owner != g.Source || cut.HistoryID != stored.History || stored.Set == "") {
 				return false, ErrIdentityMismatch
 			}
 			l.previousBinding = data
@@ -182,7 +180,7 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 	l := &replicationLink{
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller,
-		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true, grant: p.grant},
+		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true, grant: p.Grant},
 		done: make(chan struct{}), changed: make(chan struct{}),
 	}
 	if r.options.RefreshBytes != 0 {

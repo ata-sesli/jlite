@@ -484,7 +484,7 @@ The [authority chain](README.md#authority-confirmation-and-revocation) adds revo
 
 `TestAuthorityCostDiagnostic` (opt-in through `JLITE_AUTHORITY_DIAGNOSTIC_OUTPUT`) compares 1,024 writes against `ab45f81` on one Fedora host with a single local broker using `SyncAlways`. It covers 1 or 32 mutations per request and 1, 8 or 64 callers, with six samples per case. Median throughput moved between −10% and +15%, in both directions and within run-to-run variation on a shared host. A single conditional append measured 0.1–0.7 ms. The measurement does not cover a networked or three-replica control stream, where each confirmed batch adds a broker round trip and its replication.
 
-This is acknowledgement fencing, not storage fencing. An isolated owner can commit admitted work locally and serve reads until it observes the revocation. A successor grant cannot be revoked. Unplanned promotion stays disabled until Phase 8 builds a successor from the revoked cut and shows that stale-owner commits cannot enter its history.
+This is acknowledgement fencing, not storage fencing. An isolated owner can commit admitted work locally and serve reads until it observes the revocation. Phase 8 builds a successor from the revoked cut, which excludes those commits, and allows revoking a successor.
 
 - [ ] Register stable node identities.
 - [ ] Store versioned namespace assignments and reconcile them with local state.
@@ -531,7 +531,7 @@ Support atomic commitment across independently owned Zova namespaces. Zova provi
 
 `Runtime.Transact`, `TransactionStatus`, `ProvisionTransactions`, the CLI commands and the managed transaction worker are experimental. The single-host tests above qualify them; they are not production-ready.
 
-The checklist below tracks release qualification. Production use of distributed transactions still waits for durability at each acknowledgement level, safe promotable membership changes, authoritative decision storage on independent failure domains and stable Zova 2.0. Promotion and automatic failover also wait for the Phase 8 successor cut. Revalidate all assumed APIs and guarantees against stable Zova 2.0.
+The checklist below tracks release qualification. Production use of distributed transactions still waits for durability at each acknowledgement level, safe promotable membership changes, authoritative decision storage on independent failure domains and stable Zova 2.0. Production use of switchover and promotion also waits for multi-host qualification. Automatic failover stays disabled. Revalidate all assumed APIs and guarantees against stable Zova 2.0.
 
 #### Authoritative decision storage
 
@@ -644,17 +644,25 @@ Move writable ownership without losing required committed or prepared state.
 
 **Qualification update — 2026-12-18.** Phase 6–7 tests exercise loss of the decision leader after commit, replacement of placement authority and loss of a local hold. The transaction harness requires three replicas for both authority streams. These checks use one process for the brokers and leave independent failure domains and production durability unqualified.
 
-The [planned switchover experiment](README.md#planned-switchover-qualification) now exercises one cooperative handoff through a private managed runtime. JetStream binds the successor grant to the terminal placement and new history. Controller Zova pins the revision and verified generation. The runtime reconciles remaining replicas, preserves the namespace policy and rejects the retired owner.
+The [planned switchover experiment](README.md#ownership-transfer) now exercises one cooperative handoff through a private managed runtime. JetStream binds the successor grant to the terminal placement and new history. Controller Zova pins the revision and verified generation. The runtime reconciles remaining replicas, preserves the namespace policy and rejects the retired owner.
+
+**Promotion core — 2026-12-18.** [Ownership transfer](README.md#ownership-transfer) is public and experimental. The successor grant moved from a separate subject into the placement record, so a successor is a regular owner: it changes membership, hands off again, can be revoked and serves transactions. Each handoff adds one to the ownership epoch. A conditional update from the terminal record's revision admits one successor per terminal record. A node whose grant was fenced or revoked never hosts the namespace again; once a successor exists it detaches and forwards.
+
+- `Runtime.Switchover` and `switchover` hand a drained owner's grant to a nominated standby. The target promotes itself when it reads the terminal record and resumes an interrupted promotion on restart.
+- `Runtime.Promote` and `promote` take over a revoked namespace. The caller must be a nominated candidate whose closed standby holds exactly the revoked `fence_token`, received and applied on the same history. It names itself in the revoked record and promotes the same way. A prepared participant inside the cut blocks promotion and leaves the namespace offline; no candidate can do better because every copy of the cut holds it.
+- While a successor record carries a prepared participant, writes, membership changes, switchover and revocation wait for the transaction to complete.
+- Automatic failover is deferred. Nothing calls `Promote` on its own.
 
 | Qualification test | Evidence |
 |---|---|
-| `TestPlannedSwitchover` | Reopen after abrupt process exit between native promotion and grant publication. |
-| `TestSuccessorInterruptedGrant` | Resume from a persisted generation check and from a published grant. Reject a replay at a later stream revision while serving and on restart. |
+| `TestPlannedSwitchover` | Public switchover. The target's process exits after native promotion; on restart it finishes the promotion while opening. The retired owner detaches and its epoch is rejected on the new history. |
+| `TestSuccessorInterruptedGrant` | Halt after the generation check and after enabling the new history; each restart resumes. A replayed terminal record takes the namespace offline and neither lineage serves. |
 | `TestSuccessorRouting` | Resume from retirement, rebuild a follower, preserve applied acknowledgement and retry identity through a three-process broker restart. |
-| `TestSuccessorPrepared` | Keep undecided work held. Recover a recorded commit or abort on the sole nominee and acknowledge resolution on the new history. |
-| `TestSuccessorCompetitionAndPartition` | Select one winner, reject the returning owner and deny new writes when the successor loses contact with JetStream. |
+| `TestSuccessorPrepared` | Keep undecided work held. Recover a recorded commit or abort on the sole nominee, acknowledge resolution on the new history and clear the carried participant. |
+| `TestSuccessorCompetitionAndPartition` | Select one winner, keep the returning owner detached and deny new writes when the successor loses contact with JetStream. |
+| `TestPromotionLineage` | Four nodes. Switch over, add a standby and nominate on the successor, then isolate and revoke it while it commits locally past the cut. An unnominated standby and a stale revision cannot promote. The promoted candidate starts a new history at the cut, the stale commit stays only in the revoked owner's file, the remaining standby applies the new lineage, the revoked epoch is rejected and both retired owners stay out after restart. |
 
-The process tests share one Fedora host. They leave multi-host durability, independently enforceable fencing of unreachable writers, unrestricted promotable membership changes and stable Zova validation open. Public routing to a new owner, distributed transactions and automatic failover remain disabled. The release checklist below is unchanged.
+The process tests share one Fedora host. They leave multi-host durability, power-loss survival, unrestricted promotable membership changes and stable Zova validation open. Automatic failover remains disabled.
 
 #### Planned transfer
 
@@ -682,16 +690,17 @@ Automatic promotion requires proof that the previous owner is fenced, the target
 - No client received a confirmed result for work beyond the cut.
 - Tests show that stale-owner activity after revocation cannot contaminate the successor's authoritative state.
 
-Unplanned promotion stays disabled until these pass.
+Operator-triggered promotion is enabled experimentally on this basis (`TestPromotionLineage`, together with the Phase 6 authority tests and the Phase 7 fixed-ownership rules). Automatic failover additionally needs failure detection and candidate selection, and stays disabled.
 
 Zova's planned promotion mechanism moves path overrides into node-local state so a prepared hold on the main member need not block promotion. See [#402](https://github.com/ata-sesli/zova/issues/402), [#406](https://github.com/ata-sesli/zova/issues/406), and [#416](https://github.com/ata-sesli/zova/issues/416).
 
-- [ ] Implement promotion eligibility checks and planned switchover.
-- [ ] Enforce fencing during transfer.
-- [ ] Recover interrupted promotion.
-- [ ] Reconcile outstanding prepared transactions.
-- [ ] Rebootstrap followers against the new history.
-- [ ] Reject returning stale owners.
+- [x] Implement promotion eligibility checks and planned switchover.
+- [x] Enforce fencing during transfer.
+- [x] Recover interrupted promotion.
+- [x] Reconcile outstanding prepared transactions.
+- [x] Rebootstrap followers against the new history.
+- [x] Reject returning stale owners.
+- [x] Promote from a revoked owner's cut on operator request.
 - [ ] Introduce automatic failover only after the successor-cut proofs above and the phase 7 decision-store guarantees pass safety qualification.
 
 **Completion criterion** — Ownership transfers safely with ordinary writes and outstanding distributed transactions.
@@ -936,7 +945,7 @@ These exclusions bound the first strategy and release plan. They do not restrict
 | Initial concurrency | One batching writer per written member, multi-writer CWAL across members, and read-only handles for reads |
 | Distributed commit | Two-phase commit using native prepared transactions |
 | Transaction decision storage | Dedicated replicated JetStream records with verified single-decision semantics and safe retention |
-| Failover | Planned transfer first. Require authoritative history fencing with a safe successor cut, and authoritative decision storage, before unplanned promotion or automatic failover. Fixed-ownership transactions do not wait for failover. |
+| Failover | Planned transfer first. Unplanned promotion uses authoritative history fencing from the revoked cut and is operator-triggered. The successor grant lives in the placement record, and former owners never rejoin. Automatic failover is deferred. Fixed-ownership transactions do not wait for failover. |
 | Change subscriptions | Native Zova change tracking |
 | Legacy compatibility | Clean protocol break |
 

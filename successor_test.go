@@ -331,8 +331,9 @@ func TestSuccessorCompetitionAndPartition(t *testing.T) {
 	if _, err = b.Write(ctx, req); err == nil {
 		t.Fatal("isolated successor admitted write")
 	}
-	if _, err = c.Write(ctx, req); !errors.Is(err, ErrNotOwner) {
-		t.Fatalf("standby took over: %v", err)
+	// The standby forwards to the isolated successor instead of taking over.
+	if _, err = c.Write(ctx, req); !errors.Is(err, ErrOwnerUnreachable) {
+		t.Fatalf("standby write: %v", err)
 	}
 	if _, err = a.Write(ctx, req); !errors.Is(err, ErrOwnerFenced) {
 		t.Fatal(err)

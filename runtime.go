@@ -17,6 +17,7 @@ type Runtime struct {
 	writes          int
 	drained         chan struct{} // non-nil once admission stops, closed after the last Write returns
 	cluster         *cluster
+	rpc             forwardRPC
 	dir             string
 	options         NodeOptions
 	reconcile       sync.Mutex   // serialize opens and shutdown, never held by requests
@@ -69,6 +70,12 @@ func openRuntime(dir string, cfg Config, o NodeOptions, qualifyTransfer bool) (*
 		return nil, fmt.Errorf("open controller: %w", err)
 	}
 	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
+	if r.forwarding() {
+		if err = validateConnectionOptions(o.Broker); err != nil {
+			return nil, errors.Join(err, c.close())
+		}
+		r.startRPC()
+	}
 	if cfg.ClusterID != "" {
 		r.qualifyTransfer = qualifyTransfer
 		r.cluster = &cluster{}
@@ -220,8 +227,14 @@ func (r *Runtime) node(namespace string) (*Node, error) {
 	return nil, ErrNotAssigned
 }
 
-// Write routes to the request's namespace; see Node.Write.
+// Write routes to the request's namespace; see Node.Write. A node that does
+// not own the namespace forwards the request to the current owner when it has
+// a broker connection.
 func (r *Runtime) Write(ctx context.Context, request WriteRequest) (WriteResult, error) {
+	return r.write(ctx, request, true)
+}
+
+func (r *Runtime) write(ctx context.Context, request WriteRequest, forward bool) (WriteResult, error) {
 	r.mu.Lock()
 	if r.drained != nil {
 		r.mu.Unlock()
@@ -231,29 +244,48 @@ func (r *Runtime) Write(ctx context.Context, request WriteRequest) (WriteResult,
 	r.mu.Unlock()
 	defer r.finishWrite()
 	n, err := r.assignedNode(ctx, request.Namespace)
-	if err != nil {
+	if err == nil {
+		var result WriteResult
+		if result, err = n.Write(ctx, request); !errors.Is(err, ErrNotOwner) {
+			return result, err
+		}
+	}
+	if !forward {
 		return WriteResult{}, err
 	}
-	return n.Write(ctx, request)
+	reply, err := r.forward(ctx, err, rpcCall{Write: &request})
+	return reply.Write, err
 }
 
-// Get routes to the request's namespace; see Node.Get.
+// Get routes to the request's namespace; see Node.Get. A node that hosts no
+// copy, or a standby under the owner read policy, forwards to the owner.
 func (r *Runtime) Get(request ReadRequest) (ReadResult, error) {
-	ctx := context.Background()
-	n, err := r.assignedNode(ctx, request.Namespace)
-	if err != nil {
-		return ReadResult{}, err
-	}
-	return n.Get(request)
+	return r.read(context.Background(), request, false, true)
 }
 
-// Read routes to the request's namespace; see Node.Read.
+// Read routes to the request's namespace and forwards like Get; see Node.Read.
 func (r *Runtime) Read(ctx context.Context, request ReadRequest) (ReadResult, error) {
+	return r.read(ctx, request, true, true)
+}
+
+func (r *Runtime) read(ctx context.Context, request ReadRequest, wait, forward bool) (ReadResult, error) {
 	n, err := r.assignedNode(ctx, request.Namespace)
-	if err != nil {
+	if err == nil {
+		var result ReadResult
+		if wait {
+			result, err = n.Read(ctx, request)
+		} else {
+			result, err = n.Get(request)
+		}
+		if !errors.Is(err, ErrNotOwner) {
+			return result, err
+		}
+	}
+	if !forward {
 		return ReadResult{}, err
 	}
-	return n.Read(ctx, request)
+	reply, err := r.forward(ctx, err, rpcCall{Read: &request, Wait: wait})
+	return reply.Read, err
 }
 
 // Status reports one hosted namespace. A namespace that failed to open is

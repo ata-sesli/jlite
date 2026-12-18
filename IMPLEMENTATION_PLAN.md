@@ -314,6 +314,8 @@ jlite.<cluster>.control.<node>
 
 Persist publication checkpoints in controller Zova. Updating transport progress in the source could generate additional replicated commits and create a feedback loop. After restart, reconcile publication against confirmed JetStream data and consumption against native standby positions.
 
+**Phase 3 implementation status.** Owner request forwarding uses Core NATS request/reply on `jlite.v3.rpc.<node>`. A node forwards a write it does not own, and a read it cannot serve, to the owner named by the configuration or the authoritative placement. The forwarded request carries the ownership epoch, so a stale owner rejects it. Errors cross the wire as codes. The forwarding connection reconnects after broker restarts. The three-node run on separate hosts remains open.
+
 **Completion criterion** — A three-node cluster replicates database changes through JetStream and recovers after network and broker interruptions.
 
 ### Phase 4 — Bootstrap, retention, and recovery

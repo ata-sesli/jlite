@@ -167,8 +167,11 @@ func TestManagedStandbyChanges(t *testing.T) {
 	awaitReplication(t, owner, func(s NodeStatus) bool { return len(s.Standbys) == 1 })
 	removed, err := owner.RemoveStandby(ctx, ns, "replica", added.Revision)
 	checkNative(t, err)
-	if _, err = replica.Get(ReadRequest{Namespace: ns, Key: "document"}); !errors.Is(err, ErrNotAssigned) {
-		t.Fatalf("removed standby served read: %v", err)
+	// A removed standby forwards reads to the owner instead of serving its copy.
+	want, err := owner.Get(ReadRequest{Namespace: ns, Key: "document"})
+	checkNative(t, err)
+	if got, err := replica.Get(ReadRequest{Namespace: ns, Key: "document"}); err != nil || got.AppliedSequence != want.AppliedSequence || string(got.Value) != string(want.Value) {
+		t.Fatalf("removed standby read: %+v %v, owner %+v", got, err, want)
 	}
 	checkNative(t, replica.RetryOpen(ns))
 	if len(replica.Namespaces()) != 0 {

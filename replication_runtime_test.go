@@ -49,8 +49,12 @@ func TestRuntimeNativeStandbys(t *testing.T) {
 	}
 	owner := open("owner")
 	replica := open("replica")
-	if _, err := replica.Write(t.Context(), testWrite()); !errors.Is(err, ErrNotOwner) {
-		t.Fatalf("standby write: %v", err)
+	// A standby forwards writes to the owner; retrying the same request on
+	// the owner returns the forwarded commit.
+	forwarded := testWrite()
+	forwarded.RequestID, forwarded.Mutations[0].Value = "first", []byte("first")
+	if res, err := replica.Write(t.Context(), forwarded); err != nil || res.Sequence != 1 {
+		t.Fatalf("forwarded standby write: %+v %v", res, err)
 	}
 	write := func(value string) uint64 {
 		req := testWrite()

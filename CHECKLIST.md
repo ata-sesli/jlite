@@ -1,0 +1,100 @@
+# JLite remaining work
+
+Tracks the parts of [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) that are
+not finished. Phases 2, 4 and 5 have no open items and are left out. Tick an
+item when its code and tests are on `main`.
+
+## Phase 0 — Clean foundation
+
+- [ ] Run the suite on each supported platform and record that
+  replication-capable CWAL works there. Fedora only until macOS or Windows is
+  requested.
+
+## Phase 1 — Local namespace engine
+
+- [x] Create and bind named bound stores with each namespace.
+- [x] Keep request bookkeeping in every member.
+- [x] Config-declared relational tables with insert, upsert, update, delete and
+  read by primary key.
+- [x] Serve reads from read-only handles.
+- [x] Declare the writer's footprint with `BeginPreparable`.
+- [x] Keep the writer healthy on `Busy`, `Conflict` and backpressure; retry a
+  conflicting batch whole.
+- [ ] Run one batching writer per store member (arrives with Phase 10 store
+  mutations).
+- [ ] Measure read latency under writes and same-member versus disjoint-member
+  writers (Phase 12 benchmarks 14 and 15).
+
+## Phase 3 — Distributed transport
+
+- [x] Forward writes and reads from any node to the current owner over
+  `jlite.v3.rpc.<node>`.
+- [x] Reject forwarded requests that reach a stale owner, following the
+  ownership epoch.
+- [x] Document broker permissions for the RPC subjects.
+- [x] Reconnect the forwarding connection after a broker restart.
+- [ ] Run a three-node cluster on separate hosts and recover from network and
+  broker interruptions.
+
+## Phase 6 — Cluster control plane
+
+- [ ] Block or reconcile changes to the promotable standby set while prepare
+  votes or resolutions are open (conditions C2 and C3).
+- [ ] Design and implement fencing of an unreachable owner, with proof that it
+  cannot commit (for example a renewed lease or broker-enforced revocation).
+
+## Phase 7 — Distributed transactions
+
+- [ ] Public transaction API on `Runtime`, the CLI and the request format.
+- [ ] Reclaim decisions after the owner acknowledges the resolution and every
+  promotable standby has received it (condition C5).
+- [ ] Enable transactions once unreachable-owner fencing passes its gate.
+
+## Phase 8 — Ownership transfer and failover
+
+- [ ] Public planned switchover through `Runtime` and the CLI.
+- [ ] Automatic failover: detect, choose, fence, promote and publish the grant.
+
+## Phase 9 — Change tracking and subscriptions
+
+- [ ] Configure tracked tables and register durable consumers.
+- [ ] Read snapshot-consistent change pages.
+- [ ] Publish changes to JetStream on `jlite.<cluster>.changes.<namespace>`.
+- [ ] Acknowledge native progress only after durable publication.
+- [ ] Deduplicate uncertain publications.
+- [ ] Handle expired consumers and reinitialize subscribers.
+- [ ] Expose retained and reclaimable storage.
+- [ ] Enforce tracking budgets.
+- [ ] Move the tracking consumer with ownership.
+
+## Phase 10 — Rich distributed storage
+
+- [ ] Objects: upload, download, streaming writes, content addressing, range
+  reads, standby reads.
+- [ ] Vectors: collections, inserts and updates, exact search on any replica,
+  federated search with bounded merging.
+- [ ] Graphs: nodes and edges, neighbour queries, bounded traversal on a
+  standby.
+- [ ] Relational: controlled query execution and cross-namespace mutations.
+- [ ] One batching writer and request ledger per store; writes to different
+  stores commit concurrently.
+
+## Phase 11 — Online maintenance and rebalancing
+
+- [ ] Coordinate online index builds and observe progress.
+- [ ] Resume interrupted index operations and cancel maintenance safely.
+- [ ] Coordinate database backups.
+- [ ] Move namespaces between nodes.
+- [ ] Monitor storage capacity.
+- [ ] Coordinate schema-version transitions.
+
+## Phase 12 — Observability and qualification
+
+- [ ] Metrics: writes, replication, storage, bootstrap, transactions, change
+  tracking, ownership, recovery.
+- [ ] Failure test: disk exhaustion.
+- [ ] Failure test: out-of-order envelope delivery.
+- [ ] Failure test: broker data loss.
+- [ ] Failure test: network partition across real hosts.
+- [ ] Failure test: expired change-tracking consumer.
+- [ ] Rerun all 15 benchmark rows on native replication.

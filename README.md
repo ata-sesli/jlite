@@ -318,6 +318,23 @@ retired history returns `ErrObsoleteHistory`. Owner status includes per-node
 `Standbys` reports. `SkippedThrough` marks a bootstrap boundary below which
 publication of individual envelopes cannot be inferred.
 
+### Request forwarding
+
+A node with a broker connection accepts requests for any namespace. A write
+on a standby or on a node that hosts no copy goes to the current owner: the
+assignment's owner in static configuration, the authoritative placement when
+managed. Reads go to the owner only when the node hosts no copy, or under the
+`owner` read policy. The request keeps its identity, so retrying it on any
+node returns the original commit. A request without an ownership epoch is
+bound to the owner's current epoch, and an owner that has lost the namespace
+rejects it with `ErrOwnershipEpoch`. Errors keep their kind across the
+forward, so `errors.Is` works as for a local call.
+
+`ErrOwnerUnreachable` means the request never reached the owner and did not
+execute. Any other failure of the forward, such as a timeout, leaves the
+outcome unknown: retry with the same request. A request without a deadline
+gets the broker request timeout plus the namespace's durability timeout.
+
 ### Retrying writes
 
 A nonzero `WriteResult.Sequence` confirms a local commit even when the call
@@ -356,6 +373,11 @@ JLite does not install ACLs.
 - A standby publishes only to `jlite.v3.ack.<namespace>.<history>.<node>` with
   its own node ID. An account with just the old read permissions cannot report
   progress. Never grant a standby another node's acknowledgement subject.
+
+Every node with a broker connection subscribes to its own
+`jlite.v3.rpc.<node>` and needs to answer requests on it (NATS
+`allow_responses`). Grant publish on `jlite.v3.rpc.*` only to cluster nodes:
+a forwarded request has the same authority as a client request on the owner.
 
 Managed nodes also need info and message get for `JLITEV3_CONTROL` and
 publish access to their own `jlite.v3.control.node.<node>`. Only the fixed

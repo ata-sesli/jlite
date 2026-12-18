@@ -219,7 +219,10 @@ Build a reliable standalone storage node before introducing distributed behavior
 - [ ] Support transactional writes and mutation batches.
 - [ ] Preserve request idempotency and conflict detection.
 - [ ] Implement bounded write admission and transaction batching.
-- [ ] Handle Zova transaction conflicts.
+- [ ] Serve reads from read-only handles independent of the write path.
+- [ ] Keep request bookkeeping per member, so disjoint writes share no rows.
+- [ ] Run one batching writer per written member and declare footprints for requests that span members.
+- [ ] Handle Zova `Conflict` by retrying the complete transaction.
 - [ ] Implement graceful shutdown and recovery of interrupted local operations.
 
 | Capability | Initial support |
@@ -230,9 +233,9 @@ Build a reliable standalone storage node before introducing distributed behavior
 | Objects, vectors, and graphs | Subsequent extension |
 | Arbitrary remote SQL | Deferred |
 
-Start with the existing serialized writer and batching model as a local scheduling choice. Keep serialization out of the public API and the distribution contract. Commit mutations, the application sequence, and request results atomically. Keep application sequences independent of replication positions because one envelope may cover multiple commits.
+Use one batching writer per written member as the local scheduling choice. Each writer commits a batch of requests in one transaction, so one fsync covers the batch. Writers on disjoint members commit concurrently under multi-writer CWAL. A request spanning members declares its complete footprint at begin and never relies on OCC. Keep per-member serialization out of the public API and the distribution contract. Commit mutations, request results and per-member progress atomically. Keep application sequences independent of replication positions because one envelope may cover multiple commits.
 
-Measure contention before introducing multiple local writers. Disjoint database members may allow concurrent writes, while shared idempotency and metadata tables may serialize them. On a retryable Zova `Conflict`, retry the complete transaction when safe. One owner can host multiple local writers.
+Serve reads from read-only handles that never wait on a writer's batch or fsync. Keep per-request bookkeeping, including idempotency and sequences, in the member that the request writes, so shared metadata cannot serialize disjoint writers. On a `Conflict`, retry the complete transaction when safe.
 
 **Completion criterion** — A namespace works independently under concurrent access, retries, restarts, and transaction failures.
 
@@ -681,6 +684,8 @@ Expose Zova's broader capabilities through the existing replication infrastructu
 | Graphs | Graph creation, node and edge management, neighbor queries, bounded traversal, and local replica traversal |
 | Relational data | Parameterized operations, schema-aware requests, transactional batches, controlled query execution, and cross-namespace mutations |
 
+Each new store is a member with its own batching writer and request bookkeeping. Writes to different stores of one namespace commit concurrently.
+
 Keep the replication layer independent of these storage types. Treat cross-namespace graph traversal and distributed query planning as separate future projects.
 
 **Completion criterion** — JLite distributes Zova's principal storage types using the same physical replication infrastructure.
@@ -757,6 +762,8 @@ Establish operational correctness and measurable performance. Add diagnostics an
 11. Graph-heavy replication.
 12. Failure recovery under sustained writes.
 13. Online maintenance under sustained writes.
+14. Read latency under sustained writes.
+15. Concurrent writers on the same member versus disjoint members.
 
 Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) to inform engine requirements. Qualify JLite separately for network and distributed failures.
 
@@ -875,7 +882,7 @@ These exclusions bound the first strategy and release plan. They do not restrict
 | Initial read consistency | Local, with optional commit token |
 | Retention policy | Backpressure |
 | Initial placement | Static assignments |
-| Initial concurrency | Serialized batched writer |
+| Initial concurrency | One batching writer per written member, multi-writer CWAL across members, and read-only handles for reads |
 | Distributed commit | Two-phase commit using native prepared transactions |
 | Transaction decision storage | Dedicated replicated JetStream records with verified single-decision semantics and safe retention |
 | Failover | Planned transfer first. Require effective fencing and authoritative decision storage before automatic failover. |

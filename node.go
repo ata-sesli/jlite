@@ -63,6 +63,11 @@ type NodeStatus struct {
 	// Stores reports each store's request ledger. A store write carries
 	// its store's request epoch, not RequestEpoch.
 	Stores []StoreProgress `json:",omitempty"`
+	// DiskBytes is the size of the namespace's database set: main, stores,
+	// their WAL files and its replication history. FreeBytes is what its
+	// file system has left for this process.
+	DiskBytes uint64 `json:",omitempty"`
+	FreeBytes uint64 `json:",omitempty"`
 }
 
 // Node hosts a local namespace. Replicated nodes are opened by Runtime.
@@ -247,6 +252,9 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 				n.status.Stores, err = storeProgress(n.link.reader, a.schema())
 			}
 		}
+		if err == nil {
+			err = n.storageLocked()
+		}
 		n.status.RequestEpoch = state.Sequence / RequestWindow
 		n.status.DatabaseID, n.status.LocalSequence = state.DatabaseID, state.Sequence
 		n.status.Ready = !n.status.Closing && err == nil
@@ -265,6 +273,9 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 	if err == nil {
 		s.Stores, err = storeProgress(w.db, w.schema)
 	}
+	if err == nil {
+		err = n.storageLocked()
+	}
 	s.RequestEpoch = state.Sequence / RequestWindow
 	s.DatabaseID, s.LocalSequence = state.DatabaseID, state.Sequence
 	s.Draining = w.draining
@@ -282,6 +293,15 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 		s.Blocked = failed.Error()
 	}
 	return *s, err
+}
+
+// storageLocked samples the set's size and free space. The caller holds n.mu.
+func (n *Node) storageLocked() (err error) {
+	path := n.pathLocked()
+	if n.status.DiskBytes, err = setBytes(path); err == nil {
+		n.status.FreeBytes, err = freeBytes(path)
+	}
+	return err
 }
 
 // Close stops admission and drains accepted writes before taking final status.

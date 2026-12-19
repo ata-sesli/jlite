@@ -563,7 +563,39 @@ remints the history or promotes a standby on its own.
 Check `LastError` for replication problems. `Ready` refers to local availability.
 Compare `BootstrapCut`, `Published`, `Received` and `Applied` only within the same
 `HistoryID`. They are envelope positions, separate from `LocalSequence`.
-Owner status includes `CopyLagBytes` and `RetainedBytes`.
+Owner status includes `CopyLagBytes` and `RetainedBytes`. Every status
+includes `DiskBytes`, the size of the namespace's database set (main, stores,
+their WAL files and the replication history), and `FreeBytes`, the space its
+file system has left.
+
+### Online maintenance
+
+`Runtime.BuildIndex(ctx, namespace, IndexSpec{Name, Table, Columns, Unique})`
+builds an index on a declared table while writes continue. It runs on the
+owner, on its own handle, in short batches that each hold main's write lock
+for about 40 ms; standbys receive the batches through replication. It
+returns when the index is complete. A canceled context, a drain or a close
+stops it between batches and leaves it resumable: call `BuildIndex` again
+with the same spec, on the same owner or on a successor after switchover. The
+same spec for a completed index succeeds at once; another definition of the
+name fails with `ErrIndexConflict`. A unique index over duplicate keys fails
+with `ErrIndexDuplicate` and leaves nothing. `Runtime.CancelIndexBuild`
+removes an unfinished build, including one running on this runtime, whose
+`BuildIndex` then fails with `ErrIndexCancelled`. It never drops a completed
+index.
+
+`Runtime.Indexes(namespace)` lists the indexes of declared tables and every
+unfinished build, with its state and batch count, on the owner or a standby.
+While this runtime runs a build it also reports the build's progress.
+Table queries use these indexes like any SQLite index.
+
+`Runtime.Backup(ctx, namespace, destination)` copies the namespace's database
+set at one snapshot to a new `.zova` path, on the owner or a standby, on its
+own handle. It never overwrites a file. The result names the request sequence
+the copy holds, and each store's. A namespace whose stores are all named
+`default` is copied into a single file: Zova inlines those stores without
+their request ledgers, so the result lists no stores. The copy has no
+replication history; restoring it into a cluster is not supported yet.
 
 ## Phase 7 transaction qualification
 

@@ -127,11 +127,19 @@ item when its code and tests are on `main`.
 
 ## Phase 11 — Online maintenance and rebalancing
 
-- [ ] Coordinate online index builds and observe progress.
-- [ ] Resume interrupted index operations and cancel maintenance safely.
-- [ ] Coordinate database backups.
-- [ ] Move namespaces between nodes.
-- [ ] Monitor storage capacity.
+- [x] Coordinate online index builds and observe progress. `BuildIndex`,
+  `Indexes`. `TestIndexBuild`.
+- [x] Resume interrupted index operations and cancel maintenance safely:
+  resume on the same owner or a successor after switchover; a drain stops
+  builds. `TestIndexBuild`, `TestIndexSwitchover`.
+- [x] Coordinate database backups on the owner or a standby. `Backup`.
+  `TestIndexBuild`, `TestIndexSwitchover`.
+- [ ] Backups keep store request ledgers when every store is named `default`
+  (Zova inlines such stores without their member tables), and restore a
+  backup into a cluster.
+- [ ] Move namespaces between nodes without draining the whole runtime
+  (switchover drains every namespace the runtime hosts).
+- [x] Monitor storage capacity: `DiskBytes` and `FreeBytes` in `NodeStatus`.
 - [ ] Coordinate schema-version transitions.
 
 ## Phase 12 — Observability and qualification

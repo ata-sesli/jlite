@@ -759,16 +759,18 @@ Keep the replication layer independent of these storage types. Treat cross-names
 
 Operate the cluster while applications remain active.
 
-- [ ] Coordinate online index construction and observe progress.
-- [ ] Resume interrupted index operations and cancel maintenance safely.
-- [ ] Coordinate database backups.
+- [x] Coordinate online index construction and observe progress.
+- [x] Resume interrupted index operations and cancel maintenance safely.
+- [x] Coordinate database backups.
 - [ ] Move namespaces between nodes.
 - [ ] Add and remove replicas.
 - [ ] Drain nodes for maintenance.
-- [ ] Monitor storage capacity.
+- [x] Monitor storage capacity.
 - [ ] Coordinate schema-version transitions.
 
 Initiate index maintenance on the owner and observe its propagation through physical replication. See [#417](https://github.com/ata-sesli/zova/issues/417) and [#419](https://github.com/ata-sesli/zova/issues/419).
+
+**Phase 11 implementation status (maintenance).** `BuildIndex` runs Zova's online index build on the owner, on a separate handle so the build's pauses never hold the writer, for indexes declared by name, table and columns rather than SQL. Batches are ordinary commits on main and replicate physically; the build's durable state replicates with them, so a successor resumes a build its predecessor left. Builds count as writes for draining and stop between batches on a drain, a close, a revocation or a canceled context. `CancelIndexBuild` removes unfinished builds. `Indexes` reports indexes and build states on the owner or a standby. `Backup` copies the set at one snapshot through Zova's backup on a separate read-only handle; when every store is named `default`, Zova inlines the stores and drops jlite's store request ledgers, which needs a Zova change. `NodeStatus` reports the set's size and the free space of its file system. Open: namespace moves without draining the whole runtime (switchover requires a drained runtime), restore of a backup into a cluster, and schema-version transitions.
 
 **Completion criterion** — Common maintenance and placement changes can complete without taking the entire cluster offline.
 

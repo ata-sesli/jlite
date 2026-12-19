@@ -36,6 +36,8 @@ type Runtime struct {
 	hosted          []string
 	nodes           map[string]*Node
 	failed          map[string]error
+	indexMu         sync.Mutex // protects indexRuns
+	indexRuns       map[string]*indexRun
 }
 
 // OpenRuntime reconciles file or JetStream assignments and reopens each hosted namespace. A namespace

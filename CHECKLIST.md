@@ -144,7 +144,14 @@ item when its code and tests are on `main`.
 - [ ] A retired owner can rejoin a moved namespace as a standby (a fenced or
   revoked node never hosts the namespace again).
 - [x] Monitor storage capacity: `DiskBytes` and `FreeBytes` in `NodeStatus`.
-- [ ] Coordinate schema-version transitions.
+- [x] Coordinate schema-version transitions: `ChangeSchema` adds tables and
+  nullable columns in one replicated commit with the next schema version;
+  owner, standbys, change subscriptions and transaction participants read
+  the live schema. `TestChangeSchema`, `TestRuntimeReplicatesStoresAndRows`,
+  `TestIndexSwitchover`, `TestChangeSubscription`, `TestTransactionAPI`.
+- [ ] Non-additive schema changes: dropping, renaming or retyping tables and
+  columns, and adding stores (Zova forbids binding stores while replication
+  is enabled). No CLI command changes a schema.
 
 ## Phase 12 — Observability and qualification
 

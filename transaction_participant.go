@@ -50,6 +50,11 @@ func (w *Writer) prepareTx(id zova.PreparedXID, p *txPart) error {
 	switch outcome {
 	case zova.PreparedOutcomePrepared:
 	case zova.PreparedOutcomeUnknown:
+		// Rows that do not fit the current schema are a deterministic no.
+		if w.schema.checkMutations(p.Mutations) != nil {
+			p.Rejected = true
+			return nil
+		}
 		if err = w.db.BeginPreparable(zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedMain}}); err != nil {
 			return txNativeError(err)
 		}

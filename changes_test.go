@@ -157,6 +157,18 @@ func TestChangeSubscription(t *testing.T) {
 	if r := u.rows["1"]; string(r["name"]) != `"Ada"` || string(r["avatar"]) != `"AAH/"` || string(r["id"]) != "1" {
 		t.Fatalf("row: %v", r)
 	}
+	// A column added to a tracked table reaches subscribers.
+	tables := trackedConfig("owner").Namespaces[0].Tables
+	tables[0].Columns = append(tables[0].Columns, ColumnSpec{Name: "email", Type: "text"})
+	_, err = owner.ChangeSchema(ctx, ns, tables)
+	checkNative(t, err)
+	_, err = owner.Write(ctx, WriteRequest{RequestID: "bo", Namespace: ns, Mutations: []Mutation{{Operation: Insert, Table: "users",
+		Row: row(map[string]string{"id": "2", "name": `"Bo"`, "email": `"bo@x"`})}}})
+	checkNative(t, err)
+	u.until(ctx, func() bool { return u.rows["2"] != nil })
+	if r := u.rows["2"]; string(r["email"]) != `"bo@x"` {
+		t.Fatalf("added column: %v", r)
+	}
 
 	// The subscription is durable: a reopened one resumes without a reset.
 	sub, err = owner.Subscribe(ctx, records)

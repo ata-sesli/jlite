@@ -283,7 +283,7 @@ func (r *Runtime) publishTable(ctx context.Context, js jetstream.JetStream, s je
 		var next ChangeBatch
 		var token string
 		if !reset {
-			next, token, err = n.writer.readChanges(a, table, last.Cursor)
+			next, token, err = n.writer.readChanges(table, last.Cursor)
 			switch zovaStatus(err) {
 			case zova.StatusTrackingExpired, zova.StatusTrackingIncarnationChanged, zova.StatusTrackingConsumerNotFound:
 				reset = true
@@ -510,13 +510,15 @@ func (w *Writer) registerChanges(native string, incarnation int64) (ChangeBatch,
 
 // readChanges reads one page after cursor in one snapshot and the position
 // of that snapshot. Pages are capped below the stream's message size.
-func (w *Writer) readChanges(a Assignment, table string, cursor []byte) (ChangeBatch, string, error) {
+func (w *Writer) readChanges(table string, cursor []byte) (ChangeBatch, string, error) {
 	native := nativeTable(table)
-	spec, _ := a.schema().table(table)
 	for limit := uint32(512); ; limit /= 2 {
 		var page zova.TrackingPage
 		var token string
+		var spec TableSpec
 		err := w.trackingCall(func(db *zova.DB) (err error) {
+			// The columns in force when the page is read.
+			spec, _ = w.schema.table(table)
 			if page, err = db.ReadTrackingPage(native, trackingConsumer, cursor, zova.TrackingReadOptions{Limit: limit}); err != nil {
 				return err
 			}

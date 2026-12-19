@@ -70,14 +70,16 @@ func checkZovaABI() error {
 }
 
 // openWriterDB creates the namespace set with its bound stores, or reopens
-// it. Stores are bound before replication can be enabled, which forbids it.
-func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*zova.DB, *os.File, string, error) {
+// it, and returns the schema in force: the configured one, or a later
+// version that extends it. Stores are bound before replication can be
+// enabled, which forbids it.
+func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*zova.DB, *os.File, string, namespaceSchema, error) {
 	if err := checkZovaABI(); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", schema, err
 	}
 	absolute, lock, err := lockDatabase(path)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", schema, err
 	}
 	var db *zova.DB
 	_, statErr := os.Stat(absolute)
@@ -139,18 +141,28 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*
 	if err == nil {
 		var s WriterState
 		s, err = readWriterState(db)
-		if err == nil && (s.Namespace != namespace || s.NodeID != cfg.NodeID || s.Owner != cfg.NodeID || s.schema != schema.canonical()) {
+		if err == nil && (s.Namespace != namespace || s.NodeID != cfg.NodeID || s.Owner != cfg.NodeID) {
 			err = ErrIdentityMismatch
 		}
+		var live namespaceSchema
+		if err == nil {
+			live, err = parseSchema(s.schema)
+		}
+		if err == nil {
+			if _, e := live.transition(schema); e != nil || live.Version == 0 && live.canonical() != schema.canonical() {
+				err = errors.Join(ErrIdentityMismatch, e)
+			}
+		}
+		schema = live
 	}
 	if err != nil {
 		if db != nil {
 			_ = db.Close()
 		}
 		_ = lock.Close()
-		return nil, nil, "", err
+		return nil, nil, "", schema, err
 	}
-	return db, lock, absolute, nil
+	return db, lock, absolute, schema, nil
 }
 
 // applyMutation applies one mutation inside the caller's transaction.

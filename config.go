@@ -259,8 +259,9 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	case r.Store != "":
 		return fmt.Errorf("%w: a store read names an object, collection or graph", ErrInvalidRequest)
 	case r.Table != "":
-		if _, ok := a.schema().table(r.Table); !ok || r.Key != "" {
-			return fmt.Errorf("%w: a row read needs a declared table", ErrInvalidRequest)
+		// The table is checked against the namespace's current schema.
+		if r.Key != "" {
+			return fmt.Errorf("%w: a row read names a table, not a key", ErrInvalidRequest)
 		}
 		if r.Limit == 0 {
 			if len(r.PrimaryKey) == 0 || len(r.Where) != 0 || len(r.After) != 0 {

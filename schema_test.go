@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -267,6 +268,112 @@ func TestRuntimeReplicatesStoresAndRows(t *testing.T) {
 	got, err := replica.Read(ctx, ReadRequest{Namespace: "project:alpha", Table: "users", PrimaryKey: row(map[string]string{"id": "7"}), MinSequence: res.Sequence})
 	if err != nil || !got.Found || string(got.Row["name"]) != `"Ada"` {
 		t.Fatalf("standby row = %+v %v", got, err)
+	}
+
+	// A schema change reaches the standby with the rows that use it.
+	tables := append(schemaConfig().Namespaces[0].Tables, TableSpec{Name: "teams", PrimaryKey: []string{"id"},
+		Columns: []ColumnSpec{{Name: "id", Type: "integer"}, {Name: "title", Type: "text"}}})
+	_, err = owner.ChangeSchema(ctx, "project:alpha", tables)
+	checkNative(t, err)
+	res, err = owner.Write(ctx, rowWrite("team", Mutation{Operation: Insert, Table: "teams", Row: row(map[string]string{"id": "1", "title": `"core"`})}))
+	checkNative(t, err)
+	got, err = replica.Read(ctx, ReadRequest{Namespace: "project:alpha", Table: "teams", PrimaryKey: row(map[string]string{"id": "1"}), MinSequence: res.Sequence})
+	if err != nil || !got.Found || string(got.Row["title"]) != `"core"` {
+		t.Fatalf("standby new table = %+v %v", got, err)
+	}
+	for _, r := range []*Runtime{owner, replica} {
+		if s, err := r.Schema("project:alpha"); err != nil || s.Version != 1 || len(s.Tables) != 2 {
+			t.Fatalf("schema = %+v %v", s, err)
+		}
+	}
+	if s, err := replica.Status("project:alpha"); err != nil || s.SchemaVersion != 1 {
+		t.Fatalf("standby status = %+v %v", s, err)
+	}
+	if _, err = replica.ChangeSchema(ctx, "project:alpha", tables); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("standby change: %v", err)
+	}
+}
+
+func TestChangeSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "main.zova")
+	cfg := schemaConfig()
+	w, err := OpenWriter(path, "project:alpha", cfg, DefaultWriterOptions())
+	checkNative(t, err)
+	initial := cfg.Namespaces[0].Tables
+	same, changed, err := w.changeSchema(initial)
+	if err != nil || same.Version != 0 || changed {
+		t.Fatalf("unchanged = %+v %v", same, err)
+	}
+	if _, err = w.Write(t.Context(), rowWrite("ada", Mutation{Operation: Insert, Table: "users", Row: row(map[string]string{"id": "1", "name": `"Ada"`})})); err != nil {
+		t.Fatal(err)
+	}
+
+	extend := func(change func([]TableSpec) []TableSpec) []TableSpec {
+		ts := []TableSpec{initial[0]}
+		ts[0].Columns = slices.Clone(initial[0].Columns)
+		return change(ts)
+	}
+	for name, c := range map[string]struct {
+		tables []TableSpec
+		want   error
+	}{
+		"drop table":  {nil, ErrSchemaConflict},
+		"drop column": {extend(func(ts []TableSpec) []TableSpec { ts[0].Columns = ts[0].Columns[:3]; return ts }), ErrSchemaConflict},
+		"change type": {extend(func(ts []TableSpec) []TableSpec { ts[0].Columns[2].Type = "text"; return ts }), ErrSchemaConflict},
+		"not null added": {extend(func(ts []TableSpec) []TableSpec {
+			ts[0].Columns = append(ts[0].Columns, ColumnSpec{Name: "x", Type: "text", NotNull: true})
+			return ts
+		}), ErrSchemaConflict},
+		"reorder": {extend(func(ts []TableSpec) []TableSpec {
+			ts[0].Columns[2], ts[0].Columns[3] = ts[0].Columns[3], ts[0].Columns[2]
+			return ts
+		}), ErrSchemaConflict},
+		"invalid": {extend(func(ts []TableSpec) []TableSpec {
+			ts[0].Columns = append(ts[0].Columns, ColumnSpec{Name: "x", Type: "json"})
+			return ts
+		}), ErrInvalidRequest},
+	} {
+		if _, _, err := w.changeSchema(c.tables); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+
+	added := extend(func(ts []TableSpec) []TableSpec {
+		ts[0].Columns = append(ts[0].Columns, ColumnSpec{Name: "email", Type: "text"})
+		return append(ts, TableSpec{Name: "teams", PrimaryKey: []string{"id"}, Columns: []ColumnSpec{{Name: "id", Type: "integer"}, {Name: "title", Type: "text", NotNull: true}}})
+	})
+	res, changed, err := w.changeSchema(added)
+	if err != nil || res.Version != 1 || !changed {
+		t.Fatalf("change = %+v %v", res, err)
+	}
+	if again, changed, err := w.changeSchema(added); err != nil || again.Version != 1 || changed {
+		t.Fatalf("repeat = %+v %v", again, err)
+	}
+	if got := readUser(t, w, "1"); !got.Found || string(got.Row["email"]) != "null" {
+		t.Fatalf("existing row = %+v", got)
+	}
+	if _, err = w.Write(t.Context(), rowWrite("bo", Mutation{Operation: Insert, Table: "users", Row: row(map[string]string{"id": "2", "name": `"Bo"`, "email": `"bo@x"`})},
+		Mutation{Operation: Insert, Table: "teams", Row: row(map[string]string{"id": "1", "title": `"core"`})})); err != nil {
+		t.Fatal(err)
+	}
+	checkNative(t, w.Close())
+
+	// The namespace reopens at the version it holds; the configuration
+	// still declares version 0.
+	w, err = OpenWriter(path, "project:alpha", cfg, DefaultWriterOptions())
+	checkNative(t, err)
+	if w.schema.Version != 1 || string(readUser(t, w, "2").Row["email"]) != `"bo@x"` {
+		t.Fatalf("reopened at %d", w.schema.Version)
+	}
+	got, err := w.Get(ReadRequest{Namespace: "project:alpha", Table: "teams", PrimaryKey: row(map[string]string{"id": "1"})})
+	if err != nil || string(got.Row["title"]) != `"core"` {
+		t.Fatalf("new table = %+v %v", got, err)
+	}
+	checkNative(t, w.Close())
+	other := schemaConfig()
+	other.Namespaces[0].Tables[0].Columns[2].Type = "text"
+	if _, err = OpenWriter(path, "project:alpha", other, DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
+		t.Fatalf("diverging configuration: %v", err)
 	}
 }
 

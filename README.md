@@ -100,9 +100,11 @@ After correcting a failed open, retry it with
 
 ### Bound stores and relational tables
 
-A namespace can declare bound stores and relational tables. Both are fixed
-when the namespace is created; reopening with a different declaration fails
-with `ErrIdentityMismatch`.
+A namespace can declare bound stores and relational tables. Stores are fixed
+when the namespace is created. The declared tables are the namespace's first
+schema (version 0); `Runtime.ChangeSchema` adds tables and columns later (see
+Online maintenance). Reopening with a declaration that the namespace's
+schema does not extend fails with `ErrIdentityMismatch`.
 
 ```json
 {"namespace": "project:alpha", "owner": "a",
@@ -600,6 +602,23 @@ the copy holds, and each store's. A namespace whose stores are all named
 `default` is copied into a single file: Zova inlines those stores without
 their request ledgers, so the result lists no stores. The copy has no
 replication history; restoring it into a cluster is not supported yet.
+
+`Runtime.ChangeSchema(ctx, namespace, tables)` moves a namespace on its owner
+to `tables`, the complete table list after the change. Only additive changes
+pass: new tables, and nullable columns appended to a table. Dropping or
+renaming a table or column, reordering or retyping columns, changing a key
+or adding a `not_null` column fails with `ErrSchemaConflict`; stores never
+change. The DDL and the next schema version commit in one transaction on
+main and reach standbys through replication, so the owner, standbys, table
+reads, change subscriptions and transaction participants all use the
+namespace's current schema. Existing rows read `null` in an added column. It
+returns like a write, after confirmation and the acknowledgement policy; the
+current tables return the current version and change nothing. A pending
+distributed transaction on the namespace delays the change until it
+resolves. `Runtime.Schema(namespace)` returns the current schema on the
+owner or a standby, and `NodeStatus.SchemaVersion` its version. The
+configuration keeps the tables the namespace was created with. A
+transaction whose rows do not fit a participant's schema aborts.
 
 ## Phase 7 transaction qualification
 

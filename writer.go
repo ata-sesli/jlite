@@ -38,14 +38,16 @@ func DefaultWriterOptions() WriterOptions {
 // main. Transaction calls are serialized on each write handle; reads use
 // read-only handles and never wait for a batch.
 type Writer struct {
-	txHeld       bool
-	managed      bool
-	mu           sync.Mutex
-	db           *zova.DB
-	lock         *os.File
-	path         string
-	cfg          Config
+	txHeld  bool
+	managed bool
+	mu      sync.Mutex
+	db      *zova.DB
+	lock    *os.File
+	path    string
+	cfg     Config
+	// schema is written under mu and schemaMu, and read under either.
 	schema       namespaceSchema
+	schemaMu     sync.RWMutex
 	scope        zova.PreparableScope
 	namespace    string
 	options      WriterOptions
@@ -115,8 +117,7 @@ func openWriter(path, namespace string, cfg Config, options WriterOptions, manag
 		return nil, ErrReplicationUnavailable
 	}
 	cfg = cfg.normalized()
-	schema := a.schema()
-	db, lock, absolute, err := openWriterDB(path, namespace, cfg, schema)
+	db, lock, absolute, schema, err := openWriterDB(path, namespace, cfg, a.schema())
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +543,7 @@ func (w *Writer) Get(r ReadRequest) (result ReadResult, err error) {
 				return ErrNotApplied
 			}
 		}
-		result, err = readLocal(db, w.schema, r, w.cfg.Limits)
+		result, err = readLocal(db, w.liveSchema(), r, w.cfg.Limits)
 		return err
 	})
 	return result, err

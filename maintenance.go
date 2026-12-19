@@ -166,7 +166,7 @@ func (r *Runtime) BuildIndex(ctx context.Context, namespace string, spec IndexSp
 	if err != nil {
 		return err
 	}
-	target, err := spec.sql(w.schema)
+	target, err := spec.sql(w.liveSchema())
 	if err != nil {
 		return err
 	}
@@ -489,11 +489,15 @@ func (n *Node) withDB(fn func(*zova.DB, namespaceSchema) error) error {
 	if n.status.Closing {
 		return ErrNodeClosed
 	}
-	a, err := n.link.cfg.assignment(n.status.Namespace)
+	state, err := readWriterState(n.link.reader)
 	if err != nil {
 		return err
 	}
-	return fn(n.link.reader, a.schema())
+	s, err := n.replicaSchemaLocked(state.schema)
+	if err != nil {
+		return err
+	}
+	return fn(n.link.reader, s)
 }
 
 // path is the main member of the node's current database set. The caller

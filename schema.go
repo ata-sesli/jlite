@@ -34,8 +34,8 @@ type StoreSpec struct {
 }
 
 // TableSpec declares one relational table in the namespace's main member.
-// Tables are created with the namespace; a different declaration on reopen
-// is rejected.
+// The configuration declares the tables a namespace is created with;
+// Runtime.ChangeSchema adds tables and columns later.
 type TableSpec struct {
 	Name       string       `json:"name"`
 	Columns    []ColumnSpec `json:"columns"`
@@ -52,10 +52,13 @@ type ColumnSpec struct {
 
 var storeRoles = map[string]zova.StoreRole{"object": zova.StoreRoleObject, "vector": zova.StoreRoleVector, "graph": zova.StoreRoleGraph}
 
-// namespaceSchema is the part of an assignment fixed at namespace creation.
+// namespaceSchema is a namespace's stores and tables. The assignment holds
+// version 0, the schema the namespace is created with; the namespace's state
+// holds the current version.
 type namespaceSchema struct {
-	Stores []StoreSpec `json:"stores,omitempty"`
-	Tables []TableSpec `json:"tables,omitempty"`
+	Stores  []StoreSpec `json:"stores,omitempty"`
+	Tables  []TableSpec `json:"tables,omitempty"`
+	Version uint64      `json:"version,omitempty"`
 }
 
 func (a Assignment) schema() namespaceSchema {

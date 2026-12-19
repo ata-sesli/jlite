@@ -29,7 +29,9 @@ func DefaultNodeOptions() NodeOptions {
 
 // Ready describes the local database only.
 type NodeStatus struct {
-	Draining           bool `json:",omitempty"`
+	Draining bool `json:",omitempty"`
+	// SchemaVersion is the namespace's schema version as this node holds it.
+	SchemaVersion      uint64 `json:",omitempty"`
 	OwnershipEpoch     uint64
 	PlacementError     string `json:",omitempty"`
 	AssignmentRevision uint64 `json:",omitempty"`
@@ -82,6 +84,9 @@ type Node struct {
 	authEnd   error
 	// tracked is set once the change publisher reconciled native tracking.
 	tracked bool
+	// A standby's schema, parsed from schemaRaw, its replica's state.
+	schema    namespaceSchema
+	schemaRaw string
 }
 
 func OpenNode(path, namespace string, cfg Config, o NodeOptions) (*Node, error) {
@@ -116,12 +121,19 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 	if errors.Is(err, ErrWriterClosed) {
 		return WriteResult{}, ErrNodeClosed
 	}
-	if err != nil || n.link == nil {
-		return result, err
+	if err == nil {
+		err = n.settle(ctx, &result)
 	}
-	// Three separate facts: the local commit above, its authoritative
-	// confirmation, and the policy's durability acknowledgement. One
-	// deadline covers the last two.
+	return result, err
+}
+
+// settle waits after a local commit. Three separate facts: the local
+// commit, its authoritative confirmation, and the policy's durability
+// acknowledgement. One deadline covers the last two.
+func (n *Node) settle(ctx context.Context, result *WriteResult) error {
+	if n.link == nil {
+		return nil
+	}
 	p := n.link.policy
 	timeout := time.Duration(p.TimeoutMS) * time.Millisecond
 	if timeout == 0 {
@@ -132,20 +144,20 @@ func (n *Node) Write(ctx context.Context, r WriteRequest) (WriteResult, error) {
 	if n.link.auth != nil {
 		pos, err := decodeToken(result.CommitToken)
 		if err != nil {
-			return result, err
+			return err
 		}
 		if err = n.waitConfirmed(ctx, pos); err != nil {
-			return result, err
+			return err
 		}
 		result.Confirmed = true
 	}
 	if p.Write != "local" {
-		if err = n.waitDurability(ctx, p, result.CommitToken); err != nil {
-			return result, err
+		if err := n.waitDurability(ctx, p, result.CommitToken); err != nil {
+			return err
 		}
 		result.Acknowledged = p.Write
 	}
-	return result, nil
+	return nil
 }
 
 // revoked reports an owner that can no longer confirm. It may hold local
@@ -190,9 +202,18 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 				return result, ErrNotApplied
 			}
 		}
-		var a Assignment
-		if a, err = n.link.cfg.assignment(r.Namespace); err == nil {
-			result, err = readLocal(n.link.reader, a.schema(), r, n.link.cfg.Limits)
+		var state WriterState
+		var s namespaceSchema
+		if state, err = readWriterState(n.link.reader); err == nil {
+			// Wait before naming tables: a table can arrive with the main
+			// sequence the caller waits for. Stores count their own.
+			if r.Table != "" && state.Sequence < r.MinSequence {
+				return ReadResult{AppliedSequence: state.Sequence}, ErrNotApplied
+			}
+			s, err = n.replicaSchemaLocked(state.schema)
+		}
+		if err == nil {
+			result, err = readLocal(n.link.reader, s, r, n.link.cfg.Limits)
 		}
 	} else {
 		result, err = n.writer.Get(r)
@@ -246,12 +267,14 @@ func (n *Node) Status() (NodeStatus, error) {
 func (n *Node) snapshotLocked() (NodeStatus, error) {
 	if n.writer == nil {
 		state, err := readWriterState(n.link.reader)
+		var schema namespaceSchema
 		if err == nil {
-			var a Assignment
-			if a, err = n.link.cfg.assignment(n.status.Namespace); err == nil {
-				n.status.Stores, err = storeProgress(n.link.reader, a.schema())
-			}
+			schema, err = n.replicaSchemaLocked(state.schema)
 		}
+		if err == nil {
+			n.status.Stores, err = storeProgress(n.link.reader, schema)
+		}
+		n.status.SchemaVersion = schema.Version
 		if err == nil {
 			err = n.storageLocked()
 		}
@@ -279,6 +302,7 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 	s.RequestEpoch = state.Sequence / RequestWindow
 	s.DatabaseID, s.LocalSequence = state.DatabaseID, state.Sequence
 	s.Draining = w.draining
+	s.SchemaVersion = w.schema.Version
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
 	failed := w.failed
 	for _, c := range w.storeWriters() {

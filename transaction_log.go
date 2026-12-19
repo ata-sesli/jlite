@@ -142,10 +142,8 @@ func (t *txSite) validate(d txRecord) error {
 			if err != nil || len(wire) > t.r.cfg.Limits.MaxRequestBytes {
 				return ErrInvalidRequest
 			}
+			// Each participant checks rows against its current schema.
 			if err := request.Validate(t.r.cfg.Limits); err != nil {
-				return err
-			}
-			if err := a.schema().checkMutations(p.Mutations); err != nil {
 				return err
 			}
 		}

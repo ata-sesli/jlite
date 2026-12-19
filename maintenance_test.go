@@ -219,6 +219,11 @@ func TestIndexSwitchover(t *testing.T) {
 	checkNative(t, err)
 	p, err = a.NominateStandby(ctx, ns, "replica", p.Revision)
 	checkNative(t, err)
+	// A schema change survives the switchover.
+	tables := indexConfig("owner").Namespaces[0].Tables
+	tables[0].Columns = append(tables[0].Columns, ColumnSpec{Name: "email", Type: "text"})
+	_, err = a.ChangeSchema(ctx, ns, tables)
+	checkNative(t, err)
 	checkNative(t, a.Drain(ctx))
 	if err = a.BuildIndex(ctx, ns, byScore); !errors.Is(err, ErrDraining) {
 		t.Fatalf("build on a drained owner: %v", err)
@@ -234,6 +239,9 @@ func TestIndexSwitchover(t *testing.T) {
 	}
 	checkNative(t, err)
 	sendWrite(t, ctx, b, userRows("after", 500, 510))
+	if s, err := b.Schema(ns); err != nil || s.Version != 1 || len(s.Tables[0].Columns) != len(tables[0].Columns) {
+		t.Fatalf("successor schema: %+v %v", s, err)
+	}
 	checkNative(t, b.BuildIndex(ctx, ns, byScore))
 	if states := indexStates(t, b); !maps(states, "users_by_name", "users_by_score") {
 		t.Fatalf("successor indexes %v", states)

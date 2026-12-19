@@ -24,6 +24,18 @@ func txTableConfig(node string) Config {
 	return c
 }
 
+func awaitFree(t *testing.T, r *Runtime, namespace string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for errors.Is(r.controller.requireFree(namespace), errTxHeld) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s still held", namespace)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	checkNative(t, r.controller.requireFree(namespace))
+}
+
 func awaitComplete(t *testing.T, r *Runtime, id string) TransactionResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -99,8 +111,42 @@ func TestTransactionAPI(t *testing.T) {
 			t.Fatalf("%s row: %+v %v", name, v, err)
 		}
 	}
-	if result, err = a.Transact(ctx, rows(Insert)); !errors.Is(err, ErrTransactionAborted) || result.Decision != txAbort {
+	dup := rows(Insert)
+	if result, err = a.Transact(ctx, dup); !errors.Is(err, ErrTransactionAborted) || result.Decision != txAbort {
 		t.Fatalf("duplicate row: %+v %v", result, err)
+	}
+	awaitComplete(t, a, dup.ID)
+
+	// Each participant checks rows against its own current schema.
+	withEmail := txTableConfig("owner").Namespaces[0].Tables
+	withEmail[0].Columns = append(withEmail[0].Columns, ColumnSpec{Name: "email", Type: "text"})
+	_, err = a.ChangeSchema(ctx, "alpha", withEmail)
+	checkNative(t, err)
+	email := func() TransactionRequest {
+		m := Mutation{Operation: Insert, Table: "users", Row: row(map[string]string{"id": "2", "email": `"bo@x"`})}
+		return TransactionRequest{ID: NewTransactionID(), Writes: []TransactionWrite{
+			{Namespace: "beta", Mutations: []Mutation{m}}, {Namespace: "alpha", Mutations: []Mutation{m}}}}
+	}
+	lacking := email()
+	if result, err = a.Transact(ctx, lacking); !errors.Is(err, ErrTransactionAborted) || result.Decision != txAbort {
+		t.Fatalf("column beta lacks: %+v %v", result, err)
+	}
+	awaitComplete(t, a, lacking.ID)
+	_, err = b.ChangeSchema(ctx, "beta", withEmail)
+	checkNative(t, err)
+	// A participant votes no while it still holds a completed transaction.
+	awaitFree(t, a, "alpha")
+	awaitFree(t, b, "beta")
+	added := email()
+	if result, err = a.Transact(ctx, added); err != nil || result.Decision != txCommit {
+		t.Fatalf("added column: %+v %v", result, err)
+	}
+	awaitComplete(t, a, added.ID)
+	for name, r := range map[string]*Runtime{"alpha": a, "beta": b} {
+		v, err := r.Get(ReadRequest{Namespace: name, Table: "users", PrimaryKey: row(map[string]string{"id": "2"})})
+		if err != nil || !v.Found || string(v.Row["email"]) != `"bo@x"` {
+			t.Fatalf("%s added row: %+v %v", name, v, err)
+		}
 	}
 
 	// With beta's owner down, the vote never arrives and the deadline aborts.

@@ -164,7 +164,10 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	}
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
-	if r.drained != nil {
+	r.mu.RLock()
+	draining := r.drained != nil || r.drains[name] != nil
+	r.mu.RUnlock()
+	if draining {
 		return Placement{}, ErrDraining
 	}
 	if r.closed {

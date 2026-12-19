@@ -146,7 +146,12 @@ func replicatedService(t *testing.T, managed bool) {
 		}
 		ctl("nominate-standby", "b", revision())
 		ctl("withdraw-standby", "b", revision())
-		ctl("drain")
+		placed, err := requestSocket(owner, command{Operation: "placement"})
+		if err != nil || placed.Placement == nil {
+			t.Fatalf("placement %+v: %v", placed, err)
+		}
+		// A namespace drain is enough to fence its owner.
+		ctl("--namespace", placed.Placement.Namespace, "drain")
 		ctl("fence-owner", revision())
 		blocked, err := requestSocket(owner, command{Operation: "status"})
 		if err != nil || blocked.Status == nil || blocked.Status.Ready || blocked.Status.Blocked == "" {

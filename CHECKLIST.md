@@ -137,8 +137,12 @@ item when its code and tests are on `main`.
 - [ ] Backups keep store request ledgers when every store is named `default`
   (Zova inlines such stores without their member tables), and restore a
   backup into a cluster.
-- [ ] Move namespaces between nodes without draining the whole runtime
-  (switchover drains every namespace the runtime hosts).
+- [x] Move namespaces between nodes without draining the whole runtime:
+  `DrainNamespace` (`ctl --namespace NS drain`) satisfies `Switchover` and
+  `FenceOwner`; the runtime's other namespaces keep serving.
+  `TestNamespaceMove`.
+- [ ] A retired owner can rejoin a moved namespace as a standby (a fenced or
+  revoked node never hosts the namespace again).
 - [x] Monitor storage capacity: `DiskBytes` and `FreeBytes` in `NodeStatus`.
 - [ ] Coordinate schema-version transitions.
 

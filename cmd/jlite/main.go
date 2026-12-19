@@ -84,11 +84,19 @@ const readWait = 3 * time.Second
 func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	r := response{}
 	if c.Operation == "drain" {
-		if c.Namespace != "" {
-			return response{Error: "drain applies to the entire node"}
-		}
 		wait, cancel := context.WithTimeout(ctx, 62*time.Second)
 		defer cancel()
+		if c.Namespace != "" {
+			if err := n.DrainNamespace(wait, c.Namespace); err != nil {
+				return response{Error: err.Error()}
+			}
+			s, err := n.Status(c.Namespace)
+			if err != nil {
+				return response{Error: err.Error()}
+			}
+			r.Status = &s
+			return r
+		}
 		if err := n.Drain(wait); err != nil {
 			return response{Error: err.Error()}
 		}

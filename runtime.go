@@ -17,6 +17,8 @@ type Runtime struct {
 	drainComplete   bool
 	writes          int
 	drained         chan struct{} // non-nil once admission stops, closed after the last Write returns
+	drains          map[string]*namespaceDrain
+	inflight        map[string]int // admitted writes by namespace
 	cluster         *cluster
 	rpc             forwardRPC
 	dir             string
@@ -176,7 +178,7 @@ func (r *Runtime) open(p Placement) error {
 		r.failed[a.Namespace] = failure
 	} else {
 		delete(r.failed, a.Namespace)
-		if n.writer != nil && r.drained != nil {
+		if n.writer != nil && (r.drained != nil || r.drains[a.Namespace] != nil) {
 			n.writer.mu.Lock()
 			n.writer.setDraining()
 			n.writer.mu.Unlock()
@@ -241,14 +243,10 @@ func (r *Runtime) Write(ctx context.Context, request WriteRequest) (WriteResult,
 }
 
 func (r *Runtime) write(ctx context.Context, request WriteRequest, forward bool) (WriteResult, error) {
-	r.mu.Lock()
-	if r.drained != nil {
-		r.mu.Unlock()
-		return WriteResult{}, ErrDraining
+	if err := r.admitWrite(request.Namespace); err != nil {
+		return WriteResult{}, err
 	}
-	r.writes++
-	r.mu.Unlock()
-	defer r.finishWrite()
+	defer r.finishWrite(request.Namespace)
 	n, err := r.assignedNode(ctx, request.Namespace)
 	if err == nil {
 		var result WriteResult

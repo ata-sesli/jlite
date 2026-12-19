@@ -762,15 +762,15 @@ Operate the cluster while applications remain active.
 - [x] Coordinate online index construction and observe progress.
 - [x] Resume interrupted index operations and cancel maintenance safely.
 - [x] Coordinate database backups.
-- [ ] Move namespaces between nodes.
-- [ ] Add and remove replicas.
-- [ ] Drain nodes for maintenance.
+- [x] Move namespaces between nodes.
+- [x] Add and remove replicas.
+- [x] Drain nodes for maintenance.
 - [x] Monitor storage capacity.
 - [ ] Coordinate schema-version transitions.
 
 Initiate index maintenance on the owner and observe its propagation through physical replication. See [#417](https://github.com/ata-sesli/zova/issues/417) and [#419](https://github.com/ata-sesli/zova/issues/419).
 
-**Phase 11 implementation status (maintenance).** `BuildIndex` runs Zova's online index build on the owner, on a separate handle so the build's pauses never hold the writer, for indexes declared by name, table and columns rather than SQL. Batches are ordinary commits on main and replicate physically; the build's durable state replicates with them, so a successor resumes a build its predecessor left. Builds count as writes for draining and stop between batches on a drain, a close, a revocation or a canceled context. `CancelIndexBuild` removes unfinished builds. `Indexes` reports indexes and build states on the owner or a standby. `Backup` copies the set at one snapshot through Zova's backup on a separate read-only handle; when every store is named `default`, Zova inlines the stores and drops jlite's store request ledgers, which needs a Zova change. `NodeStatus` reports the set's size and the free space of its file system. Open: namespace moves without draining the whole runtime (switchover requires a drained runtime), restore of a backup into a cluster, and schema-version transitions.
+**Phase 11 implementation status (maintenance).** `BuildIndex` runs Zova's online index build on the owner, on a separate handle so the build's pauses never hold the writer, for indexes declared by name, table and columns rather than SQL. Batches are ordinary commits on main and replicate physically; the build's durable state replicates with them, so a successor resumes a build its predecessor left. Builds count as writes for draining and stop between batches on a drain, a close, a revocation or a canceled context. `CancelIndexBuild` removes unfinished builds. `Indexes` reports indexes and build states on the owner or a standby. `Backup` copies the set at one snapshot through Zova's backup on a separate read-only handle; when every store is named `default`, Zova inlines the stores and drops jlite's store request ledgers, which needs a Zova change. `NodeStatus` reports the set's size and the free space of its file system. `DrainNamespace` drains one namespace on its owner, waiting for its writes, builds and queued batches, and satisfies `Switchover` and `FenceOwner`, so a namespace moves (add standby, nominate, drain the namespace, switch over) while the runtime's other namespaces keep serving. Replicas are added and removed with `AddStandby` and `RemoveStandby` (Phase 6); `Drain` drains a whole node. Open: a retired owner rejoining as a standby, restore of a backup into a cluster, and schema-version transitions.
 
 **Completion criterion** — Common maintenance and placement changes can complete without taking the entire cluster offline.
 

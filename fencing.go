@@ -13,7 +13,7 @@ import (
 
 var (
 	ErrOwnerFenced   = errors.New("owner fenced, namespace offline")
-	ErrDrainRequired = errors.New("complete a node drain before fencing")
+	ErrDrainRequired = errors.New("drain the node or the namespace before fencing")
 )
 
 // Epochs grow by one at every terminal record. The seed owner starts at its
@@ -81,9 +81,10 @@ func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) 
 	return r.fenceOwner(ctx, name, expected, "")
 }
 
-// Switchover permanently retires this drained owner and binds its final cut
-// to target, a nominated standby that applied that cut. The target promotes
-// itself when it next reconciles and starts a new history.
+// Switchover permanently retires this owner, after Drain or DrainNamespace,
+// and binds its final cut to target, a nominated standby that applied that
+// cut. The target promotes itself when it next reconciles and starts a new
+// history.
 func (r *Runtime) Switchover(ctx context.Context, name, target string, expected uint64) (Placement, error) {
 	if target == "" {
 		return Placement{}, ErrInvalidConfig
@@ -100,7 +101,7 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if r.closed {
 		return Placement{}, ErrNodeClosed
 	}
-	if !r.drainComplete {
+	if !r.drainedFor(name) {
 		return Placement{}, ErrDrainRequired
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
@@ -181,6 +182,10 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if err = r.controller.recordFence(intent, r.cfg.NodeID); err != nil {
 		return p, err
 	}
+	// The namespace left this runtime: requests for it forward again.
+	r.mu.Lock()
+	delete(r.drains, name)
+	r.mu.Unlock()
 	if err = r.syncNamespace(name); err != nil {
 		return Placement{}, err
 	}

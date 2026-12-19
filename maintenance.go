@@ -118,18 +118,14 @@ func (r *Runtime) maintained(namespace string) (*Node, *Writer, error) {
 // startIndex admits a build or cancellation like a write, so a drain waits
 // for it to stop, and claims the index name on this runtime.
 func (r *Runtime) startIndex(namespace, name string) (*indexRun, error) {
-	r.mu.Lock()
-	if r.drained != nil {
-		r.mu.Unlock()
-		return nil, ErrDraining
+	if err := r.admitWrite(namespace); err != nil {
+		return nil, err
 	}
-	r.writes++
-	r.mu.Unlock()
 	key := namespace + "\x00" + name
 	r.indexMu.Lock()
 	defer r.indexMu.Unlock()
 	if r.indexRuns[key] != nil {
-		r.finishWrite()
+		r.finishWrite(namespace)
 		return nil, fmt.Errorf("%w: %q is running", ErrIndexConflict, name)
 	}
 	if r.indexRuns == nil {
@@ -145,7 +141,7 @@ func (r *Runtime) endIndex(namespace, name string, run *indexRun) {
 	delete(r.indexRuns, namespace+"\x00"+name)
 	r.indexMu.Unlock()
 	close(run.done)
-	r.finishWrite()
+	r.finishWrite(namespace)
 }
 
 // maintenanceDB opens a separate handle, so a build's pauses and a
@@ -346,7 +342,7 @@ func (r *Runtime) maintenanceOpen(ctx context.Context, n *Node) error {
 	default:
 	}
 	r.mu.RLock()
-	draining := r.drained != nil
+	draining := r.drained != nil || r.drains[n.writer.namespace] != nil
 	r.mu.RUnlock()
 	if draining {
 		return ErrDraining

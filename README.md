@@ -312,7 +312,7 @@ is no automatic migration. Static replication keeps its original epoch.
 |---|---|
 | `nominate-standby b REV` | Record a candidate after the registered standby reports receipt and application through a sampled native owner token. |
 | `withdraw-standby b REV` | Remove the nomination while keeping the standby assigned. Required before removing a candidate. |
-| `drain` | Stop new writes on the whole local runtime and wait for accepted work, including pending batches and durability waits. |
+| `drain` | Stop new writes on the whole local runtime and wait for accepted work, including pending batches and durability waits. With `--namespace`, stop and wait for that namespace only; the runtime's other namespaces keep serving. |
 | `fence-owner REV` | Permanently revoke the drained local owner's grant for this namespace. **This leaves the namespace offline.** |
 | `revoke-owner REV` | Revoke the owner's grant from any managed node, without the owner's cooperation. **This leaves the namespace offline.** See [authority confirmation](#authority-confirmation-and-revocation). |
 | `switchover b REV` | Hand the drained local owner's grant to nominated standby `b`. See [ownership transfer](#ownership-transfer). |
@@ -320,9 +320,10 @@ is no automatic migration. Static replication keeps its original epoch.
 
 Use `ctl --socket .local/a.sock --namespace project:alpha` before each
 namespace command. Replace `REV` with the current `placement.revision`.
-Run `ctl --socket .local/a.sock drain` without a namespace. Go callers use
-`Runtime.NominateStandby`, `WithdrawStandby`, `Drain`, `FenceOwner`,
-`RevokeOwner`, `Switchover` and `Promote`.
+Run `ctl --socket .local/a.sock drain` without a namespace to drain the whole
+runtime. `fence-owner` and `switchover` accept either drain. Go callers use
+`Runtime.NominateStandby`, `WithdrawStandby`, `Drain`, `DrainNamespace`,
+`FenceOwner`, `RevokeOwner`, `Switchover` and `Promote`.
 
 The `candidates` list records each nominated registration and its sampled
 `applied_token`. This evidence can become stale on the very next write.
@@ -331,7 +332,10 @@ counts or establish safety with outstanding transaction votes or resolutions.
 
 Drain keeps reads and replication running. A timeout during draining leaves
 write admission closed. Retry the drain to wait for completion. Restarting
-ends a process-local drain unless the namespace was fenced.
+ends a process-local drain unless the namespace was fenced. A drained
+namespace also refuses membership changes and index builds; after its owner
+is fenced, the runtime forwards the namespace's writes like any other it does
+not own.
 
 **Use fencing only for permanent retirement in a disposable cluster.**
 After a successful drain, the owner checks the revision and waits for
@@ -677,7 +681,7 @@ successor is a regular owner. It can change its standbys, hand off again, be
 revoked and serve distributed transactions.
 
 **Planned switchover.** `switchover b REV` (Go: `Runtime.Switchover`) runs on
-the owner after `drain`. It checks the final native cut against the namespace
+the owner after `drain`, of the runtime or of the namespace. It checks the final native cut against the namespace
 policy, every nominated standby's receipt and the target's application. It
 persists its local fence, then records the target and next epoch in the
 placement with a conditional update. An ordinary `fence-owner` names no
@@ -694,6 +698,15 @@ standbys install a fresh bootstrap from the new history. Bootstrap, envelope
 and acknowledgement streams for a successor require three replicas. The
 handoff is refused if removing the target from the standby list would break
 the namespace policy.
+
+**Moving a namespace.** To move one namespace from `a` to `b` while `a`'s
+other namespaces keep serving, run against `a` with `--namespace`:
+`add-standby b REV` (unless `b` is already a standby), wait until `b`
+applies a recent token, `nominate-standby b REV`, `drain`, then
+`switchover b REV`, retrying on `ErrStandbyBehind` until `b` applies the
+final cut. Writes to that namespace fail with `ErrDraining` from the drain
+until `b` promotes. `a` becomes a retired owner: it stops hosting the
+namespace and forwards its requests to `b`.
 
 **Promotion after revocation.** `promote REV` (Go: `Runtime.Promote`) runs on
 a nominated standby after `revoke-owner`, with the revoked record's revision.

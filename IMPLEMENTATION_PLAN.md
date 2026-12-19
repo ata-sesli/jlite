@@ -720,14 +720,17 @@ Provide durable application-level change distribution using native change tracki
 
 Potential uses include cache invalidation, search index updates, materialized projections, analytics pipelines, application synchronization, and external service notifications.
 
-- [ ] Configure tracked tables and register durable consumers.
-- [ ] Read snapshot-consistent change pages.
-- [ ] Publish changes to JetStream.
-- [ ] Acknowledge native progress after durable publication.
-- [ ] Deduplicate uncertain publications.
-- [ ] Handle expired consumers and subscription reinitialization.
-- [ ] Expose retained and reclaimable storage.
-- [ ] Enforce tracking budgets.
+- [x] Configure tracked tables and register durable consumers.
+- [x] Read snapshot-consistent change pages.
+- [x] Publish changes to JetStream.
+- [x] Acknowledge native progress after durable publication.
+- [x] Deduplicate uncertain publications.
+- [x] Handle expired consumers and subscription reinitialization.
+- [x] Expose retained and reclaimable storage.
+- [x] Enforce tracking budgets.
+- [ ] Qualify publication and subscriptions on multiple hosts and against stable Zova 2.0.
+
+Each assignment lists its tracked tables in the owner's local configuration. The owner tracks them natively with one consumer, publishes a page only after its snapshot is confirmed on the authority chain, appends it conditionally after the previous batch of the table, and acknowledges natively only after the append. The last batch on a subject, not the native consumer, records publication progress, so a successor continues the sequence after switchover or promotion. Expiry, a new incarnation or a missing batch publishes a reset. Subscribers use durable JetStream consumers through `Runtime.Subscribe`, and a discarded batch is reported as a reset.
 
 Zova tracks net changes. Avoid promising a complete audit trail of every intermediate mutation. See [#404](https://github.com/ata-sesli/zova/issues/404), [#408](https://github.com/ata-sesli/zova/issues/408), and [#413](https://github.com/ata-sesli/zova/issues/413).
 

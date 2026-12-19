@@ -45,7 +45,8 @@ func (l Limits) validate() error {
 
 // Assignment fixes one namespace's owner and its additional read replicas.
 // The owner is already a host and must not also appear in Replicas. Stores
-// and Tables are fixed when the namespace is created.
+// and Tables are fixed when the namespace is created. Tracking is read from
+// the owner's local configuration each time it opens the namespace.
 type Assignment struct {
 	Namespace string          `json:"namespace"`
 	Owner     string          `json:"owner"`
@@ -53,6 +54,18 @@ type Assignment struct {
 	Policy    NamespacePolicy `json:"policy"`
 	Stores    []StoreSpec     `json:"stores,omitempty"`
 	Tables    []TableSpec     `json:"tables,omitempty"`
+	Tracking  []TrackingSpec  `json:"tracking,omitempty"`
+}
+
+// TrackingSpec publishes the net changes of one table. An empty Table means
+// the keyed records. Past MaxKeys changed keys or MaxBytes of retained
+// history, the oldest unpublished changes are dropped and subscribers must
+// reinitialize; past twice either budget, writes to the table are refused.
+// Zero budgets select 100000 keys and 64 MiB.
+type TrackingSpec struct {
+	Table    string `json:"table"`
+	MaxKeys  uint64 `json:"max_keys,omitempty"`
+	MaxBytes uint64 `json:"max_bytes,omitempty"`
 }
 
 // NamespacePolicy selects behavior for one namespace. Zero values use
@@ -120,6 +133,15 @@ func (c Config) normalized() Config {
 		c.Namespaces[i].Policy = a.Policy.normalized()
 		c.Namespaces[i].Stores = slices.Clone(a.Stores)
 		c.Namespaces[i].Tables = slices.Clone(a.Tables)
+		c.Namespaces[i].Tracking = slices.Clone(a.Tracking)
+		for j, t := range a.Tracking {
+			if t.MaxKeys == 0 {
+				c.Namespaces[i].Tracking[j].MaxKeys = 100000
+			}
+			if t.MaxBytes == 0 {
+				c.Namespaces[i].Tracking[j].MaxBytes = 64 << 20
+			}
+		}
 		for j, t := range a.Tables {
 			c.Namespaces[i].Tables[j].Columns = slices.Clone(t.Columns)
 			c.Namespaces[i].Tables[j].PrimaryKey = slices.Clone(t.PrimaryKey)
@@ -158,6 +180,13 @@ func (c Config) Validate() error {
 		}
 		if err := a.schema().validate(); err != nil {
 			return err
+		}
+		tracked := make(map[string]bool, len(a.Tracking))
+		for _, t := range a.Tracking {
+			if _, ok := a.schema().table(t.Table); t.Table != "" && !ok || tracked[t.Table] {
+				return fmt.Errorf("%w: tracked table %q is undeclared or repeated", ErrInvalidConfig, t.Table)
+			}
+			tracked[t.Table] = true
 		}
 		// Two of Zova's 32 registrations protect overlapping exports.
 		if len(a.Replicas) > 30 {

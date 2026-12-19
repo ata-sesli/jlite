@@ -16,13 +16,14 @@ func lineageConfig(node string) Config {
 	c.Nodes = append(c.Nodes, "fourth")
 	c.Namespaces[0].Replicas = []string{"replica", "other"}
 	c.Namespaces[0].Policy = NamespacePolicy{Read: "at_least", Write: "applied", RequiredStandbys: 1, TimeoutMS: 15000}.normalized()
+	c.Namespaces[0].Tracking = []TrackingSpec{{}}
 	return c
 }
 
 // A planned switchover, a membership change on the successor, then an
 // unplanned promotion after revoking that successor while it is isolated and
 // still committing locally. Nothing the revoked owner commits after its cut
-// reaches the next lineage.
+// reaches the next lineage or the change stream.
 func TestPromotionLineage(t *testing.T) {
 	o, _ := threeBrokers(t)
 	replicatedControl(t, o, lineageConfig("owner"))
@@ -76,6 +77,12 @@ func TestPromotionLineage(t *testing.T) {
 		return v.Found
 	}
 
+	checkNative(t, a.ProvisionChanges(ctx, ChangeStreamOptions{}))
+	sub, err := c.Subscribe(ctx, SubscribeOptions{Namespace: ns, Name: "lineage"})
+	checkNative(t, err)
+	changes := mirror(t, sub)
+	changes.until(ctx, func() bool { return changes.resets == 1 })
+
 	// 1. Planned switchover from the seed owner to replica.
 	w1 := write(a, "w1")
 	applied(b, w1.CommitToken)
@@ -117,7 +124,7 @@ func TestPromotionLineage(t *testing.T) {
 	w4 := write(b, "w4")
 	applied(c, w4.CommitToken)
 	applied(d, w4.CommitToken)
-	pb, err := b.Placement(ctx, ns)
+	pb, err = b.Placement(ctx, ns)
 	checkNative(t, err)
 
 	// 3. Isolate the successor, then revoke it. It still commits locally.
@@ -126,7 +133,12 @@ func TestPromotionLineage(t *testing.T) {
 	isolate()
 	revoked, err := c.RevokeOwner(ctx, ns, pb.Revision)
 	checkNative(t, err)
-	if !sameCut(revoked.FenceToken, w4.CommitToken) || revoked.OwnershipEpoch != pb.OwnershipEpoch+1 {
+	// The cut covers w4. The publisher's confirmed tracking commits may follow it.
+	fence, err := decodeToken(revoked.FenceToken)
+	checkNative(t, err)
+	last, err := decodeToken(w4.CommitToken)
+	checkNative(t, err)
+	if fence.HistoryID != last.HistoryID || fence.K < last.K || revoked.OwnershipEpoch != pb.OwnershipEpoch+1 {
 		t.Fatal(revoked)
 	}
 	short, stop := context.WithTimeout(ctx, 2*time.Second)
@@ -169,6 +181,17 @@ func TestPromotionLineage(t *testing.T) {
 		t.Fatalf("successor sequence %d after %d", w5.Sequence, w4.Sequence)
 	}
 	applied(d, w5.CommitToken)
+	// The change sequence continues across both transfers and never
+	// carries the stale commit.
+	changes.until(ctx, changes.has("w5", string(testWrite().Mutations[0].Value)))
+	for _, key := range []string{"w1", "w2", "w3", "w4"} {
+		if _, ok := changes.records[key]; !ok {
+			t.Fatalf("change stream missed %s: %v", key, changes.records)
+		}
+	}
+	if _, ok := changes.records["stale"]; ok || changes.resets != 1 {
+		t.Fatalf("change stream contaminated or reset: %v %d", changes.records, changes.resets)
+	}
 	for _, r := range []*Runtime{c, d} {
 		if found(r, "stale", w5.CommitToken) || !found(r, "w4", w5.CommitToken) || !found(r, "w5", w5.CommitToken) {
 			t.Fatal("successor lineage contaminated or incomplete")

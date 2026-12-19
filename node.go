@@ -58,6 +58,8 @@ type NodeStatus struct {
 	Applied   uint64
 	LastError string
 	Blocked   string
+	// Tracking reports the owner's tracked tables.
+	Tracking []TrackingProgress `json:",omitempty"`
 }
 
 // Node hosts a local namespace. Replicated nodes are opened by Runtime.
@@ -70,6 +72,8 @@ type Node struct {
 	closeOnce sync.Once
 	closeErr  error
 	authEnd   error
+	// tracked is set once the change publisher reconciled native tracking.
+	tracked bool
 }
 
 func OpenNode(path, namespace string, cfg Config, o NodeOptions) (*Node, error) {

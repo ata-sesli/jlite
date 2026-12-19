@@ -323,7 +323,7 @@ func (w *Writer) applyBatch(batch []*queuedWrite) []writeOutcome {
 			continue
 		}
 		switch zovaStatus(err) {
-		case zova.StatusReplicationBackpressure, zova.StatusBusy, zova.StatusConflict:
+		case zova.StatusReplicationBackpressure, zova.StatusTrackingBackpressure, zova.StatusBusy, zova.StatusConflict:
 			// Nothing committed: each request may be retried unchanged.
 			for i := range outcomes {
 				outcomes[i] = writeOutcome{err: err}

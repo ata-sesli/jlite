@@ -621,6 +621,48 @@ power-loss survival or physical fencing of an unreachable owner. Automatic
 failover is disabled. Production use waits for qualification and stable Zova
 2.0.
 
+## Change subscriptions
+
+Experimental, managed clusters only. An assignment lists the tables whose net
+changes its owner publishes. `""` names the keyed records. Tracking is read from the owner's own
+configuration each time it opens the namespace, so changing it needs no
+placement update. Zero budgets select 100000 keys and 64 MiB of retained
+history.
+
+```json
+{"namespace": "project:alpha", "owner": "a", "tables": [...],
+ "tracking": [{"table": ""}, {"table": "users", "max_keys": 50000}]}
+```
+
+Provision the change stream once per cluster with `provision-changes` (Go:
+`Runtime.ProvisionChanges`). It has the control stream's replica count and
+discards the oldest batches past its size limit (1 GiB by default).
+
+The owner reads pages of net changes from Zova, one snapshot each. It waits
+until that snapshot is confirmed on the authority chain, then appends the
+batch to `jlite.v3.changes.<namespace>.<table>` (`_records` for keyed records)
+on the condition that it follows the previous batch of that subject. Only then
+does it acknowledge the page natively. A batch holds each changed key once, at
+its latest change, with its row as of the snapshot or a deletion. Records carry
+`key` and `value`; table rows carry `primary_key` and `row` cells as in
+mutations. Zova tracks net changes, not every intermediate mutation.
+
+`Runtime.Subscribe` (CLI `changes NAME [TABLE]`, which applies one batch)
+opens a durable subscription. `Next` returns one batch at a time, and `Ack`
+records it as applied. A batch with `reset` set asks the subscriber to discard
+what it built, read the table again, then apply that batch and the ones after
+it. A subscription's first batch is a reset. Later resets come from the
+publisher when its history expired past a budget, and from the subscription
+itself when the batch before the delivered one was discarded from the stream.
+`Unsubscribe` (CLI `unsubscribe`) removes the subscription.
+
+A switchover or promotion carries the tracking state in the database. The
+successor continues from the last published batch without a reset. A
+revoked owner's commits past its cut are never confirmed, so they are never
+published. `NodeStatus.Tracking` reports each table's head, published and
+acknowledged revisions, retained and reclaimable history, expiry and last
+error.
+
 ## Local guarantees
 
 - A write commits its ordered mutations, sequence, and retry metadata in one

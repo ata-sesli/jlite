@@ -83,15 +83,25 @@ item when its code and tests are on `main`.
 
 ## Phase 9 — Change tracking and subscriptions
 
-- [ ] Configure tracked tables and register durable consumers.
-- [ ] Read snapshot-consistent change pages.
-- [ ] Publish changes to JetStream on `jlite.<cluster>.changes.<namespace>`.
-- [ ] Acknowledge native progress only after durable publication.
-- [ ] Deduplicate uncertain publications.
-- [ ] Handle expired consumers and reinitialize subscribers.
-- [ ] Expose retained and reclaimable storage.
-- [ ] Enforce tracking budgets.
-- [ ] Move the tracking consumer with ownership.
+- [x] Configure tracked tables per assignment (`tracking`, owner-local) and
+  register the owner's native consumer.
+- [x] Read snapshot-consistent change pages and publish them only after their
+  snapshot is confirmed.
+- [x] Publish changes to the provisioned `JLITEV3_CHANGES` stream on
+  `jlite.v3.changes.<namespace>.<table>` (`_records` for keyed records).
+- [x] Acknowledge native progress only after durable publication.
+- [x] Deduplicate uncertain publications: each batch is appended
+  conditionally after the last one on its subject.
+- [x] Handle expired consumers: the publisher resets, and subscribers are told
+  to reinitialize after a reset or a discarded batch.
+- [x] Expose retained and reclaimable storage (`NodeStatus.Tracking`).
+- [x] Enforce tracking budgets (`max_keys`, `max_bytes`).
+- [x] Move the tracking consumer with ownership: switchover and promotion
+  continue the sequence without a reset. `TestPromotionLineage` shows that
+  an isolated, revoked owner's commits never reach the change stream.
+- [x] Durable subscriptions (`Runtime.Subscribe`, CLI `changes`). Experimental.
+- [ ] Multi-host qualification of publication and subscriptions, and
+  validation against stable Zova 2.0.
 
 ## Phase 10 — Rich distributed storage
 

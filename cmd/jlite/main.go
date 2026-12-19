@@ -51,11 +51,14 @@ type command struct {
 	// Transaction is set by "transact"; TransactionID by "transaction".
 	Transaction   *jlite.TransactionRequest `json:"transaction,omitempty"`
 	TransactionID string                    `json:"transaction_id,omitempty"`
+	// Subscription and Table name a change subscription.
+	Subscription string `json:"subscription,omitempty"`
+	Table        string `json:"table,omitempty"`
 }
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "transact":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact":
 		return true
 	}
 	return false
@@ -69,6 +72,8 @@ type response struct {
 	Status    *jlite.NodeStatus  `json:"status,omitempty"`
 	// Transaction is set by "transact" and "transaction", also with an error.
 	Transaction *jlite.TransactionResult `json:"transaction,omitempty"`
+	// Changes is set by "changes" when a batch arrived.
+	Changes *jlite.ChangeBatch `json:"changes,omitempty"`
 	// Namespaces is set only by the "namespaces" operation.
 	Namespaces []jlite.NodeStatus `json:"namespaces,omitempty"`
 }
@@ -100,6 +105,13 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		if err := n.ProvisionTransactions(wait); err != nil {
+			return response{Error: err.Error()}
+		}
+		return r
+	case "provision-changes":
+		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		if err := n.ProvisionChanges(wait, jlite.ChangeStreamOptions{}); err != nil {
 			return response{Error: err.Error()}
 		}
 		return r
@@ -194,11 +206,31 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 		if s.Sequence > 0 {
 			r.Write = &s
 		}
+	case "changes":
+		// Deliver and acknowledge one batch.
+		o := jlite.SubscribeOptions{Namespace: c.Namespace, Table: c.Table, Name: c.Subscription}
+		var sub *jlite.Subscription
+		if sub, err = n.Subscribe(ctx, o); err != nil {
+			break
+		}
+		wait, cancel := context.WithTimeout(ctx, readWait)
+		b, nextErr := sub.Next(wait)
+		cancel()
+		switch {
+		case errors.Is(nextErr, jlite.ErrNoChange):
+		case nextErr != nil:
+			err = nextErr
+		default:
+			r.Changes = &b
+			err = sub.Ack(ctx, b)
+		}
+	case "unsubscribe":
+		err = n.Unsubscribe(ctx, jlite.SubscribeOptions{Namespace: c.Namespace, Table: c.Table, Name: c.Subscription})
 	default:
 		err = errors.New("unsupported command")
 	}
 	if err != nil {
-		if r.Write == nil && r.Placement == nil {
+		if r.Write == nil && r.Placement == nil && r.Changes == nil {
 			return response{Error: err.Error()}
 		}
 		r.Error = err.Error()
@@ -359,7 +391,7 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]")
 		}
 		if *grant != 0 && a[0] != "get" && a[0] != "put" && a[0] != "delete" {
 			return errors.New("--ownership-epoch requires get, put or delete")
@@ -372,7 +404,12 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("--request-epoch requires put or delete")
 		}
 		switch {
-		case (a[0] == "namespaces" || a[0] == "drain" || a[0] == "provision-transactions") && len(a) == 1:
+		case (a[0] == "namespaces" || a[0] == "drain" || a[0] == "provision-transactions" || a[0] == "provision-changes") && len(a) == 1:
+		case (a[0] == "changes" || a[0] == "unsubscribe") && (len(a) == 2 || len(a) == 3):
+			c.Subscription = a[1]
+			if len(a) == 3 {
+				c.Table = a[2]
+			}
 		case a[0] == "transact" && len(a) == 2:
 			t, err := readTransaction(a[1])
 			if err != nil {

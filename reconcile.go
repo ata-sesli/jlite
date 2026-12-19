@@ -55,6 +55,8 @@ func (r *Runtime) startManaged() error {
 		go r.runTransactions()
 	}
 	r.retries.Add(1)
+	go r.runChanges()
+	r.retries.Add(1)
 	go func() {
 		defer r.retries.Done()
 		ticker := time.NewTicker(time.Second)

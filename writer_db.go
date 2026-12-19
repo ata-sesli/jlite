@@ -12,15 +12,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// stateVersion 3 adds the namespace schema fixed at creation.
-const stateVersion = 3
+// stateVersion 4 makes record keys NOT NULL so the records can be tracked.
+const stateVersion = 4
 
 const writerSchema = `
 CREATE TABLE jlite_state (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
  namespace TEXT NOT NULL, node TEXT NOT NULL, owner TEXT NOT NULL, database_id TEXT NOT NULL,
  sequence INTEGER NOT NULL CHECK(sequence>=0), schema TEXT NOT NULL);
-CREATE TABLE jlite_records (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE jlite_records (key TEXT NOT NULL PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE jlite_requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>0));`
 
 // WriterState reports durable namespace progress and current admission usage.

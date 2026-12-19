@@ -741,10 +741,19 @@ it was never acknowledged, published or counted as a vote. The successor
 forks a new history at the cut, and the old lineage's envelopes and epoch are
 rejected. The stale commits stay only in the revoked owner's local file.
 
-**Retired owners.** A node whose grant was fenced or revoked never hosts the
-namespace again, even after restart. Once a successor exists, it detaches
+**Retired owners.** A node whose grant was fenced or revoked never serves
+that lineage again, even after restart. Once a successor exists, it detaches
 and forwards requests. Requests carrying an older ownership epoch fail with
 `ErrOwnershipEpoch`.
+
+**Rejoining.** A retired owner rejoins as a standby when a later owner adds
+it: `add-standby NODE REV` (Go: `AddStandby`). On its next reconcile the node
+moves its old copy, with any commit past the cut, to
+`DIR/retired/<namespace>.<time>`, forgets the old lineage's owner state, and
+bootstraps from the current owner like a new standby. The copy is kept for
+inspection; jlite never reads it again. A node still holding a prepared
+transaction of that namespace keeps its copy and stays offline. To move a
+namespace back, nominate the rejoined standby and switch over as above.
 
 **Prepared transactions.** A planned switchover with one outstanding prepared
 participant requires the target to be the sole nominated candidate and the

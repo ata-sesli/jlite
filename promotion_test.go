@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -226,4 +227,29 @@ func TestPromotionLineage(t *testing.T) {
 	}
 	w6 := write(c, "w6")
 	applied(d, w6.CommitToken)
+
+	// 7. The revoked owner rejoins as a new standby of the current lineage.
+	// Its copy, with the stale commit, moves aside and is never served.
+	rel, err := filepath.Rel(filepath.Join(b.dir, "namespaces", ns), path)
+	checkNative(t, err)
+	pc, err = c.Placement(ctx, ns)
+	checkNative(t, err)
+	_, err = c.AddStandby(ctx, ns, "replica", pc.Revision)
+	checkNative(t, err)
+	w7 := write(c, "w7")
+	applied(b, w7.CommitToken)
+	if found(b, "stale", w7.CommitToken) || !found(b, "w4", w7.CommitToken) || !found(b, "w7", w7.CommitToken) {
+		t.Fatal("rejoined standby contaminated or incomplete")
+	}
+	retired, err := filepath.Glob(filepath.Join(b.dir, "retired", ns+".*", rel))
+	if err != nil || len(retired) != 1 {
+		t.Fatalf("retired copy: %v %v", retired, err)
+	}
+	db, err = zova.OpenWithOptions(retired[0], zova.OpenOptions{ReadOnly: true})
+	checkNative(t, err)
+	kept = queryInt(t, db, "SELECT count(*) FROM jlite_records WHERE key='stale'")
+	checkNative(t, db.Close())
+	if kept != 1 {
+		t.Fatal("stale commit not kept in the retired copy")
+	}
 }

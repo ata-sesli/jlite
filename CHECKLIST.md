@@ -141,8 +141,10 @@ item when its code and tests are on `main`.
   `DrainNamespace` (`ctl --namespace NS drain`) satisfies `Switchover` and
   `FenceOwner`; the runtime's other namespaces keep serving.
   `TestNamespaceMove`.
-- [ ] A retired owner can rejoin a moved namespace as a standby (a fenced or
-  revoked node never hosts the namespace again).
+- [x] A retired or revoked owner rejoins as a standby when a later owner adds
+  it: its copy moves to `retired/` and it bootstraps like a new standby; a
+  node still holding a prepared transaction stays offline.
+  `TestNamespaceMove` (move away and back), `TestPromotionLineage`.
 - [x] Monitor storage capacity: `DiskBytes` and `FreeBytes` in `NodeStatus`.
 - [x] Coordinate schema-version transitions: `ChangeSchema` adds tables and
   nullable columns in one replicated commit with the next schema version;

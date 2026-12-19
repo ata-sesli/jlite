@@ -237,8 +237,9 @@ func (c *controller) fence(name string) (p Placement, err error) {
 }
 
 // Recovery may retry only the original CAS against its exact predecessor.
-// Once its own grant ended, a node never serves the namespace again: a later
-// lineage's placement only detaches it.
+// Once its own grant ended, a node never serves that lineage again: a later
+// lineage's placement detaches it, or, when it lists the node as a standby,
+// sets the old copy aside and rejoins it as a new standby.
 func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Placement) error {
 	self := r.cfg.NodeID
 	intent, err := r.controller.fence(p.Namespace)
@@ -284,13 +285,30 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p Plac
 			if intent.Revoked != 0 && p.Revoked != intent.Revoked {
 				return ErrOwnerFenced
 			}
-		case p.Revision <= intent.Revision || p.Owner == self || !p.fenced() && p.hosts(self):
-			// A retired copy cannot rejoin as a standby.
+		case p.Revision <= intent.Revision || p.Owner == self:
+			// A placement can never reauthorize the retired writer.
 			return ErrOwnerFenced
+		case !p.fenced() && p.hosts(self):
+			// A later lineage lists this node as a standby.
+			if err = r.rejoin(p.Namespace); err != nil {
+				return err
+			}
 		}
 	} else if p.fenced() {
 		if err = r.controller.recordFence(p, self); err != nil {
 			return err
+		}
+	} else if p.Owner != self && p.hosts(self) {
+		// An owner that missed its own terminal record, or a rejoin
+		// interrupted after the fence was forgotten.
+		owned, err := r.controller.formerOwner(p.Namespace, self)
+		if err != nil {
+			return err
+		}
+		if owned {
+			if err = r.rejoin(p.Namespace); err != nil {
+				return err
+			}
 		}
 	}
 	return r.applyPlacement(p)

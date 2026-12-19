@@ -3,6 +3,7 @@ package jlite
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -19,7 +20,8 @@ func TestNamespaceMove(t *testing.T) {
 	replicatedControl(t, o, moveConfig("owner"))
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	a := managedOpen(t, t.TempDir(), moveConfig("owner"), o)
+	adir := t.TempDir()
+	a := managedOpen(t, adir, moveConfig("owner"), o)
 	b := managedOpen(t, t.TempDir(), moveConfig("replica"), o)
 	moved := testWrite().Namespace
 	put := func(ns, id string) WriteRequest {
@@ -75,5 +77,80 @@ func TestNamespaceMove(t *testing.T) {
 	sendWrite(t, ctx, a, put("project:beta", "beta-3"))
 	if s, err := a.Status("project:beta"); err != nil || s.Draining || s.LocalSequence != 3 {
 		t.Fatalf("other namespace after the move: %+v %v", s, err)
+	}
+
+	// The retired owner rejoins as a new standby: its old copy moves aside
+	// and it bootstraps from the successor's history.
+	pb, err := b.Placement(ctx, moved)
+	checkNative(t, err)
+	pb, err = b.AddStandby(ctx, moved, "owner", pb.Revision)
+	checkNative(t, err)
+	mark = sendWrite(t, ctx, b, put(moved, "rejoined"))
+	cut, err = decodeToken(mark.CommitToken)
+	checkNative(t, err)
+	for {
+		s, err := a.Status(moved)
+		if err == nil && s.Role == "standby" && s.Applied >= cut.K && s.AssignmentRevision == pb.Revision {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("rejoin: %+v %v", s, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	got, err = a.Read(ctx, ReadRequest{Namespace: moved, Key: "after", MinSequence: 1})
+	if err != nil || string(got.Value) != "after" {
+		t.Fatalf("rejoined standby read: %+v %v", got, err)
+	}
+	retired, err := filepath.Glob(filepath.Join(adir, "retired", moved+".*", "main.zova"))
+	if err != nil || len(retired) != 1 {
+		t.Fatalf("retired copy: %v %v", retired, err)
+	}
+
+	// The namespace moves back to it.
+	awaitStandby := func() {
+		for {
+			s, err := b.Status(moved)
+			checkNative(t, err)
+			if s.Draining && s.Published > 0 && len(s.Standbys) == 1 && s.Standbys[0].Applied >= s.Published {
+				return
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("standby behind: %+v", s)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	for {
+		s, err := b.Status(moved)
+		checkNative(t, err)
+		if len(s.Standbys) == 1 && s.Standbys[0].NodeID == "owner" && s.Standbys[0].Applied >= cut.K {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("successor's report of the rejoined standby: %+v", s)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	pb, err = b.NominateStandby(ctx, moved, "owner", pb.Revision)
+	checkNative(t, err)
+	checkNative(t, b.DrainNamespace(ctx, moved))
+	awaitStandby()
+	for {
+		if _, err = b.Switchover(ctx, moved, "owner", pb.Revision); !errors.Is(err, ErrStandbyBehind) || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	checkNative(t, err)
+	sendWrite(t, ctx, a, put(moved, "back"))
+	for _, key := range []string{"before", "after", "rejoined", "back"} {
+		got, err := a.Read(ctx, ReadRequest{Namespace: moved, Key: key})
+		if err != nil || string(got.Value) != key {
+			t.Fatalf("%s after moving back: %+v %v", key, got, err)
+		}
+	}
+	if s, err := a.Status(moved); err != nil || s.Role != "owner" {
+		t.Fatalf("owner after moving back: %+v %v", s, err)
 	}
 }

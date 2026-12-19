@@ -78,7 +78,11 @@ func (n *Node) ownerCut() (string, error) {
 // FenceOwner permanently retires a cooperative managed owner. It cannot
 // fence an unreachable process and designates no successor.
 func (r *Runtime) FenceOwner(ctx context.Context, name string, expected uint64) (Placement, error) {
-	return r.fenceOwner(ctx, name, expected, "")
+	p, err := r.fenceOwner(ctx, name, expected, "")
+	if err == nil {
+		r.metrics.fences.Add(1)
+	}
+	return p, err
 }
 
 // Switchover permanently retires this owner, after Drain or DrainNamespace,
@@ -89,7 +93,11 @@ func (r *Runtime) Switchover(ctx context.Context, name, target string, expected 
 	if target == "" {
 		return Placement{}, ErrInvalidConfig
 	}
-	return r.fenceOwner(ctx, name, expected, target)
+	p, err := r.fenceOwner(ctx, name, expected, target)
+	if err == nil {
+		r.metrics.switchovers.Add(1)
+	}
+	return p, err
 }
 
 func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, target string) (Placement, error) {

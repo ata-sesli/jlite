@@ -174,4 +174,12 @@ func TestTransactionAPI(t *testing.T) {
 	if result, err = a.Transact(ctx, two); !errors.Is(err, ErrTransactionAborted) || !result.Complete {
 		t.Fatalf("retry after abort: %+v %v", result, err)
 	}
+	m, err := a.Metrics()
+	checkNative(t, err)
+	if x := m.Transactions; x.Committed < 3 || x.Aborted < 3 || x.Decision.Count != x.Committed+x.Aborted+x.Undecided || x.Prepare.Count == 0 {
+		t.Fatalf("coordinator transaction metrics: %+v", x)
+	}
+	if m, err = b.Metrics(); err != nil || m.Transactions.Prepare.Count == 0 || m.Transactions.Committed != 0 {
+		t.Fatalf("participant transaction metrics: %+v %v", m.Transactions, err)
+	}
 }

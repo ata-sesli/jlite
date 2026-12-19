@@ -219,6 +219,7 @@ func (r *Runtime) Transact(ctx context.Context, request TransactionRequest) (Tra
 	if err := request.Validate(r.cfg.Limits); err != nil {
 		return TransactionResult{ID: request.ID}, err
 	}
+	start := time.Now()
 	id, _ := parseXID(request.ID)
 	s, err := r.txSite(ctx)
 	if err != nil {
@@ -233,7 +234,9 @@ func (r *Runtime) Transact(ctx context.Context, request TransactionRequest) (Tra
 	if err != nil {
 		return TransactionResult{ID: request.ID}, err
 	}
-	return s.await(ctx, d)
+	result, err := s.await(ctx, d)
+	r.metrics.recordTransaction(start, err)
+	return result, err
 }
 
 // TransactionStatus reads the durable state of a transaction.

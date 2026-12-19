@@ -791,6 +791,8 @@ Establish operational correctness and measurable performance. Add diagnostics an
 | Ownership | Epochs, transitions, promotion duration |
 | Recovery | Restart time, catch-up time, rebootstrap frequency |
 
+**Phase 12 implementation status (metrics).** Every row above is measured. `Runtime.Metrics` returns process-lifetime counters and duration summaries (count, sum, max) kept in a per-runtime registry, plus per-namespace gauges derived from `NodeStatus`: replication lags in commits against the owner's published position (`NodeStatus.HistoryHead` adds the history head for publication lag), storage from the set size, retained history and the owner's sampled JetStream backlog (`NodeStatus.TransportBytes`), change-tracking lag from the tracking progress, and unresolved participants from the controller's transaction holds. Write conflicts count Zova conflict refusals per batch, with internal retries separate; client retries count as ledger replays. Promotion duration is the successor's takeover; catch-up is a standby's start to its first empty apply pass. `ctl metrics` prints the snapshot and `serve --metrics-addr` exposes it in the Prometheus text format without a new dependency. The failure matrix and benchmarks below remain.
+
 #### Failure-testing matrix
 
 - [ ] Owner crash during commit.

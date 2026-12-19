@@ -123,8 +123,13 @@ func (r *Runtime) syncNamespace(name string) error {
 	if p.fenced() && p.Successor == r.cfg.NodeID {
 		// Only a terminal record naming this node can trigger promotion. A
 		// failed attempt leaves the namespace offline here, not the runtime.
+		start := time.Now()
 		if err = r.promoteLocked(ctx, name, p.Revision); err == nil {
 			_, err = r.finishLocked(ctx, name, p.Revision)
+		}
+		if err == nil {
+			r.metrics.promotions.Add(1)
+			r.metrics.promotion.since(start)
 		}
 		if err != nil {
 			return fmt.Errorf("%w: promotion: %w", ErrNodeBlocked, err)

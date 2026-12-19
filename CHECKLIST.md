@@ -157,8 +157,10 @@ item when its code and tests are on `main`.
 
 ## Phase 12 — Observability and qualification
 
-- [ ] Metrics: writes, replication, storage, bootstrap, transactions, change
-  tracking, ownership, recovery.
+- [x] Metrics: writes, replication, storage, bootstrap, transactions, change
+  tracking, ownership, recovery. `Runtime.Metrics`, `ctl metrics`,
+  `serve --metrics-addr` (Prometheus text). `TestMetrics`,
+  `TestTransactionAPI`, `TestNamespaceMove`, the CLI socket test.
 - [ ] Failure test: disk exhaustion.
 - [ ] Failure test: out-of-order envelope delivery.
 - [ ] Failure test: broker data loss.

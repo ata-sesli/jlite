@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -76,6 +77,8 @@ type response struct {
 	Changes *jlite.ChangeBatch `json:"changes,omitempty"`
 	// Namespaces is set only by the "namespaces" operation.
 	Namespaces []jlite.NodeStatus `json:"namespaces,omitempty"`
+	// Metrics is set only by the "metrics" operation.
+	Metrics *jlite.Metrics `json:"metrics,omitempty"`
 }
 
 // readWait bounds a get with a minimum sequence; it stays inside the socket deadline.
@@ -105,6 +108,14 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 	}
 	if c.Operation == "namespaces" {
 		r.Namespaces = n.Statuses()
+		return r
+	}
+	if c.Operation == "metrics" {
+		m, err := n.Metrics()
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		r.Metrics = &m
 		return r
 	}
 	// Transactions span namespaces and take no namespace argument.
@@ -365,6 +376,7 @@ func run(ctx context.Context, args []string) error {
 	socket := f.String("socket", defaultSocket, "local Unix control socket")
 	node := f.String("node", "", "local node identity (demo: owner)")
 	config := f.String("config", "", "cluster configuration file; the built-in demo when empty")
+	metricsAddr := f.String("metrics-addr", "", "serve: address for a Prometheus /metrics endpoint; none when empty")
 	namespace := f.String("namespace", "", "ctl: target namespace; optional when the node hosts one")
 	token := f.String("token", "", "ctl: minimum native commit token for get")
 	grant := f.Uint64("ownership-epoch", 0, "ctl: expected ownership epoch for get, put or delete")
@@ -394,12 +406,19 @@ func run(ctx context.Context, args []string) error {
 				fmt.Fprintf(os.Stderr, "namespace %s unavailable: %s\n", s.Namespace, s.Blocked)
 			}
 		}
+		if *metricsAddr != "" {
+			ln, err := net.Listen("tcp", *metricsAddr)
+			if err != nil {
+				return errors.Join(err, n.Close())
+			}
+			defer serveMetrics(ln, n)()
+		}
 		err = serveSocket(ctx, *socket, n)
 		return errors.Join(err, n.Close())
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]")
 		}
 		if *grant != 0 && a[0] != "get" && a[0] != "put" && a[0] != "delete" {
 			return errors.New("--ownership-epoch requires get, put or delete")
@@ -412,7 +431,7 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("--request-epoch requires put or delete")
 		}
 		switch {
-		case (a[0] == "namespaces" || a[0] == "drain" || a[0] == "provision-transactions" || a[0] == "provision-changes") && len(a) == 1:
+		case (a[0] == "namespaces" || a[0] == "metrics" || a[0] == "drain" || a[0] == "provision-transactions" || a[0] == "provision-changes") && len(a) == 1:
 		case (a[0] == "changes" || a[0] == "unsubscribe") && (len(a) == 2 || len(a) == 3):
 			c.Subscription = a[1]
 			if len(a) == 3 {
@@ -479,4 +498,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// serveMetrics serves the runtime's metrics in the Prometheus text format at
+// /metrics until stop is called.
+func serveMetrics(ln net.Listener, n *jlite.Runtime) (stop func()) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		m, err := n.Metrics()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_ = m.WritePrometheus(w)
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return func() { _ = srv.Close() }
 }

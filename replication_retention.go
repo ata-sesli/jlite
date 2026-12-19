@@ -114,6 +114,9 @@ func (n *Node) maintainSource(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		bs := boot.CachedInfo().State
+		n.mu.Lock()
+		n.status.TransportBytes = state.Bytes + bs.Bytes
+		n.mu.Unlock()
 		// Prefer early reclamation after all standbys have received the tip.
 		caughtUp := true
 		for _, node := range l.replicas {

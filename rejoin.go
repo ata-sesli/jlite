@@ -62,5 +62,6 @@ func (r *Runtime) rejoin(name string) error {
 			return err
 		}
 	}
+	r.metrics.rejoins.Add(1)
 	return nil
 }

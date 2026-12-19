@@ -360,6 +360,7 @@ func (r *Runtime) RevokeOwner(ctx context.Context, name string, expected uint64)
 	if actual.Revision <= expected || !reflect.DeepEqual(desired, actual) {
 		return actual, errors.Join(ErrPlacementConflict, send)
 	}
+	r.metrics.revocations.Add(1)
 	return actual, nil
 }
 

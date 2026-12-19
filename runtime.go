@@ -13,33 +13,34 @@ import (
 // database per namespace, with a separate persistent controller.
 type Runtime struct {
 	// manualTx leaves transaction recovery to the caller (tests only).
-	manualTx bool
-	drainComplete   bool
-	writes          int
-	drained         chan struct{} // non-nil once admission stops, closed after the last Write returns
-	drains          map[string]*namespaceDrain
-	inflight        map[string]int // admitted writes by namespace
-	cluster         *cluster
-	rpc             forwardRPC
-	dir             string
-	options         NodeOptions
-	reconcile       sync.Mutex   // serialize opens and shutdown, never held by requests
-	mu              sync.RWMutex // protects hosted, nodes, failed and write admission
-	closed          bool
-	stop            chan struct{}
-	retries         sync.WaitGroup
-	controller      *controller
-	txMu            sync.Mutex // protects tx and txErr
-	tx              *txSite
-	txErr           error
-	closeOnce       sync.Once
-	closeErr        error
-	cfg             Config
-	hosted          []string
-	nodes           map[string]*Node
-	failed          map[string]error
-	indexMu         sync.Mutex // protects indexRuns
-	indexRuns       map[string]*indexRun
+	manualTx      bool
+	drainComplete bool
+	writes        int
+	drained       chan struct{} // non-nil once admission stops, closed after the last Write returns
+	drains        map[string]*namespaceDrain
+	inflight      map[string]int // admitted writes by namespace
+	cluster       *cluster
+	rpc           forwardRPC
+	dir           string
+	options       NodeOptions
+	reconcile     sync.Mutex   // serialize opens and shutdown, never held by requests
+	mu            sync.RWMutex // protects hosted, nodes, failed and write admission
+	closed        bool
+	stop          chan struct{}
+	retries       sync.WaitGroup
+	controller    *controller
+	txMu          sync.Mutex // protects tx and txErr
+	tx            *txSite
+	txErr         error
+	closeOnce     sync.Once
+	closeErr      error
+	cfg           Config
+	hosted        []string
+	nodes         map[string]*Node
+	failed        map[string]error
+	indexMu       sync.Mutex // protects indexRuns
+	indexRuns     map[string]*indexRun
+	metrics       *metrics
 }
 
 // OpenRuntime reconciles file or JetStream assignments and reopens each hosted namespace. A namespace
@@ -50,6 +51,7 @@ func OpenRuntime(dir string, cfg Config, o NodeOptions) (*Runtime, error) {
 }
 
 func openRuntime(dir string, cfg Config, o NodeOptions, manualTx bool) (*Runtime, error) {
+	start := time.Now()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -77,7 +79,9 @@ func openRuntime(dir string, cfg Config, o NodeOptions, manualTx bool) (*Runtime
 	if err != nil {
 		return nil, fmt.Errorf("open controller: %w", err)
 	}
-	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}}
+	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}, metrics: &metrics{}}
+	r.options.Writer.metrics = r.metrics
+	defer func() { r.metrics.open.Store(int64(time.Since(start))) }()
 	if r.forwarding() {
 		if err = validateConnectionOptions(o.Broker); err != nil {
 			return nil, errors.Join(err, c.close())
@@ -249,14 +253,17 @@ func (r *Runtime) write(ctx context.Context, request WriteRequest, forward bool)
 	defer r.finishWrite(request.Namespace)
 	n, err := r.assignedNode(ctx, request.Namespace)
 	if err == nil {
+		start := time.Now()
 		var result WriteResult
 		if result, err = n.Write(ctx, request); !errors.Is(err, ErrNotOwner) {
+			r.metrics.recordWrite(start, err)
 			return result, err
 		}
 	}
 	if !forward {
 		return WriteResult{}, err
 	}
+	r.metrics.forwarded.Add(1)
 	reply, err := r.forward(ctx, err, rpcCall{Write: &request})
 	return reply.Write, err
 }

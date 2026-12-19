@@ -212,6 +212,7 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		if err != nil {
 			return err
 		}
+		start := time.Now()
 		if err = t.local(d, p, n, status); err != nil {
 			return err
 		}
@@ -227,7 +228,9 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		if err != nil {
 			return err
 		}
-		_, err = t.append(ctx, d)
+		if _, err = t.append(ctx, d); err == nil {
+			r.metrics.prepare.since(start)
+		}
 		return err
 	}
 	return nil

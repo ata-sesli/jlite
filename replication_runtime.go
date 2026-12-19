@@ -66,7 +66,8 @@ type replicationLink struct {
 	done, changed           chan struct{}
 	// auth is the owner's authority chain in managed mode. Nothing is
 	// published past its confirmed cut.
-	auth *authority
+	auth    *authority
+	metrics *metrics
 }
 
 func (l *replicationLink) close() (err error) {
@@ -179,7 +180,7 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 	}
 	l := &replicationLink{
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
-		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller,
+		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller, metrics: r.metrics,
 		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true, grant: p.Grant},
 		done: make(chan struct{}), changed: make(chan struct{}),
 	}
@@ -482,7 +483,22 @@ func (l *replicationLink) verifyReader(reader *zova.DB) error {
 // Build and verify a complete isolated set before committing its directory
 // and both cursors in a single controller write. The old reader stays live
 // throughout download. A restart chooses only the committed generation.
-func (l *replicationLink) install(ctx context.Context, n *Node) error {
+func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
+	start := time.Now()
+	var size uint64
+	defer func() {
+		switch {
+		case err == nil:
+			l.metrics.bootstraps.Add(1)
+			l.metrics.bootstrapBytes.Add(size)
+			l.metrics.bootstrap.since(start)
+			if n != nil {
+				l.metrics.rebootstraps.Add(1)
+			}
+		case errors.Is(err, errTransfer) || errors.Is(err, errBootstrapInvalid):
+			l.metrics.verifyFailures.Add(1)
+		}
+	}()
 	boot, err := l.js.Stream(ctx, l.base.streamName())
 	if err != nil {
 		return err
@@ -541,7 +557,7 @@ func (l *replicationLink) install(ctx context.Context, n *Node) error {
 	if err = zova.CreateStandby(staged, export); err != nil {
 		var ze *zova.Error
 		if errors.As(err, &ze) && (ze.Status == zova.StatusReplicationNeedsBootstrap || ze.Status == zova.StatusReplicationEnvelopeCorrupt) {
-			return errors.Join(err, l.requestRefresh(ctx, b))
+			return errors.Join(errBootstrapInvalid, err, l.requestRefresh(ctx, b))
 		}
 		return err
 	}
@@ -554,13 +570,16 @@ func (l *replicationLink) install(ctx context.Context, n *Node) error {
 		return err
 	}
 	if pos.Applied != pos.Received || pos.Applied.HistoryID != b.History || pos.Applied.K != b.Cut {
-		return ErrIdentityMismatch
+		return errors.Join(errBootstrapInvalid, ErrIdentityMismatch)
 	}
 	candidate.reader, err = zova.OpenWithOptions(staged, zova.OpenOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	if err = candidate.verifyReader(candidate.reader); err != nil {
+		return errors.Join(errBootstrapInvalid, err)
+	}
+	if size, err = setBytes(staged); err != nil {
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(stage, ".jlite-generation"), []byte(b.Database), 0600); err != nil {
@@ -609,6 +628,7 @@ func (l *replicationLink) install(ctx context.Context, n *Node) error {
 func (n *Node) replicate(ctx context.Context) {
 	l := n.link
 	defer close(l.done)
+	start, caughtUp := time.Now(), n.writer != nil
 	for ctx.Err() == nil {
 		timeout := l.broker.RequestTimeout
 		if l.refresh != nil || n.writer == nil {
@@ -642,6 +662,10 @@ func (n *Node) replicate(ctx context.Context) {
 				}
 			} else {
 				more, err = n.applyNext(step)
+				if err == nil && !more && !caughtUp {
+					caughtUp = true
+					l.metrics.catchUp.since(start)
+				}
 				if err == nil && (!more || time.Since(l.lastReport) > time.Second) {
 					err = l.report(step)
 				}

@@ -51,7 +51,10 @@ type NodeStatus struct {
 	RetainedBytes      uint64
 	CopyLagBytes       uint64
 	HistoryID          string
-	Published          uint64
+	// HistoryHead is the owner's last commit durable in its replication
+	// history.
+	HistoryHead uint64 `json:",omitempty"`
+	Published   uint64
 	// Confirmed is the last local commit the owner made authoritative.
 	Confirmed uint64 `json:",omitempty"`
 	// Revoked reports that this owner can no longer confirm commits.
@@ -70,6 +73,9 @@ type NodeStatus struct {
 	// file system has left for this process.
 	DiskBytes uint64 `json:",omitempty"`
 	FreeBytes uint64 `json:",omitempty"`
+	// TransportBytes is the owner's JetStream backlog: its replication and
+	// bootstrap streams, sampled about once a second.
+	TransportBytes uint64 `json:",omitempty"`
 }
 
 // Node hosts a local namespace. Replicated nodes are opened by Runtime.
@@ -291,7 +297,7 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 	if n.link != nil && err == nil {
 		var st zova.ReplicationStatus
 		st, err = w.db.ReplicationStatus()
-		s.RetainedBytes, s.CopyLagBytes = st.RetainedBytes, st.CopyLagBytes
+		s.RetainedBytes, s.CopyLagBytes, s.HistoryHead = st.RetainedBytes, st.CopyLagBytes, st.LastK
 	}
 	if err == nil {
 		s.Stores, err = storeProgress(w.db, w.schema)

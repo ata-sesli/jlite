@@ -229,7 +229,7 @@ func TestWriterBatchesRespectOperationAndByteBounds(t *testing.T) {
 					r.RequestID = fmt.Sprintf("req-%d", i)
 					r.Mutations[0].Key = fmt.Sprintf("key-%d", i)
 					result, err := w.Write(ctx, r)
-					responses <- writeOutcome{result, err}
+					responses <- writeOutcome{result: result, err: err}
 				}()
 			}
 			seen := make(map[uint64]bool)

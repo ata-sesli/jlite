@@ -106,6 +106,12 @@ func TestNamespaceMove(t *testing.T) {
 	if err != nil || len(retired) != 1 {
 		t.Fatalf("retired copy: %v %v", retired, err)
 	}
+	if m, err := a.Metrics(); err != nil || m.Ownership.Switchovers != 1 || m.Ownership.Rejoins != 1 || m.Bootstrap.Completed != 1 {
+		t.Fatalf("old owner metrics: %+v %v", m.Ownership, err)
+	}
+	if m, err := b.Metrics(); err != nil || m.Ownership.Promotions != 1 || m.Ownership.Promotion.Count != 1 {
+		t.Fatalf("successor metrics: %+v %v", m.Ownership, err)
+	}
 
 	// The namespace moves back to it.
 	awaitStandby := func() {

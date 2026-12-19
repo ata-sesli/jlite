@@ -58,6 +58,36 @@ From a second terminal, write a record, read it, and inspect the namespace.
 Values in JSON read responses are base64-encoded bytes. Press Ctrl-C in the
 server terminal to drain admitted writes and close storage.
 
+### Metrics
+
+`Runtime.Metrics()` returns the node's counters since it opened and each
+hosted namespace's current figures; `ctl metrics` prints them as JSON.
+`serve --metrics-addr 127.0.0.1:9464` also serves them at `/metrics` in the
+Prometheus text format. The endpoint has no authentication, so bind it to a
+trusted address. Every series carries a `node` label; per-namespace series
+add `namespace` and `role`.
+
+| Area | Series |
+|---|---|
+| Writes | `jlite_writes_total{result}`, `jlite_write_replays_total`, `jlite_writes_forwarded_total`, `jlite_write_conflicts_total`, `jlite_write_conflict_retries_total`, `jlite_write_seconds` |
+| Replication | `jlite_producer_lag_bytes`, `jlite_publication_lag`, `jlite_standby_received_lag{standby}`, `jlite_standby_applied_lag{standby}` |
+| Storage | `jlite_disk_bytes`, `jlite_free_bytes`, `jlite_retained_history_bytes`, `jlite_transport_bytes` |
+| Bootstrap | `jlite_bootstraps_total`, `jlite_bootstrap_bytes_total`, `jlite_bootstrap_seconds`, `jlite_bootstrap_verification_failures_total` |
+| Transactions | `jlite_transaction_prepare_seconds`, `jlite_transaction_decision_seconds`, `jlite_transactions_total{outcome}`, `jlite_transaction_unresolved_participants` |
+| Change tracking | `jlite_tracking_consumer_lag{table}`, `jlite_tracking_retained_bytes{table}`, `jlite_tracking_expired{table}` |
+| Ownership | `jlite_ownership_epoch`, `jlite_ownership_changes_total{kind}`, `jlite_promotion_seconds` |
+| Recovery | `jlite_open_seconds`, `jlite_standby_catch_up_seconds`, `jlite_rebootstraps_total`, `jlite_namespace_ready` |
+
+Durations are summaries (`_sum`, `_count`) with a `_max` gauge. Lags are in
+commits, measured on the owner against its published position: the history
+head for publication lag, and each standby's last report for received and
+applied lag. A standby reports no lag of its own. Writes count where the
+owner answered them; a node that forwards a write counts it only as
+forwarded. Promotion time is the successor's takeover after a switchover or
+revocation, not the time since the old owner stopped. Catch-up time runs from
+a standby's start to its first pass with nothing left to apply. The counters
+restart with the process.
+
 The Podman demo uses an isolated local container and a persistent volume.
 
 ```sh

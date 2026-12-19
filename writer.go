@@ -25,6 +25,8 @@ var (
 type WriterOptions struct {
 	MaxPendingOperations int
 	MaxPendingBytes      int
+	// metrics is the runtime's registry; a standalone writer gets its own.
+	metrics *metrics
 }
 
 // DefaultWriterOptions returns explicit bounded capacities.
@@ -88,6 +90,8 @@ const conflictRetries = 3
 type writeOutcome struct {
 	result WriteResult
 	err    error
+	// replay reports an answer from the request ledger.
+	replay bool
 }
 type queuedWrite struct {
 	request WriteRequest
@@ -103,6 +107,9 @@ func OpenWriter(path, namespace string, cfg Config, options WriterOptions) (*Wri
 }
 
 func openWriter(path, namespace string, cfg Config, options WriterOptions, managed bool) (*Writer, error) {
+	if options.metrics == nil {
+		options.metrics = &metrics{}
+	}
 	a, err := cfg.assignment(namespace)
 	if err != nil {
 		return nil, err
@@ -346,6 +353,11 @@ func (w *Writer) applyBatch(batch []*queuedWrite) []writeOutcome {
 		var clean bool
 		if clean, err = w.tryBatch(batch, outcomes); err == nil {
 			w.finishCommit(outcomes)
+			for _, o := range outcomes {
+				if o.replay && o.err == nil {
+					w.options.metrics.replayed.Add(1)
+				}
+			}
 			return outcomes
 		}
 		// CWAL can refuse the first mutation after BEGIN succeeds.
@@ -354,9 +366,13 @@ func (w *Writer) applyBatch(batch []*queuedWrite) []writeOutcome {
 			w.failed = err
 			break
 		}
-		if zovaStatus(err) == zova.StatusConflict && attempt < conflictRetries {
-			err = nil
-			continue
+		if zovaStatus(err) == zova.StatusConflict {
+			if attempt < conflictRetries {
+				w.options.metrics.conflictRetries.Add(1)
+				err = nil
+				continue
+			}
+			w.options.metrics.conflicts.Add(1)
 		}
 		switch zovaStatus(err) {
 		case zova.StatusReplicationBackpressure, zova.StatusTrackingBackpressure, zova.StatusBusy, zova.StatusConflict:
@@ -457,6 +473,7 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 		}
 		if found {
 			outcomes[i].result, outcomes[i].err = RetryResult(r, stored, w.cfg.Limits)
+			outcomes[i].replay = true
 			continue
 		}
 		if r.RequestEpoch != state.Sequence/RequestWindow {

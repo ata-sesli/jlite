@@ -19,6 +19,9 @@ const transferChunk = 256 << 10
 
 var errTransfer = errors.New("invalid or incomplete transfer")
 
+// errBootstrapInvalid marks a downloaded copy that failed verification.
+var errBootstrapInvalid = errors.New("bootstrap copy failed verification")
+
 type transferID struct {
 	grant                     *successorGrant
 	namespace, owner, history string

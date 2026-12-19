@@ -1,11 +1,12 @@
 package jlite
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -47,41 +48,9 @@ func parseContentID(s string) (id [32]byte, ok bool) {
 	return id, err == nil
 }
 
-func (m Mutation) object() bool {
-	switch m.Operation {
-	case ObjectPut, ObjectChunk, ObjectAssemble, ObjectDelete:
-		return true
-	}
-	return false
-}
-
-// member names the member m changes; the zero StoreSpec is main.
-func (m Mutation) member() StoreSpec {
-	if !m.object() {
-		return StoreSpec{}
-	}
-	return objectStore(m.Store)
-}
-
-func objectStore(name string) StoreSpec {
-	if name == "" {
-		name = zova.DefaultStoreName
-	}
-	return StoreSpec{Role: "object", Name: name}
-}
-
-// store returns the store a write changes, unless it changes main.
-func (r WriteRequest) store() (StoreSpec, bool) {
-	if len(r.Mutations) == 0 {
-		return StoreSpec{}, false
-	}
-	s := r.Mutations[0].member()
-	return s, s.Role != ""
-}
-
 func (m Mutation) validateObject(l Limits) error {
 	bad := func(why string) error { return fmt.Errorf("%w: %s", ErrInvalidRequest, why) }
-	if m.Table != "" || len(m.Row) != 0 || m.Store != "" && !validIdentifier(m.Store, 32) {
+	if m.Table != "" || len(m.Row) != 0 || m.vectorFields() || m.graphFields() || m.Store != "" && !validIdentifier(m.Store, 32) {
 		return bad("an object operation carries a store, key, value or chunks")
 	}
 	id, ok := parseContentID(m.Key)
@@ -115,9 +84,9 @@ func (m Mutation) validateObject(l Limits) error {
 				return bad("invalid chunk reference")
 			}
 		}
-	case ObjectDelete:
+	case ObjectDelete, ObjectChunkDelete:
 		if len(m.Value) != 0 {
-			return bad("object_delete carries no value")
+			return bad("a delete carries no value")
 		}
 	}
 	return nil
@@ -146,91 +115,111 @@ func applyObject(v *zova.ObjectStoreView, m Mutation) error {
 		if err = v.DeleteObject(zova.ObjectID(id)); zovaStatus(err) == zova.StatusObjectNotFound {
 			return nil
 		}
+	case ObjectChunkDelete:
+		_, err = v.DeleteObjectChunk(zova.ObjectChunkID(id))
 	}
-	switch zovaStatus(err) {
-	case zova.StatusObjectAlreadyExists:
+	if zovaStatus(err) == zova.StatusObjectAlreadyExists {
 		return nil
-	case zova.StatusObjectManifestInvalid, zova.StatusObjectChunkNotFound:
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	return err
+	return storeRejection(err)
 }
 
 // ObjectRequests returns the writes that store data as one object of store
-// and the object's id. Data that fits one write is a single object_put;
-// larger data becomes chunk writes followed by the write assembling them.
-// Writes are named requestID-0, requestID-1, and so on. Send them in order
-// to the store's owner, each with the store's request epoch, retrying each
-// unchanged until it succeeds.
+// and the object's id, as ObjectStream sends them.
 func ObjectRequests(namespace, store, requestID string, data []byte, l Limits) (string, []WriteRequest, error) {
+	var out []WriteRequest
+	id, err := ObjectStream(namespace, store, requestID, bytes.NewReader(data), l, func(r WriteRequest) error {
+		out = append(out, r)
+		return nil
+	})
+	return id, out, err
+}
+
+// ObjectStream reads src to its end and passes send, in order, the writes
+// that store what it read as one object of store; it returns the object's
+// id. Content that fits one write is a single object_put. Longer content
+// becomes chunk writes, sent as src is read, and then the write assembling
+// them. Writes are named requestID-0, requestID-1, and so on. send delivers
+// each to the store's owner with the store's request epoch, retrying it
+// unchanged until it succeeds; an error from send stops the stream. Chunks
+// sent before a stream stops stay stored until object_chunk_delete removes
+// them.
+func ObjectStream(namespace, store, requestID string, src io.Reader, l Limits, send func(WriteRequest) error) (string, error) {
 	if err := l.validate(); err != nil {
-		return "", nil, err
+		return "", err
 	}
 	name := func(i int) string { return requestID + "-" + strconv.Itoa(i) }
-	if !validID(name(len(data))) {
-		return "", nil, fmt.Errorf("%w: invalid request identity", ErrInvalidRequest)
+	if !validID(name(math.MaxInt32)) {
+		return "", fmt.Errorf("%w: invalid request identity", ErrInvalidRequest)
 	}
 	fits := func(r WriteRequest) bool {
 		r.RequestEpoch, r.OwnershipEpoch = math.MaxUint64, math.MaxUint64
 		wire, err := json.Marshal(r)
 		return err == nil && len(wire) <= l.MaxRequestBytes && r.Validate(l) == nil
 	}
-	id := ObjectID(data)
 	write := func(i int, m Mutation) WriteRequest {
 		m.Store = store
 		return WriteRequest{RequestID: name(i), Namespace: namespace, Mutations: []Mutation{m}}
 	}
-	if put := write(0, Mutation{Operation: ObjectPut, Key: id, Value: data}); fits(put) {
-		return id, []WriteRequest{put}, nil
+	head := make([]byte, l.MaxValueBytes+1)
+	n, err := io.ReadFull(src, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", err
+	}
+	if n <= l.MaxValueBytes {
+		id := ObjectID(head[:n])
+		if put := write(0, Mutation{Operation: ObjectPut, Key: id, Value: head[:n]}); fits(put) {
+			return id, send(put)
+		}
 	}
 	size := min(l.MaxValueBytes, maxChunkBytes)
-	var out []WriteRequest
+	src = io.MultiReader(bytes.NewReader(head[:n]), src)
+	whole := sha256.New()
 	var refs []ChunkRef
 	var cur WriteRequest
-	for off := 0; off < len(data); off += size {
-		chunk := data[off:min(off+size, len(data))]
-		ref := ChunkRef{ID: ObjectID(chunk), Size: uint64(len(chunk))}
-		refs = append(refs, ref)
+	sent := 0
+	for {
+		chunk := make([]byte, size)
+		n, err := io.ReadFull(src, chunk)
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			return "", err
+		}
+		if n == 0 {
+			break
+		}
+		chunk = chunk[:n]
+		whole.Write(chunk)
+		ref := ChunkRef{ID: ObjectID(chunk), Size: uint64(n)}
+		// Validate bounds an assembly by its chunk count; stop before
+		// sending a chunk that no assembly could use.
+		if refs = append(refs, ref); 160+len(store)+96*len(refs) > l.MaxRequestBytes {
+			return "", fmt.Errorf("%w: object has more chunks than one write assembles", ErrInvalidRequest)
+		}
 		m := Mutation{Operation: ObjectChunk, Key: ref.ID, Value: chunk, Store: store}
 		next := cur
 		next.Mutations = append(slices.Clip(cur.Mutations), m)
 		if len(cur.Mutations) == 0 || !fits(next) {
 			if len(cur.Mutations) != 0 {
-				out = append(out, cur)
+				if err := send(cur); err != nil {
+					return "", err
+				}
+				sent++
 			}
-			if next = write(len(out), m); !fits(next) {
-				return "", nil, fmt.Errorf("%w: limits admit no chunk write", ErrInvalidRequest)
+			if next = write(sent, m); !fits(next) {
+				return "", fmt.Errorf("%w: limits admit no chunk write", ErrInvalidRequest)
 			}
 		}
 		cur = next
 	}
-	out = append(out, cur)
-	last := write(len(out), Mutation{Operation: ObjectAssemble, Key: id, Chunks: refs})
+	if err := send(cur); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(whole.Sum(nil))
+	last := write(sent+1, Mutation{Operation: ObjectAssemble, Key: id, Chunks: refs})
 	if !fits(last) {
-		return "", nil, fmt.Errorf("%w: object has more chunks than one write assembles", ErrInvalidRequest)
+		return "", fmt.Errorf("%w: object has more chunks than one write assembles", ErrInvalidRequest)
 	}
-	return id, append(out, last), nil
-}
-
-// memberSequence reads a store's request ledger position.
-func memberSequence(db *zova.DB, st StoreSpec) (sequence uint64, err error) {
-	s, err := prepareSQL(db, "SELECT sequence FROM "+storeSchema(st)+".jlite_progress WHERE singleton=1")
-	if err != nil {
-		return 0, err
-	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	if err != nil {
-		return 0, err
-	}
-	if step != zova.StepRow {
-		return 0, ErrIdentityMismatch
-	}
-	v, err := s.ColumnInt64(0)
-	if err == nil && v < 0 {
-		err = ErrIdentityMismatch
-	}
-	return uint64(v), err
+	return id, send(last)
 }
 
 func objectView(db *zova.DB, name string) (*zova.ObjectStoreView, error) {
@@ -244,7 +233,7 @@ func objectView(db *zova.DB, name string) (*zova.ObjectStoreView, error) {
 // readObject serves an object read. The store's position is read first, so
 // the object read after it is at least that recent.
 func readObject(db *zova.DB, r ReadRequest, l Limits) (result ReadResult, err error) {
-	st := objectStore(r.Store)
+	st := storeOf("object", r.Store)
 	raw, _ := parseContentID(r.Object)
 	id := zova.ObjectID(raw)
 	v, err := objectView(db, st.Name)
@@ -297,93 +286,4 @@ func readObject(db *zova.DB, r ReadRequest, l Limits) (result ReadResult, err er
 	}
 	result.Found, result.Object, result.Value = true, info, buf
 	return result, nil
-}
-
-// storeProgress reads every store's request ledger position.
-func storeProgress(db *zova.DB, s namespaceSchema) ([]StoreProgress, error) {
-	var out []StoreProgress
-	for _, st := range s.Stores {
-		seq, err := memberSequence(db, st)
-		if err != nil {
-			return out, err
-		}
-		out = append(out, StoreProgress{Role: st.Role, Name: st.Name, Sequence: seq, RequestEpoch: seq / RequestWindow})
-	}
-	return out, nil
-}
-
-// StoreProgress reports a store's request ledger: the position of its last
-// write and the request epoch its writes carry.
-type StoreProgress struct {
-	Role         string
-	Name         string
-	Sequence     uint64
-	RequestEpoch uint64
-}
-
-// storeWriter returns the batching writer of a store, opened on first use on
-// its own handle, after setup that needs the set's only handle. It declares
-// only its store, so it commits concurrently with the main member's writer.
-func (w *Writer) storeWriter(st StoreSpec) (*Writer, error) {
-	if !slices.Contains(w.schema.Stores, st) {
-		return nil, fmt.Errorf("%w: unknown %s store %q", ErrInvalidRequest, st.Role, st.Name)
-	}
-	w.storeMu.Lock()
-	c := w.stores[st]
-	w.storeMu.Unlock()
-	if c != nil {
-		return c, nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.available(); err != nil {
-		return nil, err
-	}
-	w.storeMu.Lock()
-	defer w.storeMu.Unlock()
-	if c = w.stores[st]; c != nil {
-		return c, nil
-	}
-	db, err := zova.Open(w.path)
-	if err != nil {
-		return nil, err
-	}
-	var objects *zova.ObjectStoreView
-	if err = db.SetBusyTimeout(1000); err == nil {
-		objects, err = objectView(db, st.Name)
-	}
-	if err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	c = &Writer{managed: w.managed, db: db, path: w.path, cfg: w.cfg, schema: w.schema, namespace: w.namespace, options: w.options,
-		parent: w, store: &st, objects: objects, draining: w.draining,
-		scope: zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedStore(storeRoles[st.Role], st.Name)}},
-		queue: make(chan *queuedWrite, w.options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{})}
-	if w.stores == nil {
-		w.stores = make(map[StoreSpec]*Writer)
-	}
-	w.stores[st] = c
-	go c.run()
-	return c, nil
-}
-
-// storeWriters returns the store writers opened so far.
-func (w *Writer) storeWriters() []*Writer {
-	w.storeMu.Lock()
-	defer w.storeMu.Unlock()
-	out := make([]*Writer, 0, len(w.stores))
-	for _, c := range w.stores {
-		out = append(out, c)
-	}
-	return out
-}
-
-// setDraining closes admission on every member's writer. The caller holds w.mu.
-func (w *Writer) setDraining() {
-	w.draining = true
-	for _, c := range w.storeWriters() {
-		c.mu.Lock()
-		c.draining = true
-		c.mu.Unlock()
-	}
 }

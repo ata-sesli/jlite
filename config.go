@@ -249,24 +249,45 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	if r.CommitToken != "" && c.ClusterID == "" && len(a.Replicas) == 0 {
 		return ErrObsoleteHistory
 	}
-	if r.Object != "" || r.Store != "" || r.Offset != 0 || r.Length != 0 || r.Manifest {
-		_, ok := parseContentID(r.Object)
-		ok = ok && (r.Store == "" || validIdentifier(r.Store, 32)) && slices.Contains(a.Stores, objectStore(r.Store))
-		if !ok || r.Table != "" || r.Key != "" || len(r.PrimaryKey) != 0 || r.Length < 0 || r.Length > c.Limits.MaxValueBytes || r.Manifest && (r.Offset != 0 || r.Length != 0) {
-			return fmt.Errorf("%w: an object read needs a declared object store, a hex object id and a bounded range", ErrInvalidRequest)
+	switch {
+	case r.Object != "" || r.Offset != 0 || r.Length != 0 || r.Manifest:
+		return a.validateObjectRead(r, c.Limits)
+	case r.Collection != "" || len(r.Vector) != 0:
+		return a.validateVectorRead(r, c.Limits)
+	case r.Graph != "" || r.Direction != "" || r.Depth != 0 || r.EdgeType != "":
+		return a.validateGraphRead(r, c.Limits)
+	case r.Store != "":
+		return fmt.Errorf("%w: a store read names an object, collection or graph", ErrInvalidRequest)
+	case r.Table != "":
+		if _, ok := a.schema().table(r.Table); !ok || r.Key != "" {
+			return fmt.Errorf("%w: a row read needs a declared table", ErrInvalidRequest)
+		}
+		if r.Limit == 0 {
+			if len(r.PrimaryKey) == 0 || len(r.Where) != 0 || len(r.After) != 0 {
+				return fmt.Errorf("%w: a row read needs its key, a query a limit", ErrInvalidRequest)
+			}
+			return nil
+		}
+		if len(r.PrimaryKey) != 0 || r.Limit < 0 || r.Limit > maxQueryRows {
+			return fmt.Errorf("%w: a query takes Where, After and a limit of 1 to %d rows", ErrInvalidRequest, maxQueryRows)
 		}
 		return nil
 	}
-	if r.Table != "" {
-		if _, ok := a.schema().table(r.Table); !ok || r.Key != "" || len(r.PrimaryKey) == 0 {
-			return fmt.Errorf("%w: a row read needs a declared table and its key", ErrInvalidRequest)
-		}
-		return nil
-	}
-	if len(r.PrimaryKey) != 0 {
-		return fmt.Errorf("%w: key columns need a table", ErrInvalidRequest)
+	if len(r.PrimaryKey) != 0 || len(r.Where) != 0 || len(r.After) != 0 || r.Limit != 0 {
+		return fmt.Errorf("%w: key columns and queries need a table", ErrInvalidRequest)
 	}
 	return validateKey(r.Key, c.Limits)
+}
+
+func (a Assignment) validateObjectRead(r ReadRequest, l Limits) error {
+	_, ok := parseContentID(r.Object)
+	ok = ok && (r.Store == "" || validIdentifier(r.Store, 32)) && slices.Contains(a.Stores, storeOf("object", r.Store))
+	ok = ok && r.Collection == "" && len(r.Vector) == 0 && r.Graph == "" && r.Direction == "" && r.Depth == 0 && r.EdgeType == ""
+	if !ok || r.Table != "" || r.Key != "" || len(r.PrimaryKey) != 0 || len(r.Where) != 0 || len(r.After) != 0 || r.Limit != 0 ||
+		r.Length < 0 || r.Length > l.MaxValueBytes || r.Manifest && (r.Offset != 0 || r.Length != 0) {
+		return fmt.Errorf("%w: an object read needs a declared object store, a hex object id and a bounded range", ErrInvalidRequest)
+	}
+	return nil
 }
 
 func (a Assignment) hosts(node string) bool {

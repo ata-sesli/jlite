@@ -106,14 +106,21 @@ item when its code and tests are on `main`.
 
 - [x] Objects: upload (whole puts, or content-addressed chunks plus a verified
   assembly), range reads, manifests, deletes, standby reads.
-  `TestObjectStoreWrites`, `TestObjectSwitchover`.
-- [ ] Objects: streaming writes through Zova's `ObjectWriter`, and cleanup of
-  chunks from uploads that were never assembled.
-- [ ] Vectors: collections, inserts and updates, exact search on any replica,
-  federated search with bounded merging.
-- [ ] Graphs: nodes and edges, neighbour queries, bounded traversal on a
-  standby.
-- [ ] Relational: controlled query execution and cross-namespace mutations.
+  `TestObjectStoreWrites`, `TestStoresSwitchover`.
+- [x] Objects: streaming uploads from a reader as replicated chunk writes
+  (`ObjectStream`), and cleanup of loose chunks (`object_chunk_delete`).
+  `TestObjectStreamAndChunkCleanup`. Zova's local `ObjectWriter` is not used:
+  every chunk goes through the request ledger.
+- [x] Vectors: collections, inserts and updates, exact search on any replica,
+  federated search with bounded merging. `TestVectorStore`,
+  `TestFederatedVectorSearch`, `TestStoresSwitchover`.
+- [x] Graphs: nodes and edges, neighbour queries, bounded traversal on a
+  standby. `TestGraphStore`, `TestStoresSwitchover`.
+- [x] Relational: controlled table queries (equality filters, key order,
+  paging, bounded pages) and cross-namespace row mutations through
+  `Transact`. `TestTableQuery`, `TestTransactionAPI`.
+- [ ] CLI commands for store writes, store reads, queries and federated
+  search.
 - [x] One batching writer and request ledger per store; writes to different
   stores commit concurrently. `TestStoreWriterCommitsBesideMain`.
 - [ ] Multi-host qualification of store writers and object replication.

@@ -114,9 +114,9 @@ with `ErrIdentityMismatch`.
 
 Store roles are `object`, `vector` and `graph`, at most 30 per namespace. Store
 files sit beside `main.zova` as `main.<role>.<name>.zova`, and each store member
-keeps its own request results and progress. Object stores accept writes (see
-below); vector and graph writes arrive in later steps. Tables live in the main
-member. Column types are `integer`, `real`, `text` and `blob`.
+keeps its own request results and progress (see Objects, Vectors and Graphs
+below). Tables live in the main member. Column types are `integer`, `real`,
+`text` and `blob`.
 
 A row mutation sets `Table` and `Row`, JSON cells by column name: numbers for
 `integer` and `real`, strings for `text`, base64 strings for `blob`, and `null`.
@@ -125,6 +125,14 @@ A row mutation sets `Table` and `Row`, JSON cells by column name: numbers for
 columns, and `delete` removes the row by key. A rejected request commits none of
 its mutations and does not stop the rest of its batch. Read one row with
 `ReadRequest{Table, PrimaryKey}`; `ReadResult.Row` holds its cells.
+
+Query a table with `ReadRequest{Table, Where, After, Limit}`. `Where` holds
+JSON cells by column name and matches rows equal in every one (`null` matches
+NULL). Rows come in primary-key order, at most `Limit` (up to 1,000) and about
+`MaxRequestBytes` of cells, in `ReadResult.Rows`. `More` reports rows beyond
+the page; pass the last row's key columns as `After` for the next page. A query
+runs on one snapshot, on the owner or a standby. Queries are not SQL: there is
+no ordering, projection, join or range filter.
 
 ### Objects
 
@@ -140,8 +148,11 @@ missing one is not an error. Storing content that is already present succeeds.
 
 `jlite.ObjectRequests(namespace, store, requestID, data, limits)` builds these
 writes within the limits and returns the object's id. Send them in order, each
-retried unchanged until it succeeds. With the default limits one assembly
-covers about 90 MiB. Chunks of an upload that is never assembled stay stored.
+retried unchanged until it succeeds. `jlite.ObjectStream` does the same from an
+`io.Reader`, sending each write through a callback as it reads, so an upload
+never holds the whole object. With the default limits one assembly covers
+about 90 MiB. Chunks of an upload that is never assembled stay stored until
+`object_chunk_delete` removes them; it removes only chunks no object uses.
 
 A write changes one member: the main database or one store. Each store has its
 own batching writer, on its own handle, and its own request ledger, so store
@@ -155,8 +166,42 @@ Read an object with `ReadRequest{Store, Object, Offset, Length}`. It returns up
 to `Length` bytes (zero: up to `MaxValueBytes`) in `Value`, and the object's
 size in `Object.Size`. With `Manifest: true` it returns the chunk list
 instead. Owners and standbys serve object reads like record reads;
-`MinSequence` refers to the store's sequence. Streaming writes through Zova's
-`ObjectWriter` are not exposed yet.
+`MinSequence` refers to the store's sequence.
+
+### Vectors
+
+Vector mutations name a vector store in `Store` and a collection in
+`Collection`. `vector_collection_create` sets `Dimensions` and `Metric`
+(`cosine`, `l2` or `dot`); creating it again with the same options succeeds,
+with other options it is rejected. `vector_put` stores or replaces `Vector`, a
+list of float32 values, as vector `Key`. `vector_delete` and
+`vector_collection_delete` succeed when nothing is there.
+
+`ReadRequest{Store, Collection, Key}` returns one vector in `Vector`.
+`ReadRequest{Store, Collection, Vector, Limit}` runs an exact search and
+returns the `Limit` nearest in `Matches`, lowest distance first. Both report
+the collection in `Collection`. With the default limits a search returns at
+most 157 matches.
+
+`Runtime.SearchVectors(ctx, requests, limit)` runs one search per namespace,
+up to 16, each as `Read` serves it, and merges the results: the `limit`
+nearest by distance, then namespace and id. The collections must have the same
+dimensions and metric; a namespace without the collection contributes nothing.
+Any failed search fails the whole search.
+
+### Graphs
+
+Graph mutations name a graph store in `Store` and a graph in `Graph`. Graph
+names, node kinds and edge types use ASCII letters, digits and `_ . : -`.
+`graph_node_put` stores node `Key` with `Kind`. `graph_edge_put` adds an edge
+from node `Key` to node `To` with `EdgeType`; both nodes must exist. Deleting a
+node also deletes its edges. Creating an existing graph or edge, and deleting a
+missing graph, node or edge, succeed.
+
+`ReadRequest{Store, Graph, Key}` returns the node in `Nodes`. With `Direction`
+(`out` or `in`) and `Limit` it returns the node's neighbours; with `Depth` (up
+to 32) and `Limit` it walks from the node, each step with its `Depth` and the
+node it came `From`. `EdgeType` restricts either to one edge type.
 
 ## Experimental owner and standby
 
@@ -537,6 +582,9 @@ an abort unless a commit is already recorded. If the coordinator process
 restarts first, the transaction aborts, even when the caller retries.
 `TransactionStatus` reads the outcome, and `Complete` reports that every
 participant resolved it. A namespace admits one outstanding transaction.
+Mutations are records and rows of the main database; store mutations are
+rejected. A row that cannot apply, such as a duplicate insert, aborts the
+whole transaction.
 Readers can observe different namespaces at different stages of resolution.
 
 ```sh

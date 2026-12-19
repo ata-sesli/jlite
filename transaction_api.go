@@ -84,6 +84,10 @@ func (r TransactionRequest) Validate(l Limits) error {
 		if err := (WriteRequest{Namespace: w.Namespace, RequestID: r.ID, Mutations: w.Mutations}).Validate(l); err != nil {
 			return err
 		}
+		// A participant prepares only its main member.
+		if _, ok := (WriteRequest{Mutations: w.Mutations}).store(); ok {
+			return fmt.Errorf("%w: a transaction changes records and rows, not stores", ErrInvalidRequest)
+		}
 	}
 	return nil
 }

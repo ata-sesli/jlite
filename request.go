@@ -35,11 +35,33 @@ const (
 	// object, object_chunk stores Value as one chunk of at most 64 KiB, and
 	// object_assemble joins stored chunks, listed in order in Chunks, into
 	// object Key. object_delete removes object Key; a missing object is not
-	// an error.
-	ObjectPut      Operation = "object_put"
-	ObjectChunk    Operation = "object_chunk"
-	ObjectAssemble Operation = "object_assemble"
-	ObjectDelete   Operation = "object_delete"
+	// an error. object_chunk_delete removes chunk Key unless an object uses
+	// it; a missing or used chunk is not an error.
+	ObjectPut         Operation = "object_put"
+	ObjectChunk       Operation = "object_chunk"
+	ObjectAssemble    Operation = "object_assemble"
+	ObjectDelete      Operation = "object_delete"
+	ObjectChunkDelete Operation = "object_chunk_delete"
+	// Vector operations change one vector store, named by Store. A collection
+	// is created with Dimensions and Metric (cosine, l2 or dot) and holds
+	// float32 vectors. vector_put stores or replaces Vector as vector Key.
+	// Creating a collection that exists with the same options, and deleting
+	// a missing collection or vector, are not errors.
+	VectorCollectionCreate Operation = "vector_collection_create"
+	VectorCollectionDelete Operation = "vector_collection_delete"
+	VectorPut              Operation = "vector_put"
+	VectorDelete           Operation = "vector_delete"
+	// Graph operations change one graph store, named by Store. A node is Key
+	// with Kind; an edge runs from node Key to node To with EdgeType, and
+	// both nodes must exist. Deleting a node deletes its edges. Creating an
+	// existing graph, putting an existing edge, and deleting a missing graph,
+	// node or edge are not errors.
+	GraphCreate     Operation = "graph_create"
+	GraphDelete     Operation = "graph_delete"
+	GraphNodePut    Operation = "graph_node_put"
+	GraphNodeDelete Operation = "graph_node_delete"
+	GraphEdgePut    Operation = "graph_edge_put"
+	GraphEdgeDelete Operation = "graph_edge_delete"
 )
 
 // Mutation is one typed operation inside a write. Without Table it changes a
@@ -54,14 +76,29 @@ type Mutation struct {
 	Row       map[string]json.RawMessage `json:"row,omitempty"`
 	Store     string                     `json:"store,omitempty"`
 	Chunks    []ChunkRef                 `json:"chunks,omitempty"`
+	// Collection, Dimensions, Metric and Vector are vector fields.
+	Collection string    `json:"collection,omitempty"`
+	Dimensions uint32    `json:"dimensions,omitempty"`
+	Metric     string    `json:"metric,omitempty"`
+	Vector     []float32 `json:"vector,omitempty"`
+	// Graph, Kind, EdgeType and To are graph fields.
+	Graph    string `json:"graph,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	EdgeType string `json:"edge_type,omitempty"`
+	To       string `json:"to,omitempty"`
 }
 
 func (m Mutation) validate(l Limits) error {
-	if m.object() {
+	switch m.member().Role {
+	case "object":
 		return m.validateObject(l)
+	case "vector":
+		return m.validateVector(l)
+	case "graph":
+		return m.validateGraph(l)
 	}
-	if m.Store != "" || len(m.Chunks) != 0 {
-		return fmt.Errorf("%w: only object operations name a store or chunks", ErrInvalidRequest)
+	if m.Store != "" || m.objectFields() || m.vectorFields() || m.graphFields() {
+		return fmt.Errorf("%w: only store operations name a store or store fields", ErrInvalidRequest)
 	}
 	if m.Table != "" {
 		if m.Key != "" || len(m.Value) != 0 || len(m.Row) == 0 {
@@ -101,7 +138,7 @@ func (m Mutation) validate(l Limits) error {
 
 // WriteRequest is an ordered list of mutations that commit together or not at
 // all on the local owner. All of them change one member: the main database
-// (records and rows) or one object store. RequestID is scoped to Namespace
+// (records and rows) or one store. RequestID is scoped to Namespace
 // and that member, and must be reused unchanged when retrying the same write.
 type WriteRequest struct {
 	OwnershipEpoch uint64     `json:"ownership_epoch,omitempty"`
@@ -131,7 +168,8 @@ func (r WriteRequest) Validate(l Limits) error {
 		if m.member() != target {
 			return fmt.Errorf("%w: a write changes one member", ErrInvalidRequest)
 		}
-		size := 32 + len(m.Key) + len(m.Value) + len(m.Table) + len(m.Store) + 96*len(m.Chunks)
+		size := 32 + len(m.Key) + len(m.Value) + len(m.Table) + len(m.Store) + 96*len(m.Chunks) +
+			len(m.Collection) + len(m.Metric) + 16*len(m.Vector) + len(m.Graph) + len(m.Kind) + len(m.EdgeType) + len(m.To)
 		for name, raw := range m.Row {
 			size += 6 + len(name) + len(raw)
 		}
@@ -160,6 +198,7 @@ func (r WriteRequest) normalized() WriteRequest {
 			m.Row = row
 		}
 		m.Chunks = slices.Clone(m.Chunks)
+		m.Vector = slices.Clone(m.Vector)
 		mutations[i] = m
 	}
 	r.Mutations = mutations
@@ -229,12 +268,22 @@ func normalizedValue(value []byte) []byte {
 	return bytes.Clone(value)
 }
 
-// ReadRequest addresses a local keyed record, or with Table one row by its
-// complete PrimaryKey, or with Object one object of the object store Store.
-// An object read returns Length bytes from Offset (zero: as many as
-// MaxValueBytes allows), or with Manifest the object's chunks. MinSequence,
-// when nonzero, is the lowest applied position of the member read (main or
-// the store) the read may be served from, typically a WriteResult's.
+// ReadRequest addresses one of:
+//   - a keyed record (Key);
+//   - one row of Table by its complete PrimaryKey, or with Limit the rows of
+//     Table that match Where, in primary-key order after the key After;
+//   - with Object, one object of the object store Store: Length bytes from
+//     Offset (zero: as many as MaxValueBytes allows), or with Manifest its
+//     chunks;
+//   - with Collection, vector Key of the vector store Store, or with Vector
+//     the Limit nearest vectors;
+//   - with Graph, node Key of the graph store Store, or with Direction (out
+//     or in) its neighbours, or with Depth a walk from it, at most Limit
+//     nodes, through edges of EdgeType when set.
+//
+// MinSequence, when nonzero, is the lowest applied position of the member
+// read (main or the store) the read may be served from, typically a
+// WriteResult's.
 type ReadRequest struct {
 	OwnershipEpoch uint64
 	CommitToken    string
@@ -242,21 +291,37 @@ type ReadRequest struct {
 	Key            string
 	Table          string
 	PrimaryKey     map[string]json.RawMessage
-	Store          string `json:",omitempty"`
-	Object         string `json:",omitempty"`
-	Offset         uint64 `json:",omitempty"`
-	Length         int    `json:",omitempty"`
-	Manifest       bool   `json:",omitempty"`
+	Where          map[string]json.RawMessage `json:",omitempty"`
+	After          map[string]json.RawMessage `json:",omitempty"`
+	Limit          int                        `json:",omitempty"`
+	Store          string                     `json:",omitempty"`
+	Object         string                     `json:",omitempty"`
+	Offset         uint64                     `json:",omitempty"`
+	Length         int                        `json:",omitempty"`
+	Manifest       bool                       `json:",omitempty"`
+	Collection     string                     `json:",omitempty"`
+	Vector         []float32                  `json:",omitempty"`
+	Graph          string                     `json:",omitempty"`
+	Direction      string                     `json:",omitempty"`
+	Depth          uint32                     `json:",omitempty"`
+	EdgeType       string                     `json:",omitempty"`
 	MinSequence    uint64
 }
 
-// ReadResult is the record, row or object range and contiguous applied
-// position from one local read snapshot. Found distinguishes a missing record
-// from an empty value. Object describes a found object.
+// ReadResult is what one local read snapshot holds and the contiguous applied
+// position of the member read. Found distinguishes a missing record, row,
+// object, vector or node from an empty one; a query or search that matched
+// nothing is found but empty. More reports rows left beyond a query's page.
 type ReadResult struct {
 	Value           []byte
 	Row             map[string]json.RawMessage
-	Object          *ObjectInfo `json:",omitempty"`
+	Rows            []map[string]json.RawMessage `json:",omitempty"`
+	More            bool                         `json:",omitempty"`
+	Object          *ObjectInfo                  `json:",omitempty"`
+	Collection      *CollectionInfo              `json:",omitempty"`
+	Vector          []float32                    `json:",omitempty"`
+	Matches         []VectorMatch                `json:",omitempty"`
+	Nodes           []GraphItem                  `json:",omitempty"`
 	Found           bool
 	AppliedSequence uint64
 }

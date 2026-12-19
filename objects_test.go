@@ -181,9 +181,9 @@ func TestStoreWriterCommitsBesideMain(t *testing.T) {
 	}
 }
 
-func objectConfig(node string) Config {
+func storesConfig(node string) Config {
 	c := managedConfig(node)
-	c.Namespaces[0].Stores = []StoreSpec{{Role: "object", Name: "default"}}
+	c.Namespaces[0].Stores = []StoreSpec{{Role: "object", Name: "default"}, {Role: "vector", Name: "default"}, {Role: "graph", Name: "default"}}
 	return c
 }
 
@@ -201,13 +201,13 @@ func sendWrite(t *testing.T, ctx context.Context, r *Runtime, req WriteRequest) 
 	}
 }
 
-func TestObjectSwitchover(t *testing.T) {
+func TestStoresSwitchover(t *testing.T) {
 	o, _ := threeBrokers(t)
-	replicatedControl(t, o, objectConfig("owner"))
+	replicatedControl(t, o, storesConfig("owner"))
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	a := managedOpen(t, t.TempDir(), objectConfig("owner"), o)
-	b := managedOpen(t, t.TempDir(), objectConfig("replica"), o)
+	a := managedOpen(t, t.TempDir(), storesConfig("owner"), o)
+	b := managedOpen(t, t.TempDir(), storesConfig("replica"), o)
 	ns := testWrite().Namespace
 
 	// Upload through the standby, which forwards each write to the owner.
@@ -229,9 +229,42 @@ func TestObjectSwitchover(t *testing.T) {
 	if len(manifest.Object.Chunks) != 4 {
 		t.Fatalf("manifest %+v", manifest.Object)
 	}
+
+	// Vectors and graphs replicate like objects; each store has its own ledger.
+	vec := sendWrite(t, ctx, b, WriteRequest{RequestID: "vectors", Namespace: ns, Mutations: []Mutation{
+		{Operation: VectorCollectionCreate, Collection: "docs", Dimensions: 2, Metric: "l2"},
+		{Operation: VectorPut, Collection: "docs", Key: "v1", Vector: []float32{1, 0}},
+	}})
+	graph := sendWrite(t, ctx, b, WriteRequest{RequestID: "graph", Namespace: ns, Mutations: []Mutation{
+		{Operation: GraphCreate, Graph: "g"},
+		{Operation: GraphNodePut, Graph: "g", Key: "a", Kind: "k"},
+		{Operation: GraphNodePut, Graph: "g", Key: "b", Kind: "k"},
+		{Operation: GraphEdgePut, Graph: "g", Key: "a", EdgeType: "e", To: "b"},
+	}})
+	if vec.Sequence != 1 || graph.Sequence != 1 {
+		t.Fatalf("store sequences %d %d", vec.Sequence, graph.Sequence)
+	}
+	readStores := func(r *Runtime, min uint64) {
+		t.Helper()
+		got, err := r.Read(ctx, ReadRequest{Namespace: ns, Collection: "docs", Vector: []float32{1, 0}, Limit: 1, MinSequence: min})
+		checkNative(t, err)
+		if len(got.Matches) != 1 || got.Matches[0].ID != "v1" {
+			t.Fatalf("vector search %+v", got)
+		}
+		got, err = r.Read(ctx, ReadRequest{Namespace: ns, Graph: "g", Key: "a", Direction: "out", Limit: 5, MinSequence: min})
+		checkNative(t, err)
+		if len(got.Nodes) != 1 || got.Nodes[0].ID != "b" {
+			t.Fatalf("graph neighbours %+v", got)
+		}
+	}
+	readStores(b, 1)
 	s, err := a.Status(ns)
 	checkNative(t, err)
-	if len(s.Stores) != 1 || s.Stores[0].Sequence != last.Sequence || s.LocalSequence != 0 {
+	seqs := map[string]uint64{}
+	for _, p := range s.Stores {
+		seqs[p.Role] = p.Sequence
+	}
+	if len(s.Stores) != 3 || seqs["object"] != last.Sequence || seqs["vector"] != 1 || seqs["graph"] != 1 || s.LocalSequence != 0 {
 		t.Fatalf("owner status %+v", s)
 	}
 
@@ -240,7 +273,7 @@ func TestObjectSwitchover(t *testing.T) {
 		checkNative(t, err)
 		awaitReplication(t, a, func(s NodeStatus) bool { return len(s.Standbys) == 1 && s.Standbys[0].Applied >= cut.K })
 	}
-	covered(last.CommitToken)
+	covered(graph.CommitToken)
 	p, err := a.Placement(ctx, ns)
 	checkNative(t, err)
 	p, err = a.NominateStandby(ctx, ns, "replica", p.Revision)
@@ -272,5 +305,12 @@ func TestObjectSwitchover(t *testing.T) {
 	checkNative(t, err)
 	if after := sendWrite(t, ctx, b, afterReqs[0]); after.Sequence != final.Sequence+1 {
 		t.Fatalf("successor store sequence %d", after.Sequence)
+	}
+	readStores(b, 0)
+	more := sendWrite(t, ctx, b, WriteRequest{RequestID: "more", Namespace: ns, Mutations: []Mutation{
+		{Operation: VectorPut, Collection: "docs", Key: "v2", Vector: []float32{0, 1}},
+	}})
+	if more.Sequence != 2 {
+		t.Fatalf("successor vector sequence %d", more.Sequence)
 	}
 }

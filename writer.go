@@ -73,6 +73,8 @@ type Writer struct {
 	parent  *Writer
 	store   *StoreSpec
 	objects *zova.ObjectStoreView
+	vectors *zova.VectorStoreView
+	graphs  *zova.GraphStoreView
 	storeMu sync.Mutex
 	stores  map[StoreSpec]*Writer
 }
@@ -413,7 +415,7 @@ func (w *Writer) applyRequest(r WriteRequest) (rejected, err error) {
 	}
 	for _, m := range r.Mutations {
 		if w.store != nil {
-			err = applyObject(w.objects, m)
+			err = w.applyStore(m)
 		} else {
 			err = applyMutation(w.db, w.schema, m)
 		}
@@ -576,18 +578,24 @@ func (w *Writer) read(fn func(*zova.DB) error) error {
 	return errors.Join(fn(db), db.Close())
 }
 
-// readLocal serves a keyed record, one row of Table, or an object range or
-// manifest.
+// readLocal serves a read that ValidateRead admitted.
 func readLocal(db *zova.DB, s namespaceSchema, r ReadRequest, l Limits) (ReadResult, error) {
-	if r.Object != "" {
+	switch {
+	case r.Object != "":
 		return readObject(db, r, l)
-	}
-	if r.Table == "" {
+	case r.Collection != "":
+		return readVector(db, r)
+	case r.Graph != "":
+		return readGraph(db, r)
+	case r.Table == "":
 		return readRecord(db, r)
 	}
 	t, ok := s.table(r.Table)
 	if !ok {
 		return ReadResult{}, fmt.Errorf("%w: unknown table %q", ErrInvalidRequest, r.Table)
+	}
+	if r.Limit != 0 {
+		return queryRows(db, t, r, l)
 	}
 	return readRow(db, t, r)
 }

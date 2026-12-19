@@ -14,6 +14,16 @@ func txRequest(id, value string) TransactionRequest {
 	}}
 }
 
+// txTableConfig gives both transaction namespaces a users table.
+func txTableConfig(node string) Config {
+	c := txConfig(node)
+	for i := range c.Namespaces {
+		c.Namespaces[i].Tables = []TableSpec{{Name: "users", PrimaryKey: []string{"id"},
+			Columns: []ColumnSpec{{Name: "id", Type: "integer"}, {Name: "name", Type: "text"}}}}
+	}
+	return c
+}
+
 func awaitComplete(t *testing.T, r *Runtime, id string) TransactionResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -33,11 +43,12 @@ func awaitComplete(t *testing.T, r *Runtime, id string) TransactionResult {
 }
 
 func TestTransactionAPI(t *testing.T) {
-	o, _ := txBrokers(t)
+	o, _ := threeBrokers(t)
+	replicatedControl(t, o, txTableConfig("owner"))
 	txWorkerOff = false
 	ad, bd := t.TempDir(), t.TempDir()
-	a := managedOpen(t, ad, txConfig("owner"), o)
-	b := managedOpen(t, bd, txConfig("other"), o)
+	a := managedOpen(t, ad, txTableConfig("owner"), o)
+	b := managedOpen(t, bd, txTableConfig("other"), o)
 	ctx := t.Context()
 
 	if err := (TransactionRequest{ID: "XYZ", Writes: txRequest("", "one").Writes}).Validate(a.cfg.Limits); !errors.Is(err, ErrInvalidRequest) {
@@ -71,6 +82,27 @@ func TestTransactionAPI(t *testing.T) {
 		t.Fatalf("status on participant: %+v %v", result, err)
 	}
 
+	// Rows commit across namespaces; a rejected row aborts every participant.
+	rows := func(op Operation) TransactionRequest {
+		m := Mutation{Operation: op, Table: "users", Row: row(map[string]string{"id": "1", "name": `"ann"`})}
+		return TransactionRequest{ID: NewTransactionID(), Writes: []TransactionWrite{
+			{Namespace: "beta", Mutations: []Mutation{m}}, {Namespace: "alpha", Mutations: []Mutation{m}}}}
+	}
+	insert := rows(Insert)
+	if result, err = a.Transact(ctx, insert); err != nil || result.Decision != txCommit {
+		t.Fatalf("row commit: %+v %v", result, err)
+	}
+	awaitComplete(t, a, insert.ID)
+	for name, r := range map[string]*Runtime{"alpha": a, "beta": b} {
+		v, err := r.Get(ReadRequest{Namespace: name, Table: "users", PrimaryKey: row(map[string]string{"id": "1"})})
+		if err != nil || !v.Found || string(v.Row["name"]) != `"ann"` {
+			t.Fatalf("%s row: %+v %v", name, v, err)
+		}
+	}
+	if result, err = a.Transact(ctx, rows(Insert)); !errors.Is(err, ErrTransactionAborted) || result.Decision != txAbort {
+		t.Fatalf("duplicate row: %+v %v", result, err)
+	}
+
 	// With beta's owner down, the vote never arrives and the deadline aborts.
 	checkNative(t, b.Close())
 	two := txRequest(NewTransactionID(), "two")
@@ -84,7 +116,7 @@ func TestTransactionAPI(t *testing.T) {
 	if _, err = a.Transact(ctx, conflict); !errors.Is(err, ErrRequestConflict) {
 		t.Fatalf("reused ID: %v", err)
 	}
-	b = managedOpen(t, bd, txConfig("other"), o)
+	b = managedOpen(t, bd, txTableConfig("other"), o)
 	if done := awaitComplete(t, b, two.ID); done.Decision != txAbort {
 		t.Fatal(done)
 	}

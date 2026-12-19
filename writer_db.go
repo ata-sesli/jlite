@@ -255,8 +255,8 @@ func readWriterState(db *zova.DB) (state WriterState, err error) {
 	return state, nil
 }
 
-func findStoredWrite(db *zova.DB, request WriteRequest) (stored StoredWrite, found bool, err error) {
-	s, err := prepareSQL(db, "SELECT fingerprint,sequence FROM jlite_requests WHERE request_id=?", request.requestKey())
+func findStoredWrite(db *zova.DB, ledger string, request WriteRequest) (stored StoredWrite, found bool, err error) {
+	s, err := prepareSQL(db, "SELECT fingerprint,sequence FROM "+ledger+" WHERE request_id=?", request.requestKey())
 	if err != nil {
 		return stored, false, err
 	}

@@ -30,7 +30,7 @@ func (r *Runtime) Drain(ctx context.Context) error {
 	for _, n := range r.nodes {
 		if w := n.writer; w != nil {
 			w.mu.Lock()
-			w.draining = true
+			w.setDraining()
 			w.mu.Unlock()
 		}
 	}
@@ -55,8 +55,11 @@ func (w *Writer) waitIdle(ctx context.Context) error {
 		w.mu.Lock()
 		pending, changed, err := w.pendingCount, w.changes(), w.available()
 		w.mu.Unlock()
-		if err != nil || pending == 0 {
+		if err != nil {
 			return err
+		}
+		if pending == 0 {
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -64,6 +67,12 @@ func (w *Writer) waitIdle(ctx context.Context) error {
 		case <-changed:
 		}
 	}
+	for _, c := range w.storeWriters() {
+		if err := c.waitIdle(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *Runtime) finishWrite() {

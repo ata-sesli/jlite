@@ -33,9 +33,10 @@ func DefaultWriterOptions() WriterOptions {
 }
 
 // Writer owns one namespace database, its admission queue and the batching
-// writer of the main member, the only member written so far. Transaction calls
-// are serialized on the write handle; reads use read-only handles and never
-// wait for a batch.
+// writer of the main member. Each store written gets a writer of its own, on
+// its own handle with its own request ledger, that commits concurrently with
+// main. Transaction calls are serialized on each write handle; reads use
+// read-only handles and never wait for a batch.
 type Writer struct {
 	txHeld       bool
 	managed      bool
@@ -66,6 +67,14 @@ type Writer struct {
 	readMu     sync.RWMutex
 	readers    *zova.Pool
 	readClosed bool
+
+	// A store writer has a parent, the main member's writer, and writes
+	// only its store. Lock order: parent mu, storeMu, store writer mu.
+	parent  *Writer
+	store   *StoreSpec
+	objects *zova.ObjectStoreView
+	storeMu sync.Mutex
+	stores  map[StoreSpec]*Writer
 }
 
 // conflictRetries bounds whole-batch retries after StatusConflict. A declared
@@ -151,6 +160,13 @@ func (w *Writer) admit(ctx context.Context, r WriteRequest) (*queuedWrite, error
 	if r.Namespace != w.namespace {
 		return nil, ErrUnknownNamespace
 	}
+	if st, ok := r.store(); ok && w.parent == nil {
+		c, err := w.storeWriter(st)
+		if err != nil {
+			return nil, err
+		}
+		return c.admit(ctx, r)
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.available(); err != nil {
@@ -211,6 +227,9 @@ func (w *Writer) stopAdmission() {
 		w.closing = true
 		close(w.stop)
 	}
+	for _, c := range w.storeWriters() {
+		c.stopAdmission()
+	}
 	w.mu.Unlock()
 }
 
@@ -220,6 +239,10 @@ func (w *Writer) stopAdmission() {
 func (w *Writer) Close() error {
 	w.stopAdmission()
 	<-w.done
+	var storeErr error
+	for _, c := range w.storeWriters() {
+		storeErr = errors.Join(storeErr, c.Close())
+	}
 	w.readMu.Lock()
 	var readErr error
 	w.readClosed = true
@@ -231,7 +254,10 @@ func (w *Writer) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.db != nil {
-		w.closeErr = errors.Join(readErr, w.db.Close(), w.lock.Close())
+		w.closeErr = errors.Join(storeErr, readErr, w.db.Close())
+		if w.lock != nil {
+			w.closeErr = errors.Join(w.closeErr, w.lock.Close())
+		}
 		w.db, w.lock = nil, nil
 	}
 	return w.closeErr
@@ -239,6 +265,10 @@ func (w *Writer) Close() error {
 
 // signal wakes readers waiting for a later commit.
 func (w *Writer) signal() {
+	if w.parent != nil {
+		w.parent.signal()
+		return
+	}
 	w.changeMu.Lock()
 	close(w.changed)
 	w.changed = make(chan struct{})
@@ -248,6 +278,9 @@ func (w *Writer) signal() {
 // changes returns a channel closed by the next commit. Capture it before
 // reading so an intervening commit can never leave a waiter asleep.
 func (w *Writer) changes() <-chan struct{} {
+	if w.parent != nil {
+		return w.parent.changes()
+	}
 	w.changeMu.Lock()
 	defer w.changeMu.Unlock()
 	return w.changed
@@ -369,17 +402,22 @@ func rejectsRequest(err error) bool {
 	return errors.Is(err, ErrRowExists) || errors.Is(err, ErrRowNotFound) || errors.Is(err, ErrInvalidRequest)
 }
 
-// applyRequest applies one request's mutations. A request with row
-// mutations runs in a savepoint, so a rejected one leaves no change.
+// applyRequest applies one request's mutations. A request with row or
+// object mutations runs in a savepoint, so a rejected one leaves no change.
 func (w *Writer) applyRequest(r WriteRequest) (rejected, err error) {
-	relational := r.relational()
+	relational := r.relational() || w.store != nil
 	if relational {
 		if err = w.db.Savepoint("jlite_request"); err != nil {
 			return nil, err
 		}
 	}
 	for _, m := range r.Mutations {
-		if err = applyMutation(w.db, w.schema, m); err != nil {
+		if w.store != nil {
+			err = applyObject(w.objects, m)
+		} else {
+			err = applyMutation(w.db, w.schema, m)
+		}
+		if err != nil {
 			if !relational || !rejectsRequest(err) {
 				return nil, err
 			}
@@ -397,14 +435,20 @@ func (w *Writer) applyRequest(r WriteRequest) (rejected, err error) {
 }
 
 func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) error {
-	state, err := readWriterState(w.db)
+	var state WriterState
+	var err error
+	if w.store == nil {
+		state, err = readWriterState(w.db)
+	} else {
+		state.Sequence, err = memberSequence(w.db, *w.store)
+	}
 	if err != nil {
 		return err
 	}
 	initial := state.Sequence
 	for i, q := range batch {
 		r := q.request
-		stored, found, err := findStoredWrite(w.db, r)
+		stored, found, err := findStoredWrite(w.db, w.ledger("jlite_requests"), r)
 		if err != nil {
 			return err
 		}
@@ -433,7 +477,7 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 			return err
 		}
 		seq := int64(state.Sequence + 1)
-		if err := executeSQL(w.db, "INSERT INTO jlite_requests VALUES(?,?,?)", r.requestKey(), fingerprint, seq); err != nil {
+		if err := executeSQL(w.db, "INSERT INTO "+w.ledger("jlite_requests")+" VALUES(?,?,?)", r.requestKey(), fingerprint, seq); err != nil {
 			return err
 		}
 		state.Sequence++
@@ -447,11 +491,23 @@ func (w *Writer) mutateBatch(batch []*queuedWrite, outcomes []writeOutcome) erro
 
 func (w *Writer) advanceSequence(sequence uint64) error {
 	if sequence > RequestWindow {
-		if err := executeSQL(w.db, "DELETE FROM jlite_requests WHERE sequence<=?", int64(sequence-RequestWindow)); err != nil {
+		if err := executeSQL(w.db, "DELETE FROM "+w.ledger("jlite_requests")+" WHERE sequence<=?", int64(sequence-RequestWindow)); err != nil {
 			return err
 		}
 	}
-	return executeSQL(w.db, "UPDATE jlite_state SET sequence=? WHERE singleton=1", int64(sequence))
+	progress := "jlite_state"
+	if w.store != nil {
+		progress = w.ledger("jlite_progress")
+	}
+	return executeSQL(w.db, "UPDATE "+progress+" SET sequence=? WHERE singleton=1", int64(sequence))
+}
+
+// ledger names a bookkeeping table of the member this writer writes.
+func (w *Writer) ledger(table string) string {
+	if w.store == nil {
+		return table
+	}
+	return storeSchema(*w.store) + "." + table
 }
 
 // Get reads a record or row and its applied position in one SQL snapshot,
@@ -484,7 +540,7 @@ func (w *Writer) Get(r ReadRequest) (result ReadResult, err error) {
 				return ErrNotApplied
 			}
 		}
-		result, err = readLocal(db, w.schema, r)
+		result, err = readLocal(db, w.schema, r, w.cfg.Limits)
 		return err
 	})
 	return result, err
@@ -520,8 +576,12 @@ func (w *Writer) read(fn func(*zova.DB) error) error {
 	return errors.Join(fn(db), db.Close())
 }
 
-// readLocal serves a keyed record or, with Table, one row.
-func readLocal(db *zova.DB, s namespaceSchema, r ReadRequest) (ReadResult, error) {
+// readLocal serves a keyed record, one row of Table, or an object range or
+// manifest.
+func readLocal(db *zova.DB, s namespaceSchema, r ReadRequest, l Limits) (ReadResult, error) {
+	if r.Object != "" {
+		return readObject(db, r, l)
+	}
 	if r.Table == "" {
 		return readRecord(db, r)
 	}

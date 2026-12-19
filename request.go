@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -28,6 +29,17 @@ const (
 	Insert Operation = "insert"
 	Upsert Operation = "upsert"
 	Update Operation = "update"
+	// Object operations change one object store, named by Store (empty is
+	// the store named "default"). Key is the content address: the lowercase
+	// hex SHA-256 of the object or chunk. object_put stores Value as a whole
+	// object, object_chunk stores Value as one chunk of at most 64 KiB, and
+	// object_assemble joins stored chunks, listed in order in Chunks, into
+	// object Key. object_delete removes object Key; a missing object is not
+	// an error.
+	ObjectPut      Operation = "object_put"
+	ObjectChunk    Operation = "object_chunk"
+	ObjectAssemble Operation = "object_assemble"
+	ObjectDelete   Operation = "object_delete"
 )
 
 // Mutation is one typed operation inside a write. Without Table it changes a
@@ -40,9 +52,17 @@ type Mutation struct {
 	Value     []byte                     `json:"value"`
 	Table     string                     `json:"table,omitempty"`
 	Row       map[string]json.RawMessage `json:"row,omitempty"`
+	Store     string                     `json:"store,omitempty"`
+	Chunks    []ChunkRef                 `json:"chunks,omitempty"`
 }
 
 func (m Mutation) validate(l Limits) error {
+	if m.object() {
+		return m.validateObject(l)
+	}
+	if m.Store != "" || len(m.Chunks) != 0 {
+		return fmt.Errorf("%w: only object operations name a store or chunks", ErrInvalidRequest)
+	}
 	if m.Table != "" {
 		if m.Key != "" || len(m.Value) != 0 || len(m.Row) == 0 {
 			return fmt.Errorf("%w: a row mutation carries only a table and cells", ErrInvalidRequest)
@@ -80,8 +100,9 @@ func (m Mutation) validate(l Limits) error {
 }
 
 // WriteRequest is an ordered list of mutations that commit together or not at
-// all on the local owner. RequestID is scoped to Namespace and
-// must be reused unchanged when retrying the same write.
+// all on the local owner. All of them change one member: the main database
+// (records and rows) or one object store. RequestID is scoped to Namespace
+// and that member, and must be reused unchanged when retrying the same write.
 type WriteRequest struct {
 	OwnershipEpoch uint64     `json:"ownership_epoch,omitempty"`
 	RequestEpoch   uint64     `json:"request_epoch,omitempty"`
@@ -105,8 +126,12 @@ func (r WriteRequest) Validate(l Limits) error {
 	// Bound aggregate input before allocating an encoded request. Each
 	// mutation contributes at least 32 bytes of JSON field names and syntax.
 	left := l.MaxRequestBytes
+	target := r.Mutations[0].member()
 	for _, m := range r.Mutations {
-		size := 32 + len(m.Key) + len(m.Value) + len(m.Table)
+		if m.member() != target {
+			return fmt.Errorf("%w: a write changes one member", ErrInvalidRequest)
+		}
+		size := 32 + len(m.Key) + len(m.Value) + len(m.Table) + len(m.Store) + 96*len(m.Chunks)
 		for name, raw := range m.Row {
 			size += 6 + len(name) + len(raw)
 		}
@@ -134,6 +159,7 @@ func (r WriteRequest) normalized() WriteRequest {
 			}
 			m.Row = row
 		}
+		m.Chunks = slices.Clone(m.Chunks)
 		mutations[i] = m
 	}
 	r.Mutations = mutations
@@ -204,8 +230,11 @@ func normalizedValue(value []byte) []byte {
 }
 
 // ReadRequest addresses a local keyed record, or with Table one row by its
-// complete PrimaryKey. MinSequence, when nonzero, is the lowest applied
-// position the read may be served from, typically a WriteResult's.
+// complete PrimaryKey, or with Object one object of the object store Store.
+// An object read returns Length bytes from Offset (zero: as many as
+// MaxValueBytes allows), or with Manifest the object's chunks. MinSequence,
+// when nonzero, is the lowest applied position of the member read (main or
+// the store) the read may be served from, typically a WriteResult's.
 type ReadRequest struct {
 	OwnershipEpoch uint64
 	CommitToken    string
@@ -213,14 +242,21 @@ type ReadRequest struct {
 	Key            string
 	Table          string
 	PrimaryKey     map[string]json.RawMessage
+	Store          string `json:",omitempty"`
+	Object         string `json:",omitempty"`
+	Offset         uint64 `json:",omitempty"`
+	Length         int    `json:",omitempty"`
+	Manifest       bool   `json:",omitempty"`
 	MinSequence    uint64
 }
 
-// ReadResult is the record or row and contiguous applied position from one
-// local read snapshot. Found distinguishes a missing record from an empty value.
+// ReadResult is the record, row or object range and contiguous applied
+// position from one local read snapshot. Found distinguishes a missing record
+// from an empty value. Object describes a found object.
 type ReadResult struct {
 	Value           []byte
 	Row             map[string]json.RawMessage
+	Object          *ObjectInfo `json:",omitempty"`
 	Found           bool
 	AppliedSequence uint64
 }

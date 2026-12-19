@@ -60,6 +60,9 @@ type NodeStatus struct {
 	Blocked   string
 	// Tracking reports the owner's tracked tables.
 	Tracking []TrackingProgress `json:",omitempty"`
+	// Stores reports each store's request ledger. A store write carries
+	// its store's request epoch, not RequestEpoch.
+	Stores []StoreProgress `json:",omitempty"`
 }
 
 // Node hosts a local namespace. Replicated nodes are opened by Runtime.
@@ -184,7 +187,7 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 		}
 		var a Assignment
 		if a, err = n.link.cfg.assignment(r.Namespace); err == nil {
-			result, err = readLocal(n.link.reader, a.schema(), r)
+			result, err = readLocal(n.link.reader, a.schema(), r, n.link.cfg.Limits)
 		}
 	} else {
 		result, err = n.writer.Get(r)
@@ -238,6 +241,12 @@ func (n *Node) Status() (NodeStatus, error) {
 func (n *Node) snapshotLocked() (NodeStatus, error) {
 	if n.writer == nil {
 		state, err := readWriterState(n.link.reader)
+		if err == nil {
+			var a Assignment
+			if a, err = n.link.cfg.assignment(n.status.Namespace); err == nil {
+				n.status.Stores, err = storeProgress(n.link.reader, a.schema())
+			}
+		}
 		n.status.RequestEpoch = state.Sequence / RequestWindow
 		n.status.DatabaseID, n.status.LocalSequence = state.DatabaseID, state.Sequence
 		n.status.Ready = !n.status.Closing && err == nil
@@ -253,13 +262,24 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 		st, err = w.db.ReplicationStatus()
 		s.RetainedBytes, s.CopyLagBytes = st.RetainedBytes, st.CopyLagBytes
 	}
+	if err == nil {
+		s.Stores, err = storeProgress(w.db, w.schema)
+	}
 	s.RequestEpoch = state.Sequence / RequestWindow
 	s.DatabaseID, s.LocalSequence = state.DatabaseID, state.Sequence
 	s.Draining = w.draining
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
-	s.Ready = !s.Closing && w.failed == nil && err == nil
-	if w.failed != nil {
-		s.Blocked = w.failed.Error()
+	failed := w.failed
+	for _, c := range w.storeWriters() {
+		c.mu.Lock()
+		s.PendingOperations += c.pendingCount
+		s.PendingBytes += c.pendingBytes
+		failed = errors.Join(failed, c.failed)
+		c.mu.Unlock()
+	}
+	s.Ready = !s.Closing && failed == nil && err == nil
+	if failed != nil {
+		s.Blocked = failed.Error()
 	}
 	return *s, err
 }

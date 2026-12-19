@@ -114,9 +114,9 @@ with `ErrIdentityMismatch`.
 
 Store roles are `object`, `vector` and `graph`, at most 30 per namespace. Store
 files sit beside `main.zova` as `main.<role>.<name>.zova`, and each store member
-keeps its own request results and progress. Writing to stores arrives with
-Phase 10. Tables live in the main member. Column types are `integer`, `real`,
-`text` and `blob`.
+keeps its own request results and progress. Object stores accept writes (see
+below); vector and graph writes arrive in later steps. Tables live in the main
+member. Column types are `integer`, `real`, `text` and `blob`.
 
 A row mutation sets `Table` and `Row`, JSON cells by column name: numbers for
 `integer` and `real`, strings for `text`, base64 strings for `blob`, and `null`.
@@ -125,6 +125,38 @@ A row mutation sets `Table` and `Row`, JSON cells by column name: numbers for
 columns, and `delete` removes the row by key. A rejected request commits none of
 its mutations and does not stop the rest of its batch. Read one row with
 `ReadRequest{Table, PrimaryKey}`; `ReadResult.Row` holds its cells.
+
+### Objects
+
+Object mutations name an object store in `Store` (empty means `default`) and
+a content address in `Key`: the lowercase hex SHA-256 that `jlite.ObjectID`
+returns. `object_put` stores `Value` as a whole object. Larger objects are
+uploaded as `object_chunk` writes, each chunk at most 64 KiB and
+`MaxValueBytes`, followed by one `object_assemble` that lists the chunk
+addresses and sizes in order. Assembly verifies every chunk and the whole
+object's hash; a missing chunk or a wrong hash rejects the write with
+`ErrInvalidRequest` and stores nothing. `object_delete` removes an object; a
+missing one is not an error. Storing content that is already present succeeds.
+
+`jlite.ObjectRequests(namespace, store, requestID, data, limits)` builds these
+writes within the limits and returns the object's id. Send them in order, each
+retried unchanged until it succeeds. With the default limits one assembly
+covers about 90 MiB. Chunks of an upload that is never assembled stay stored.
+
+A write changes one member: the main database or one store. Each store has its
+own batching writer, on its own handle, and its own request ledger, so store
+writes commit concurrently with main writes and with other stores. A store
+write's `Sequence` and request epoch count that store's writes only; take
+them from `NodeStatus.Stores`, not `RequestEpoch`. Drain, switchover and
+promotion cover every store writer, and a standby replicates store files like
+main.
+
+Read an object with `ReadRequest{Store, Object, Offset, Length}`. It returns up
+to `Length` bytes (zero: up to `MaxValueBytes`) in `Value`, and the object's
+size in `Object.Size`. With `Manifest: true` it returns the chunk list
+instead. Owners and standbys serve object reads like record reads;
+`MinSequence` refers to the store's sequence. Streaming writes through Zova's
+`ObjectWriter` are not exposed yet.
 
 ## Experimental owner and standby
 

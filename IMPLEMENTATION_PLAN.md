@@ -237,7 +237,7 @@ Use one batching writer per written member as the local scheduling choice. Each 
 
 Serve reads from read-only handles that never wait on a writer's batch or fsync. Keep per-request bookkeeping, including idempotency and sequences, in the member that the request writes, so shared metadata cannot serialize disjoint writers. On a `Conflict`, retry the complete transaction when safe.
 
-**Phase 1 implementation status.** A namespace declares its bound stores and relational tables. Creation makes the store members, gives each its own request and progress tables, and records the declaration; a different declaration fails to reopen. Row operations are insert, upsert, update and delete by primary key, plus a read by primary key. A rejected row request commits nothing and leaves its batch healthy; in a distributed transaction it votes no. Reads use a read-only pool and never wait for a batch. The main writer declares its footprint with `BeginPreparable`. `Busy`, `Conflict` and backpressure leave the writer healthy, and a conflicting batch is retried whole. Only the main member's writer receives work until Phase 10 adds store mutations.
+**Phase 1 implementation status.** A namespace declares its bound stores and relational tables. Creation makes the store members, gives each its own request and progress tables, and records the declaration; a different declaration fails to reopen. Row operations are insert, upsert, update and delete by primary key, plus a read by primary key. A rejected row request commits nothing and leaves its batch healthy; in a distributed transaction it votes no. Reads use a read-only pool and never wait for a batch. The main writer declares its footprint with `BeginPreparable`. `Busy`, `Conflict` and backpressure leave the writer healthy, and a conflicting batch is retried whole. Store writers arrived with Phase 10.
 
 **Completion criterion** — A namespace works independently under concurrent access, retries, restarts, and transaction failures.
 
@@ -748,6 +748,8 @@ Expose Zova's broader capabilities through the existing replication infrastructu
 | Relational data | Parameterized operations, schema-aware requests, transactional batches, controlled query execution, and cross-namespace mutations |
 
 Each new store is a member with its own batching writer and request bookkeeping. Writes to different stores of one namespace commit concurrently.
+
+**Phase 10 implementation status (objects).** A write changes one member. Object writes go to their store's writer, opened on first use on its own handle after replication setup. It declares only its store in `BeginPreparable` and keeps its own request ledger and progress. Draining and closing reach every store writer, so the final cut of a drain covers store commits. Commit tokens are set-wide, so confirmation, durability waits and switchover need no store-specific path. Objects use whole puts, or 64 KiB content-addressed chunks plus an assembly that Zova verifies. `ObjectRequests` builds those writes within the request limits. Reads return a bounded range or the manifest, on the owner or a standby. Open: streaming writes, cleanup of chunks that were never assembled, then vectors, graphs and relational query features.
 
 Keep the replication layer independent of these storage types. Treat cross-namespace graph traversal and distributed query planning as separate future projects.
 

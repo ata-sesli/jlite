@@ -176,7 +176,7 @@ func (r *Runtime) open(p Placement) error {
 		delete(r.failed, a.Namespace)
 		if n.writer != nil && r.drained != nil {
 			n.writer.mu.Lock()
-			n.writer.draining = true
+			n.writer.setDraining()
 			n.writer.mu.Unlock()
 		}
 		r.nodes[a.Namespace] = n

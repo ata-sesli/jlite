@@ -20,8 +20,7 @@ item when its code and tests are on `main`.
 - [x] Declare the writer's footprint with `BeginPreparable`.
 - [x] Keep the writer healthy on `Busy`, `Conflict` and backpressure; retry a
   conflicting batch whole.
-- [ ] Run one batching writer per store member (arrives with Phase 10 store
-  mutations).
+- [x] Run one batching writer per store member (Phase 10: object stores).
 - [ ] Measure read latency under writes and same-member versus disjoint-member
   writers (Phase 12 benchmarks 14 and 15).
 
@@ -105,15 +104,19 @@ item when its code and tests are on `main`.
 
 ## Phase 10 — Rich distributed storage
 
-- [ ] Objects: upload, download, streaming writes, content addressing, range
-  reads, standby reads.
+- [x] Objects: upload (whole puts, or content-addressed chunks plus a verified
+  assembly), range reads, manifests, deletes, standby reads.
+  `TestObjectStoreWrites`, `TestObjectSwitchover`.
+- [ ] Objects: streaming writes through Zova's `ObjectWriter`, and cleanup of
+  chunks from uploads that were never assembled.
 - [ ] Vectors: collections, inserts and updates, exact search on any replica,
   federated search with bounded merging.
 - [ ] Graphs: nodes and edges, neighbour queries, bounded traversal on a
   standby.
 - [ ] Relational: controlled query execution and cross-namespace mutations.
-- [ ] One batching writer and request ledger per store; writes to different
-  stores commit concurrently.
+- [x] One batching writer and request ledger per store; writes to different
+  stores commit concurrently. `TestStoreWriterCommitsBesideMain`.
+- [ ] Multi-host qualification of store writers and object replication.
 
 ## Phase 11 — Online maintenance and rebalancing
 

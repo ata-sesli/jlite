@@ -249,6 +249,14 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	if r.CommitToken != "" && c.ClusterID == "" && len(a.Replicas) == 0 {
 		return ErrObsoleteHistory
 	}
+	if r.Object != "" || r.Store != "" || r.Offset != 0 || r.Length != 0 || r.Manifest {
+		_, ok := parseContentID(r.Object)
+		ok = ok && (r.Store == "" || validIdentifier(r.Store, 32)) && slices.Contains(a.Stores, objectStore(r.Store))
+		if !ok || r.Table != "" || r.Key != "" || len(r.PrimaryKey) != 0 || r.Length < 0 || r.Length > c.Limits.MaxValueBytes || r.Manifest && (r.Offset != 0 || r.Length != 0) {
+			return fmt.Errorf("%w: an object read needs a declared object store, a hex object id and a bounded range", ErrInvalidRequest)
+		}
+		return nil
+	}
 	if r.Table != "" {
 		if _, ok := a.schema().table(r.Table); !ok || r.Key != "" || len(r.PrimaryKey) == 0 {
 			return fmt.Errorf("%w: a row read needs a declared table and its key", ErrInvalidRequest)

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -61,37 +62,53 @@ func (r *Runtime) startManaged() error {
 		go r.runFailover()
 	}
 	r.retries.Add(1)
-	go func() {
-		defer r.retries.Done()
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-r.stop:
-				return
-			case <-ticker.C:
-				for _, a := range r.cfg.Namespaces {
-					r.reconcile.Lock()
-					if r.closed {
-						r.reconcile.Unlock()
-						return
-					}
-					err := r.syncNamespace(a.Namespace)
-					if err != nil && !errors.Is(err, ErrNodeBlocked) {
-						r.mu.Lock()
-						if n := r.nodes[a.Namespace]; n != nil {
-							n.mu.Lock()
-							n.status.PlacementError = err.Error()
-							n.mu.Unlock()
-						}
-						r.mu.Unlock()
-					}
-					r.reconcile.Unlock()
-				}
-			}
+	go r.runReconcile()
+	return nil
+}
+
+// runReconcile syncs placements when the control stream stores one. The
+// timer covers lost notifications, a lost control connection and blocked
+// namespaces, which no record announces.
+func (r *Runtime) runReconcile() {
+	defer r.retries.Done()
+	var sub *nats.Subscription
+	defer func() {
+		if sub != nil {
+			_ = sub.Unsubscribe()
 		}
 	}()
-	return nil
+	for {
+		changed := r.placed.wait()
+		if sub == nil || !sub.IsValid() {
+			ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
+			sub, _ = r.subscribeControl(ctx, notifySubject(placementSubject("*")), &r.placed)
+			cancel()
+		}
+		for _, a := range r.cfg.Namespaces {
+			r.reconcile.Lock()
+			if r.closed {
+				r.reconcile.Unlock()
+				return
+			}
+			err := r.syncNamespace(a.Namespace)
+			if err != nil && !errors.Is(err, ErrNodeBlocked) {
+				r.mu.Lock()
+				if n := r.nodes[a.Namespace]; n != nil {
+					n.mu.Lock()
+					n.status.PlacementError = err.Error()
+					n.mu.Unlock()
+				}
+				r.mu.Unlock()
+			}
+			r.reconcile.Unlock()
+		}
+		select {
+		case <-r.stop:
+			return
+		case <-changed:
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // Serialize placement changes with shutdown and RetryOpen. A file can seed

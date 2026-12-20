@@ -3,7 +3,6 @@ package jlite
 import (
 	"errors"
 	"testing"
-	"time"
 )
 
 func testConfig() Config {
@@ -33,7 +32,7 @@ func TestConfigRejectsConflictingAssignments(t *testing.T) {
 			c.Namespaces = append(c.Namespaces, Assignment{Namespace: "project:alpha", Owner: "other"})
 		}},
 		{"zero limits", func(c *Config) { c.Limits = Limits{} }},
-		{"unbounded wait", func(c *Config) { c.Limits.BatchWait = 0 }},
+		{"negative wait", func(c *Config) { c.Limits.BatchWait = -1 }},
 		{"negative limit", func(c *Config) { c.Limits.MaxValueBytes = -1 }},
 		{"batch too small", func(c *Config) { c.Limits.MaxBatchBytes = c.Limits.MaxRequestBytes - 1 }},
 	} {
@@ -84,7 +83,7 @@ func TestConfiguredOwnerWritesAndAssignedNodesRead(t *testing.T) {
 func TestDefaultLimitsAreBounded(t *testing.T) {
 	l := DefaultLimits()
 	if l.MaxKeyBytes != 256 || l.MaxValueBytes != 64<<10 || l.MaxRequestBytes != 128<<10 ||
-		l.MaxBatchOperations != 500 || l.MaxBatchBytes != 1<<20 || l.BatchWait != 10*time.Millisecond {
+		l.MaxBatchOperations != 500 || l.MaxBatchBytes != 1<<20 || l.BatchWait != 0 {
 		t.Fatalf("unexpected defaults: %+v", l)
 	}
 }

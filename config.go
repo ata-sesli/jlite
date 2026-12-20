@@ -17,7 +17,9 @@ var (
 )
 
 // Limits bounds record sizes, requests, and writer batches.
-// BatchWait bounds collection time, not end-to-end latency.
+// A batch takes the writes queued while the previous one committed. A
+// positive BatchWait also waits that long for more; it bounds collection
+// time, not end-to-end latency.
 type Limits struct {
 	MaxKeyBytes        int
 	MaxValueBytes      int
@@ -31,14 +33,14 @@ type Limits struct {
 func DefaultLimits() Limits {
 	return Limits{
 		MaxKeyBytes: 256, MaxValueBytes: 64 << 10, MaxRequestBytes: 128 << 10,
-		MaxBatchOperations: 500, MaxBatchBytes: 1 << 20, BatchWait: 10 * time.Millisecond,
+		MaxBatchOperations: 500, MaxBatchBytes: 1 << 20,
 	}
 }
 
 func (l Limits) validate() error {
 	if l.MaxKeyBytes <= 0 || l.MaxValueBytes <= 0 || l.MaxRequestBytes <= 0 ||
 		l.MaxBatchOperations <= 0 ||
-		l.MaxBatchBytes < l.MaxRequestBytes || l.BatchWait <= 0 {
+		l.MaxBatchBytes < l.MaxRequestBytes || l.BatchWait < 0 {
 		return fmt.Errorf("%w: limits must be positive, batch bytes must cover one request", ErrInvalidConfig)
 	}
 	return nil
@@ -298,11 +300,11 @@ func (c Config) ValidateRead(r ReadRequest) error {
 
 func (a Assignment) validateObjectRead(r ReadRequest, l Limits) error {
 	_, ok := parseContentID(r.Object)
-	ok = ok && (r.Store == "" || validIdentifier(r.Store, 32)) && slices.Contains(a.Stores, storeOf("object", r.Store))
+	ok = ok && (r.Store == "" || validIdentifier(r.Store, 32))
 	ok = ok && r.Collection == "" && len(r.Vector) == 0 && r.Graph == "" && r.Direction == "" && r.Depth == 0 && r.EdgeType == ""
 	if !ok || r.Table != "" || r.Key != "" || len(r.PrimaryKey) != 0 || len(r.Where) != 0 || len(r.After) != 0 || r.Limit != 0 ||
 		r.Length < 0 || r.Length > l.MaxValueBytes || r.Manifest && (r.Offset != 0 || r.Length != 0) {
-		return fmt.Errorf("%w: an object read needs a declared object store, a hex object id and a bounded range", ErrInvalidRequest)
+		return fmt.Errorf("%w: an object read needs a hex object id and a bounded range", ErrInvalidRequest)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -85,9 +86,9 @@ func (n *Node) maintainSource(ctx context.Context) (bool, error) {
 				work.Bridge = true
 				return true, l.changeRefresh(work)
 			}
-			return true, err
+			return true, l.dropForeign(ctx, err)
 		}
-		return true, l.finishRefresh(ctx, n)
+		return true, l.dropForeign(ctx, l.finishRefresh(ctx, n))
 	}
 	if time.Since(l.lastCheck) >= time.Second {
 		l.lastCheck = time.Now()
@@ -139,7 +140,21 @@ func (n *Node) maintainSource(ctx context.Context) (bool, error) {
 	if errors.As(err, &ze) && ze.Status == zova.StatusReplicationHistoryUnavailable {
 		return true, l.beginRefresh(ctx, false)
 	}
-	return more, err
+	return more, l.dropForeign(ctx, err)
+}
+
+// dropForeign deletes an envelope stream holding a message this owner did
+// not publish. Nothing can be published past it, and the message was never
+// applied. The next pass finds the stream lost and rebuilds it from a fresh
+// export, which standbys install. The error stays visible for that pass.
+func (l *replicationLink) dropForeign(ctx context.Context, err error) error {
+	if !errors.Is(err, errForeignFragment) {
+		return err
+	}
+	if e := l.js.DeleteStream(ctx, l.envelopes().streamName()); e != nil && !errors.Is(e, jetstream.ErrStreamNotFound) {
+		return errors.Join(err, e)
+	}
+	return fmt.Errorf("%w; deleted the envelope stream to rebuild it", err)
 }
 
 func (l *replicationLink) beginRefresh(ctx context.Context, reset bool) error {
@@ -175,7 +190,9 @@ func (l *replicationLink) beginRefresh(ctx context.Context, reset bool) error {
 	if err != nil {
 		return err
 	}
+	l.exports.Lock()
 	cut, err := db.ExportBootstrap(filepath.Join(tmp, "data"), next.pin())
+	l.exports.Unlock()
 	if err = errors.Join(err, db.Close()); err != nil {
 		return err
 	}
@@ -237,7 +254,11 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 		if err != nil {
 			return err
 		}
-		if stream.CachedInfo().State.LastSeq != cursor || !work.Bridge && l.number != next.Cut {
+		// Every envelope through the cut is published, so a later message
+		// is not this owner's.
+		if last := stream.CachedInfo().State.LastSeq; last > cursor && l.number == next.Cut {
+			return errForeignFragment
+		} else if last != cursor || !work.Bridge && l.number != next.Cut {
 			return ErrStreamIdentity
 		}
 	}

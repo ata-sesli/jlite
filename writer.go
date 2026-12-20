@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -319,24 +320,41 @@ func (w *Writer) run() {
 		}
 		batch := []*queuedWrite{first}
 		bytes := first.bytes
-		timer := time.NewTimer(w.cfg.Limits.BatchWait)
+		// Writes queued during the previous commit join this one. A positive
+		// BatchWait also waits that long for more.
+		var timer *time.Timer
+		var expired <-chan time.Time
+		if wait := w.cfg.Limits.BatchWait; wait > 0 {
+			timer = time.NewTimer(wait)
+			expired = timer.C
+		}
 	collect:
 		for len(batch) < w.cfg.Limits.MaxBatchOperations {
+			var next *queuedWrite
 			select {
-			case next := <-w.queue:
-				if next.bytes > w.cfg.Limits.MaxBatchBytes-bytes {
-					carry = next
+			case next = <-w.queue:
+			default:
+				if timer == nil {
 					break collect
 				}
-				batch = append(batch, next)
-				bytes += next.bytes
-			case <-timer.C:
-				break collect
-			case <-w.stop:
+				select {
+				case next = <-w.queue:
+				case <-expired:
+					break collect
+				case <-w.stop:
+					break collect
+				}
+			}
+			if next.bytes > w.cfg.Limits.MaxBatchBytes-bytes {
+				carry = next
 				break collect
 			}
+			batch = append(batch, next)
+			bytes += next.bytes
 		}
-		timer.Stop()
+		if timer != nil {
+			timer.Stop()
+		}
 		w.mu.Lock()
 		outcomes := w.applyBatch(batch)
 		w.signal()
@@ -593,7 +611,12 @@ func (w *Writer) read(fn func(*zova.DB) error) error {
 	if w.readClosed {
 		return ErrWriterClosed
 	}
-	db, err := w.readers.Reader(context.Background())
+	return withReader(w.readers, fn)
+}
+
+// withReader runs fn on a handle checked out of pool.
+func withReader(pool *zova.Pool, fn func(*zova.DB) error) error {
+	db, err := pool.Reader(context.Background())
 	if err != nil {
 		return err
 	}
@@ -603,6 +626,9 @@ func (w *Writer) read(fn func(*zova.DB) error) error {
 // readLocal serves a read that ValidateRead admitted. known is the schema
 // the caller last saw; a table read uses the one its snapshot holds.
 func readLocal(db *zova.DB, known namespaceSchema, r ReadRequest, l Limits) (ReadResult, error) {
+	if st := r.member(); st.Role != "" && !slices.Contains(known.Stores, st) {
+		return ReadResult{}, fmt.Errorf("%w: unknown %s store %q", ErrInvalidRequest, st.Role, st.Name)
+	}
 	switch {
 	case r.Object != "":
 		return readObject(db, r, l)

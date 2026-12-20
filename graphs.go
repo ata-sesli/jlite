@@ -2,7 +2,6 @@ package jlite
 
 import (
 	"fmt"
-	"slices"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
@@ -104,7 +103,7 @@ func applyGraph(v *zova.GraphStoreView, m Mutation) error {
 }
 
 func (a Assignment) validateGraphRead(r ReadRequest, l Limits) error {
-	ok := (r.Store == "" || validIdentifier(r.Store, 32)) && slices.Contains(a.Stores, storeOf("graph", r.Store)) &&
+	ok := (r.Store == "" || validIdentifier(r.Store, 32)) &&
 		graphName(r.Graph) && validateName(r.Key, maxNodeID, l) == nil && r.Table == "" && len(r.PrimaryKey) == 0 &&
 		len(r.Where) == 0 && len(r.After) == 0 && (r.EdgeType == "" || graphName(r.EdgeType)) && r.Depth <= maxWalkDepth &&
 		(r.Direction == "" || r.Direction == "out" || r.Direction == "in")

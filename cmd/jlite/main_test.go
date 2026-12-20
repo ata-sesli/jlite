@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -200,6 +201,13 @@ func TestControlRowsStoresSearchAndSchema(t *testing.T) {
 	reply, err = requestSocket(socket, command{Operation: "read", Namespace: "alpha", Read: &jlite.ReadRequest{Table: "people", PrimaryKey: map[string]json.RawMessage{"id": json.RawMessage("1")}}})
 	if err != nil || reply.Error != "" || !reply.Read.Found || string(reply.Read.Row["full_name"]) != `"Ada"` {
 		t.Fatalf("renamed row: %+v %v", reply, err)
+	}
+	if err := ctl("add-stores", file("stores.json", `[{"role":"graph","name":"social"}]`)); err != nil {
+		t.Fatal(err)
+	}
+	reply, err = requestSocket(socket, command{Operation: "schema", Namespace: "alpha"})
+	if err != nil || reply.Error != "" || reply.Schema.Version != 2 || !slices.Contains(reply.Schema.Stores, jlite.StoreSpec{Role: "graph", Name: "social"}) {
+		t.Fatalf("added store: %+v %v", reply, err)
 	}
 	if err := ctl("read", file("bad.json", `{"Tabel":"users"}`)); err == nil || !strings.Contains(err.Error(), "invalid read JSON") {
 		t.Fatalf("unknown field: %v", err)

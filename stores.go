@@ -29,6 +29,19 @@ func storeOf(role, name string) StoreSpec {
 	return StoreSpec{Role: role, Name: name}
 }
 
+// member names the store a read reads; the zero StoreSpec is main.
+func (r ReadRequest) member() StoreSpec {
+	switch {
+	case r.Object != "":
+		return storeOf("object", r.Store)
+	case r.Collection != "":
+		return storeOf("vector", r.Store)
+	case r.Graph != "":
+		return storeOf("graph", r.Store)
+	}
+	return StoreSpec{}
+}
+
 // store returns the store a write changes, unless it changes main.
 func (r WriteRequest) store() (StoreSpec, bool) {
 	if len(r.Mutations) == 0 {
@@ -113,7 +126,7 @@ type StoreProgress struct {
 // its own handle, after setup that needs the set's only handle. It declares
 // only its store, so it commits concurrently with the main member's writer.
 func (w *Writer) storeWriter(st StoreSpec) (*Writer, error) {
-	if !slices.Contains(w.schema.Stores, st) {
+	if !slices.Contains(w.liveSchema().Stores, st) {
 		return nil, fmt.Errorf("%w: unknown %s store %q", ErrInvalidRequest, st.Role, st.Name)
 	}
 	w.storeMu.Lock()

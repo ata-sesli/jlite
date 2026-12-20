@@ -5,12 +5,12 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.0490887,
-    "RequestsPerSecond": 10430.098984083914,
+    "Seconds": 0.044329848,
+    "RequestsPerSecond": 11549.780184222604,
     "Latency": {
-      "P50MS": 0.142101,
-      "P95MS": 1.332553,
-      "P99MS": 1.615096
+      "P50MS": 0.121348,
+      "P95MS": 1.328151,
+      "P99MS": 1.538897
     }
   },
   {
@@ -19,12 +19,12 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.049534467,
-    "RequestsPerSecond": 10336.237190156906,
+    "Seconds": 0.050236819,
+    "RequestsPerSecond": 10191.728102848232,
     "Latency": {
-      "P50MS": 0.141613,
-      "P95MS": 1.324336,
-      "P99MS": 1.373678
+      "P50MS": 0.124745,
+      "P95MS": 1.330316,
+      "P99MS": 1.549909
     }
   },
   {
@@ -33,12 +33,12 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.05005142,
-    "RequestsPerSecond": 10229.480002765156,
+    "Seconds": 0.054313862,
+    "RequestsPerSecond": 9426.691108800182,
     "Latency": {
-      "P50MS": 0.129731,
-      "P95MS": 1.326529,
-      "P99MS": 1.522332
+      "P50MS": 0.164742,
+      "P95MS": 1.354855,
+      "P99MS": 2.044547
     }
   },
   {
@@ -47,12 +47,12 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.707808809,
-    "RequestsPerSecond": 723.3591804591401,
+    "Seconds": 0.072804079,
+    "RequestsPerSecond": 7032.572996356427,
     "Latency": {
-      "P50MS": 10.973384,
-      "P95MS": 11.466851,
-      "P99MS": 12.131155
+      "P50MS": 1.038983,
+      "P95MS": 1.885301,
+      "P99MS": 2.364246
     }
   },
   {
@@ -61,12 +61,12 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.701124864,
-    "RequestsPerSecond": 730.2550890564338,
+    "Seconds": 0.067917781,
+    "RequestsPerSecond": 7538.526619413553,
     "Latency": {
-      "P50MS": 10.915785,
-      "P95MS": 11.246405,
-      "P99MS": 11.323253
+      "P50MS": 0.98808,
+      "P95MS": 1.723099,
+      "P99MS": 2.107892
     }
   },
   {
@@ -75,12 +75,12 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.700129859,
-    "RequestsPerSecond": 731.2929071919499,
+    "Seconds": 0.069492061,
+    "RequestsPerSecond": 7367.748094275115,
     "Latency": {
-      "P50MS": 10.904051,
-      "P95MS": 11.231225,
-      "P99MS": 11.375275
+      "P50MS": 0.94971,
+      "P95MS": 1.918636,
+      "P99MS": 2.299483
     }
   },
   {
@@ -89,14 +89,14 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.715987495,
-    "RequestsPerSecond": 715.0962880992774,
+    "Seconds": 0.099762961,
+    "RequestsPerSecond": 5132.1652331469995,
     "Latency": {
-      "P50MS": 11.075632,
-      "P95MS": 11.790578,
-      "P99MS": 12.218685
+      "P50MS": 1.248057,
+      "P95MS": 2.658579,
+      "P99MS": 12.407661
     },
-    "PublishedSeconds": 0.823147082
+    "PublishedSeconds": 0.127544632
   },
   {
     "Row": 3,
@@ -104,14 +104,14 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.717174441,
-    "RequestsPerSecond": 713.9127815069471,
+    "Seconds": 0.102866247,
+    "RequestsPerSecond": 4977.337221216985,
     "Latency": {
-      "P50MS": 11.090932,
-      "P95MS": 11.766678,
-      "P99MS": 13.111198
+      "P50MS": 1.236471,
+      "P95MS": 2.936837,
+      "P99MS": 12.972556
     },
-    "PublishedSeconds": 0.822521403
+    "PublishedSeconds": 0.128094292
   },
   {
     "Row": 3,
@@ -119,14 +119,14 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.714750023,
-    "RequestsPerSecond": 716.3343596002934,
+    "Seconds": 0.103989195,
+    "RequestsPerSecond": 4923.588455512133,
     "Latency": {
-      "P50MS": 11.038832,
-      "P95MS": 11.743902,
-      "P99MS": 11.910311
+      "P50MS": 1.256851,
+      "P95MS": 2.777388,
+      "P99MS": 11.938971
     },
-    "PublishedSeconds": 0.819778576
+    "PublishedSeconds": 0.1227513
   },
   {
     "Row": 4,
@@ -134,15 +134,15 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.721768552,
-    "RequestsPerSecond": 709.368673075687,
+    "Seconds": 0.104653269,
+    "RequestsPerSecond": 4892.345981089229,
     "Latency": {
-      "P50MS": 11.241045,
-      "P95MS": 12.152306,
-      "P99MS": 12.247888
+      "P50MS": 1.299585,
+      "P95MS": 2.799142,
+      "P99MS": 11.346832
     },
-    "PublishedSeconds": 0.825475883,
-    "ReplicatedSeconds": 0.839313987
+    "PublishedSeconds": 0.121549579,
+    "ReplicatedSeconds": 0.124731869
   },
   {
     "Row": 4,
@@ -150,15 +150,15 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.71356811,
-    "RequestsPerSecond": 717.5208544563462,
+    "Seconds": 0.093257406,
+    "RequestsPerSecond": 5490.180586837253,
     "Latency": {
-      "P50MS": 11.029635,
-      "P95MS": 11.733682,
-      "P99MS": 12.027388
+      "P50MS": 1.152187,
+      "P95MS": 2.677985,
+      "P99MS": 10.986648
     },
-    "PublishedSeconds": 0.819130008,
-    "ReplicatedSeconds": 0.837944464
+    "PublishedSeconds": 0.12037164,
+    "ReplicatedSeconds": 0.12255514
   },
   {
     "Row": 4,
@@ -166,15 +166,15 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.716048189,
-    "RequestsPerSecond": 715.0356747847316,
+    "Seconds": 0.117086088,
+    "RequestsPerSecond": 4372.850854834265,
     "Latency": {
-      "P50MS": 11.054414,
-      "P95MS": 11.83244,
-      "P99MS": 11.90965
+      "P50MS": 1.442849,
+      "P95MS": 3.077657,
+      "P99MS": 11.775492
     },
-    "PublishedSeconds": 0.819801114,
-    "ReplicatedSeconds": 0.837679611
+    "PublishedSeconds": 0.16821715,
+    "ReplicatedSeconds": 0.168605676
   },
   {
     "Row": 5,
@@ -182,15 +182,15 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.72103854,
-    "RequestsPerSecond": 710.0868699750779,
+    "Seconds": 0.118403387,
+    "RequestsPerSecond": 4324.200624429773,
     "Latency": {
-      "P50MS": 11.164009,
-      "P95MS": 11.838953,
-      "P99MS": 12.070952
+      "P50MS": 1.31108,
+      "P95MS": 3.132125,
+      "P99MS": 14.543023
     },
-    "PublishedSeconds": 0.825073284,
-    "ReplicatedSeconds": 0.90928921
+    "PublishedSeconds": 0.171153447,
+    "ReplicatedSeconds": 0.173409859
   },
   {
     "Row": 5,
@@ -198,15 +198,15 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.722745687,
-    "RequestsPerSecond": 708.4096234807417,
+    "Seconds": 0.114732055,
+    "RequestsPerSecond": 4462.571510638418,
     "Latency": {
-      "P50MS": 11.249114,
-      "P95MS": 11.934979,
-      "P99MS": 12.189043
+      "P50MS": 1.340427,
+      "P95MS": 2.821879,
+      "P99MS": 11.303502
     },
-    "PublishedSeconds": 0.826690285,
-    "ReplicatedSeconds": 0.899027729
+    "PublishedSeconds": 0.167777904,
+    "ReplicatedSeconds": 0.170277095
   },
   {
     "Row": 5,
@@ -214,15 +214,15 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.721359715,
-    "RequestsPerSecond": 709.7707140465974,
+    "Seconds": 0.116663789,
+    "RequestsPerSecond": 4388.67967849047,
     "Latency": {
-      "P50MS": 11.127739,
-      "P95MS": 11.951222,
-      "P99MS": 12.538225
+      "P50MS": 1.314977,
+      "P95MS": 2.971227,
+      "P99MS": 12.323162
     },
-    "PublishedSeconds": 0.825535818,
-    "ReplicatedSeconds": 0.897355957
+    "PublishedSeconds": 0.169307752,
+    "ReplicatedSeconds": 0.170848819
   },
   {
     "Row": 6,
@@ -230,15 +230,15 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 33.740184758,
-    "RequestsPerSecond": 15.174783531041625,
+    "Seconds": 3.271620856,
+    "RequestsPerSecond": 156.497351782379,
     "Latency": {
-      "P50MS": 528.546306,
-      "P95MS": 533.035638,
-      "P99MS": 534.470697
+      "P50MS": 51.09726,
+      "P95MS": 53.0411,
+      "P99MS": 54.069326
     },
-    "PublishedSeconds": 33.741530502,
-    "ReplicatedSeconds": 33.742252374
+    "PublishedSeconds": 3.272241776,
+    "ReplicatedSeconds": 3.275726445
   },
   {
     "Row": 6,
@@ -246,15 +246,15 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 33.842422004,
-    "RequestsPerSecond": 15.128940828746957,
+    "Seconds": 3.273987552,
+    "RequestsPerSecond": 156.3842231737355,
     "Latency": {
-      "P50MS": 528.560185,
-      "P95MS": 532.27656,
-      "P99MS": 542.161266
+      "P50MS": 51.149777,
+      "P95MS": 53.965502,
+      "P99MS": 56.198276
     },
-    "PublishedSeconds": 33.8438787,
-    "ReplicatedSeconds": 33.844650353
+    "PublishedSeconds": 3.274733967,
+    "ReplicatedSeconds": 3.275126266
   },
   {
     "Row": 6,
@@ -262,15 +262,15 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 33.516272496,
-    "RequestsPerSecond": 15.276161752805438,
+    "Seconds": 3.273123924,
+    "RequestsPerSecond": 156.4254858319871,
     "Latency": {
-      "P50MS": 519.80544,
-      "P95MS": 530.374949,
-      "P99MS": 542.852934
+      "P50MS": 51.04205,
+      "P95MS": 52.957054,
+      "P99MS": 56.304325
     },
-    "PublishedSeconds": 33.516704836,
-    "ReplicatedSeconds": 33.51696203
+    "PublishedSeconds": 3.273675966,
+    "ReplicatedSeconds": 3.274219581
   },
   {
     "Row": 7,
@@ -278,15 +278,15 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 33.210718179,
-    "RequestsPerSecond": 15.416709667054143,
+    "Seconds": 3.280000699,
+    "RequestsPerSecond": 156.0975277097037,
     "Latency": {
-      "P50MS": 518.927434,
-      "P95MS": 520.424707,
-      "P99MS": 523.768155
+      "P50MS": 51.222268,
+      "P95MS": 53.370267,
+      "P99MS": 54.460217
     },
-    "PublishedSeconds": 33.211364662,
-    "ReplicatedSeconds": 33.211722924
+    "PublishedSeconds": 3.28049333,
+    "ReplicatedSeconds": 3.280736545
   },
   {
     "Row": 7,
@@ -294,15 +294,15 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 33.213676547,
-    "RequestsPerSecond": 15.415336488734669,
+    "Seconds": 3.276963713,
+    "RequestsPerSecond": 156.2421939458321,
     "Latency": {
-      "P50MS": 518.970902,
-      "P95MS": 520.381618,
-      "P99MS": 521.272421
+      "P50MS": 50.93507,
+      "P95MS": 53.380192,
+      "P99MS": 54.472436
     },
-    "PublishedSeconds": 33.214306511,
-    "ReplicatedSeconds": 33.214643179
+    "PublishedSeconds": 3.277681823,
+    "ReplicatedSeconds": 3.278033249
   },
   {
     "Row": 7,
@@ -310,15 +310,15 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 33.259886883,
-    "RequestsPerSecond": 15.393918860911599,
+    "Seconds": 3.270982336,
+    "RequestsPerSecond": 156.52790122557238,
     "Latency": {
-      "P50MS": 519.15042,
-      "P95MS": 526.593185,
-      "P99MS": 531.91275
+      "P50MS": 51.103952,
+      "P95MS": 53.088732,
+      "P99MS": 54.524908
     },
-    "PublishedSeconds": 33.260984521,
-    "ReplicatedSeconds": 33.261642558
+    "PublishedSeconds": 3.2715128350000002,
+    "ReplicatedSeconds": 3.271771245
   },
   {
     "Row": 8,
@@ -326,17 +326,17 @@
     "Repetition": 0,
     "Requests": 64,
     "Callers": 1,
-    "Seconds": 25.809588396,
-    "RequestsPerSecond": 2.4796985917806733,
+    "Seconds": 4.546315877,
+    "RequestsPerSecond": 14.077332444887663,
     "Latency": {
-      "P50MS": 400.046915,
-      "P95MS": 419.654663,
-      "P99MS": 499.761309
+      "P50MS": 61.173975,
+      "P95MS": 94.662913,
+      "P99MS": 98.485041
     },
     "Extra": {
-      "DecisionP50MS": 166.081008,
-      "DecisionP95MS": 241.590992,
-      "DecisionP99MS": 259.644851
+      "DecisionP50MS": 48.981135,
+      "DecisionP95MS": 82.738539,
+      "DecisionP99MS": 87.449888
     }
   },
   {
@@ -345,17 +345,17 @@
     "Repetition": 1,
     "Requests": 64,
     "Callers": 1,
-    "Seconds": 25.900553436,
-    "RequestsPerSecond": 2.4709896704772483,
+    "Seconds": 3.194307443,
+    "RequestsPerSecond": 20.03564188545767,
     "Latency": {
-      "P50MS": 400.64824,
-      "P95MS": 416.86503,
-      "P99MS": 501.481119
+      "P50MS": 47.254202,
+      "P95MS": 80.75552,
+      "P99MS": 95.741918
     },
     "Extra": {
-      "DecisionP50MS": 173.992786,
-      "DecisionP95MS": 241.251527,
-      "DecisionP99MS": 246.906767
+      "DecisionP50MS": 34.718711,
+      "DecisionP95MS": 67.004615,
+      "DecisionP99MS": 87.756713
     }
   },
   {
@@ -364,17 +364,17 @@
     "Repetition": 2,
     "Requests": 64,
     "Callers": 1,
-    "Seconds": 26.616259681,
-    "RequestsPerSecond": 2.4045452203671713,
+    "Seconds": 5.562250921,
+    "RequestsPerSecond": 11.506133202004822,
     "Latency": {
-      "P50MS": 400.416208,
-      "P95MS": 505.569736,
-      "P99MS": 515.559697
+      "P50MS": 92.791188,
+      "P95MS": 102.444666,
+      "P99MS": 111.203595
     },
     "Extra": {
-      "DecisionP50MS": 252.940807,
-      "DecisionP95MS": 264.699893,
-      "DecisionP99MS": 275.013765
+      "DecisionP50MS": 78.188645,
+      "DecisionP95MS": 88.281356,
+      "DecisionP99MS": 91.974731
     }
   },
   {
@@ -383,17 +383,17 @@
     "Repetition": 0,
     "Requests": 64,
     "Callers": 4,
-    "Seconds": 1.727953309,
-    "RequestsPerSecond": 37.038037814249755,
+    "Seconds": 0.956517707,
+    "RequestsPerSecond": 66.90937295946995,
     "Latency": {
-      "P50MS": 103.772541,
-      "P95MS": 130.56382,
-      "P99MS": 130.838025
+      "P50MS": 58.656098,
+      "P95MS": 71.296638,
+      "P99MS": 80.39057
     },
-    "PublishedSeconds": 1.834728527,
-    "ReplicatedSeconds": 1.952785813,
+    "PublishedSeconds": 0.969297817,
+    "ReplicatedSeconds": 0.980960661,
     "Extra": {
-      "MiBPerSecond": 9.259509453562439
+      "MiBPerSecond": 16.727343239867487
     }
   },
   {
@@ -402,17 +402,17 @@
     "Repetition": 1,
     "Requests": 64,
     "Callers": 4,
-    "Seconds": 1.750942503,
-    "RequestsPerSecond": 36.55174278444025,
+    "Seconds": 0.983307663,
+    "RequestsPerSecond": 65.08644487193425,
     "Latency": {
-      "P50MS": 103.592537,
-      "P95MS": 141.893611,
-      "P99MS": 142.051474
+      "P50MS": 56.511355,
+      "P95MS": 83.520876,
+      "P99MS": 86.174521
     },
-    "PublishedSeconds": 1.861637305,
-    "ReplicatedSeconds": 1.876479238,
+    "PublishedSeconds": 1.012647345,
+    "ReplicatedSeconds": 1.020531471,
     "Extra": {
-      "MiBPerSecond": 9.137935696110063
+      "MiBPerSecond": 16.271611217983562
     }
   },
   {
@@ -421,17 +421,17 @@
     "Repetition": 2,
     "Requests": 64,
     "Callers": 4,
-    "Seconds": 1.8047360129999999,
-    "RequestsPerSecond": 35.46225017896842,
+    "Seconds": 0.956083052,
+    "RequestsPerSecond": 66.93979133519878,
     "Latency": {
-      "P50MS": 106.418572,
-      "P95MS": 165.951357,
-      "P99MS": 166.246809
+      "P50MS": 56.433185,
+      "P95MS": 74.083516,
+      "P99MS": 86.0422
     },
-    "PublishedSeconds": 1.918404415,
-    "ReplicatedSeconds": 1.9761802450000001,
+    "PublishedSeconds": 1.012518362,
+    "ReplicatedSeconds": 1.01864088,
     "Extra": {
-      "MiBPerSecond": 8.865562544742104
+      "MiBPerSecond": 16.734947833799694
     }
   },
   {
@@ -440,17 +440,17 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 2.05617096,
-    "RequestsPerSecond": 249.00653202494405,
+    "Seconds": 1.584308212,
+    "RequestsPerSecond": 323.169441477338,
     "Latency": {
-      "P50MS": 29.703534,
-      "P95MS": 52.685084,
-      "P99MS": 53.943946
+      "P50MS": 23.459195,
+      "P95MS": 35.097816,
+      "P99MS": 37.128014
     },
-    "PublishedSeconds": 2.1666646,
-    "ReplicatedSeconds": 2.288029319,
+    "PublishedSeconds": 1.63094171,
+    "ReplicatedSeconds": 1.6430267010000001,
     "Extra": {
-      "VectorsPerSecond": 3984.104512399105
+      "VectorsPerSecond": 5170.711063637408
     }
   },
   {
@@ -459,17 +459,17 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 1.928574823,
-    "RequestsPerSecond": 265.4810142152312,
+    "Seconds": 1.598363467,
+    "RequestsPerSecond": 320.32764172280724,
     "Latency": {
-      "P50MS": 29.337151,
-      "P95MS": 35.722735,
-      "P99MS": 41.420206
+      "P50MS": 23.470785,
+      "P95MS": 35.254357,
+      "P99MS": 35.66383
     },
-    "PublishedSeconds": 2.043483763,
-    "ReplicatedSeconds": 2.088677723,
+    "PublishedSeconds": 1.6345947939999999,
+    "ReplicatedSeconds": 1.641536625,
     "Extra": {
-      "VectorsPerSecond": 4247.696227443699
+      "VectorsPerSecond": 5125.242267564916
     }
   },
   {
@@ -478,17 +478,17 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 1.926055474,
-    "RequestsPerSecond": 265.82827281536544,
+    "Seconds": 1.562949067,
+    "RequestsPerSecond": 327.585850883009,
     "Latency": {
-      "P50MS": 29.355428,
-      "P95MS": 35.043814,
-      "P99MS": 46.377075
+      "P50MS": 22.985961,
+      "P95MS": 31.630404,
+      "P99MS": 37.207881
     },
-    "PublishedSeconds": 2.043108294,
-    "ReplicatedSeconds": 2.07602526,
+    "PublishedSeconds": 1.592701605,
+    "ReplicatedSeconds": 1.600351582,
     "Extra": {
-      "VectorsPerSecond": 4253.252365045847
+      "VectorsPerSecond": 5241.373614128144
     }
   },
   {
@@ -497,17 +497,17 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 2.897559362,
-    "RequestsPerSecond": 176.7004351022507,
+    "Seconds": 2.425501006,
+    "RequestsPerSecond": 211.09040925295744,
     "Latency": {
-      "P50MS": 43.000029,
-      "P95MS": 64.859116,
-      "P99MS": 68.453308
+      "P50MS": 37.345341,
+      "P95MS": 58.515677,
+      "P99MS": 67.853408
     },
-    "PublishedSeconds": 3.006743832,
-    "ReplicatedSeconds": 3.111295554,
+    "PublishedSeconds": 2.462977162,
+    "ReplicatedSeconds": 2.474373902,
     "Extra": {
-      "ElementsPerSecond": 2827.2069616360113
+      "ElementsPerSecond": 3377.446548047319
     }
   },
   {
@@ -516,17 +516,17 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 2.889722155,
-    "RequestsPerSecond": 177.17966383518973,
+    "Seconds": 2.478003544,
+    "RequestsPerSecond": 206.617945014529,
     "Latency": {
-      "P50MS": 42.54862,
-      "P95MS": 62.466656,
-      "P99MS": 72.285222
+      "P50MS": 37.134797,
+      "P95MS": 59.231742,
+      "P99MS": 73.522066
     },
-    "PublishedSeconds": 3.000227531,
-    "ReplicatedSeconds": 3.127183133,
+    "PublishedSeconds": 2.514565399,
+    "ReplicatedSeconds": 2.530544338,
     "Extra": {
-      "ElementsPerSecond": 2834.8746213630357
+      "ElementsPerSecond": 3305.887120232464
     }
   },
   {
@@ -535,17 +535,17 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 2.82489212,
-    "RequestsPerSecond": 181.2458593994025,
+    "Seconds": 2.60159775,
+    "RequestsPerSecond": 196.8021382244815,
     "Latency": {
-      "P50MS": 42.615318,
-      "P95MS": 52.739753,
-      "P99MS": 69.808969
+      "P50MS": 39.594336,
+      "P95MS": 68.493431,
+      "P99MS": 82.217884
     },
-    "PublishedSeconds": 2.9456414840000003,
-    "ReplicatedSeconds": 3.054327183,
+    "PublishedSeconds": 2.630788901,
+    "ReplicatedSeconds": 2.6453106760000002,
     "Extra": {
-      "ElementsPerSecond": 2899.93375039044
+      "ElementsPerSecond": 3148.834211591704
     }
   },
   {
@@ -554,18 +554,18 @@
     "Repetition": 0,
     "Requests": 2048,
     "Callers": 8,
-    "Seconds": 3.405793743,
-    "RequestsPerSecond": 601.3282525429785,
+    "Seconds": 0.545446606,
+    "RequestsPerSecond": 3754.7213191386145,
     "Latency": {
-      "P50MS": 13.138841,
-      "P95MS": 15.640226,
-      "P99MS": 16.830664
+      "P50MS": 1.592426,
+      "P95MS": 3.693928,
+      "P99MS": 13.512967
     },
-    "PublishedSeconds": 3.515726939,
-    "ReplicatedSeconds": 3.56003411,
+    "PublishedSeconds": 0.596811823,
+    "ReplicatedSeconds": 0.598047216,
     "Extra": {
-      "RecoverySeconds": 1.694877468,
-      "StandbyDownSeconds": 0.864220012
+      "RecoverySeconds": 0.294006239,
+      "StandbyDownSeconds": 0.132520406
     }
   },
   {
@@ -574,18 +574,18 @@
     "Repetition": 1,
     "Requests": 2048,
     "Callers": 8,
-    "Seconds": 3.391651377,
-    "RequestsPerSecond": 603.8356459299501,
+    "Seconds": 0.577145754,
+    "RequestsPerSecond": 3548.4970404893597,
     "Latency": {
-      "P50MS": 13.076902,
-      "P95MS": 15.398277,
-      "P99MS": 16.362296
+      "P50MS": 1.680749,
+      "P95MS": 4.234745,
+      "P99MS": 15.079295
     },
-    "PublishedSeconds": 3.5020252640000002,
-    "ReplicatedSeconds": 3.545373176,
+    "PublishedSeconds": 0.612826485,
+    "ReplicatedSeconds": 0.618245927,
     "Extra": {
-      "RecoverySeconds": 1.71006517,
-      "StandbyDownSeconds": 0.861495915
+      "RecoverySeconds": 0.293730643,
+      "StandbyDownSeconds": 0.152094339
     }
   },
   {
@@ -594,18 +594,18 @@
     "Repetition": 2,
     "Requests": 2048,
     "Callers": 8,
-    "Seconds": 3.395940037,
-    "RequestsPerSecond": 603.0730748147188,
+    "Seconds": 0.559884471,
+    "RequestsPerSecond": 3657.8974879265756,
     "Latency": {
-      "P50MS": 13.088443,
-      "P95MS": 15.461857,
-      "P99MS": 17.207257
+      "P50MS": 1.622706,
+      "P95MS": 4.449926,
+      "P99MS": 13.231558
     },
-    "PublishedSeconds": 3.506212712,
-    "ReplicatedSeconds": 3.5426838739999997,
+    "PublishedSeconds": 0.596484621,
+    "ReplicatedSeconds": 0.599583878,
     "Extra": {
-      "RecoverySeconds": 1.6945601080000001,
-      "StandbyDownSeconds": 0.838661628
+      "RecoverySeconds": 0.303443755,
+      "StandbyDownSeconds": 0.131580655
     }
   },
   {
@@ -614,18 +614,18 @@
     "Repetition": 0,
     "Requests": 2048,
     "Callers": 8,
-    "Seconds": 3.363423438,
-    "RequestsPerSecond": 608.9034098001669,
+    "Seconds": 0.531188936,
+    "RequestsPerSecond": 3855.501990350191,
     "Latency": {
-      "P50MS": 13.097226,
-      "P95MS": 15.043991,
-      "P99MS": 16.646925
+      "P50MS": 1.567059,
+      "P95MS": 3.738279,
+      "P99MS": 15.622521
     },
-    "PublishedSeconds": 3.472941341,
-    "ReplicatedSeconds": 3.535578433,
+    "PublishedSeconds": 0.554757653,
+    "ReplicatedSeconds": 0.558588356,
     "Extra": {
-      "BackupSeconds": 0.037204026,
-      "WritesDuringBackup": 24
+      "BackupSeconds": 0.022620773,
+      "WritesDuringBackup": 113
     }
   },
   {
@@ -634,18 +634,18 @@
     "Repetition": 1,
     "Requests": 2048,
     "Callers": 8,
-    "Seconds": 3.406688443,
-    "RequestsPerSecond": 601.1703254543844,
+    "Seconds": 0.586378357,
+    "RequestsPerSecond": 3492.625496066868,
     "Latency": {
-      "P50MS": 13.118339,
-      "P95MS": 15.419285,
-      "P99MS": 16.577995
+      "P50MS": 1.721527,
+      "P95MS": 4.987619,
+      "P99MS": 13.723071
     },
-    "PublishedSeconds": 3.513415996,
-    "ReplicatedSeconds": 3.530731357,
+    "PublishedSeconds": 0.603126662,
+    "ReplicatedSeconds": 0.60628604,
     "Extra": {
-      "BackupSeconds": 0.038974708,
-      "WritesDuringBackup": 24
+      "BackupSeconds": 0.024764385,
+      "WritesDuringBackup": 113
     }
   },
   {
@@ -654,18 +654,18 @@
     "Repetition": 2,
     "Requests": 2048,
     "Callers": 8,
-    "Seconds": 3.367700811,
-    "RequestsPerSecond": 608.1300314180432,
+    "Seconds": 0.511409892,
+    "RequestsPerSecond": 4004.6155384104304,
     "Latency": {
-      "P50MS": 13.054672,
-      "P95MS": 15.804961,
-      "P99MS": 16.280254
+      "P50MS": 1.507794,
+      "P95MS": 3.538693,
+      "P99MS": 14.148096
     },
-    "PublishedSeconds": 3.473787219,
-    "ReplicatedSeconds": 3.532692474,
+    "PublishedSeconds": 0.549444062,
+    "ReplicatedSeconds": 0.554210019,
     "Extra": {
-      "BackupSeconds": 0.032088488,
-      "WritesDuringBackup": 16
+      "BackupSeconds": 0.023895724,
+      "WritesDuringBackup": 99
     }
   },
   {
@@ -674,32 +674,32 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.712124917,
-    "RequestsPerSecond": 718.9749828680689,
+    "Seconds": 0.172340867,
+    "RequestsPerSecond": 2970.856587369959,
     "Latency": {
-      "P50MS": 11.117648,
-      "P95MS": 11.530475,
-      "P99MS": 12.026153
+      "P50MS": 1.870746,
+      "P95MS": 5.554196,
+      "P99MS": 19.309937
     },
-    "PublishedSeconds": 0.821302422,
-    "ReplicatedSeconds": 0.849063281,
+    "PublishedSeconds": 0.192025213,
+    "ReplicatedSeconds": 0.193768788,
     "Extra": {
-      "OwnerIdleP50MS": 0.053689,
-      "OwnerIdleP95MS": 0.074043,
-      "OwnerIdleP99MS": 0.091283,
+      "OwnerIdleP50MS": 0.051626,
+      "OwnerIdleP95MS": 0.072839,
+      "OwnerIdleP99MS": 0.083445,
       "OwnerIdleReads": 1000,
-      "OwnerLoadedP50MS": 0.050695,
-      "OwnerLoadedP95MS": 0.070839,
-      "OwnerLoadedP99MS": 0.088974,
-      "OwnerLoadedReads": 28106,
-      "StandbyIdleP50MS": 0.094806,
-      "StandbyIdleP95MS": 1.230751,
-      "StandbyIdleP99MS": 1.429394,
+      "OwnerLoadedP50MS": 0.052079,
+      "OwnerLoadedP95MS": 0.096784,
+      "OwnerLoadedP99MS": 0.217414,
+      "OwnerLoadedReads": 5252,
+      "StandbyIdleP50MS": 0.094272,
+      "StandbyIdleP95MS": 0.128592,
+      "StandbyIdleP99MS": 0.144883,
       "StandbyIdleReads": 1000,
-      "StandbyLoadedP50MS": 0.09479,
-      "StandbyLoadedP95MS": 1.194094,
-      "StandbyLoadedP99MS": 1.272983,
-      "StandbyLoadedReads": 7893
+      "StandbyLoadedP50MS": 0.10182,
+      "StandbyLoadedP95MS": 0.164932,
+      "StandbyLoadedP99MS": 1.186708,
+      "StandbyLoadedReads": 2542
     }
   },
   {
@@ -708,32 +708,32 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.713149031,
-    "RequestsPerSecond": 717.9425025398373,
+    "Seconds": 0.171475767,
+    "RequestsPerSecond": 2985.8446412430976,
     "Latency": {
-      "P50MS": 11.112816,
-      "P95MS": 11.423464,
-      "P99MS": 12.384134
+      "P50MS": 1.954497,
+      "P95MS": 7.720568,
+      "P99MS": 18.451005
     },
-    "PublishedSeconds": 0.820312017,
-    "ReplicatedSeconds": 0.852038156,
+    "PublishedSeconds": 0.186535949,
+    "ReplicatedSeconds": 0.190581665,
     "Extra": {
-      "OwnerIdleP50MS": 0.04421,
-      "OwnerIdleP95MS": 0.062751,
-      "OwnerIdleP99MS": 0.077391,
+      "OwnerIdleP50MS": 0.035166,
+      "OwnerIdleP95MS": 0.069722,
+      "OwnerIdleP99MS": 0.076756,
       "OwnerIdleReads": 1000,
-      "OwnerLoadedP50MS": 0.047278,
-      "OwnerLoadedP95MS": 0.067755,
-      "OwnerLoadedP99MS": 0.079091,
-      "OwnerLoadedReads": 30690,
-      "StandbyIdleP50MS": 0.088529,
-      "StandbyIdleP95MS": 1.220726,
-      "StandbyIdleP99MS": 1.539941,
+      "OwnerLoadedP50MS": 0.053172,
+      "OwnerLoadedP95MS": 0.092655,
+      "OwnerLoadedP99MS": 0.229396,
+      "OwnerLoadedReads": 5205,
+      "StandbyIdleP50MS": 0.084971,
+      "StandbyIdleP95MS": 0.124581,
+      "StandbyIdleP99MS": 0.143194,
       "StandbyIdleReads": 1000,
-      "StandbyLoadedP50MS": 0.088135,
-      "StandbyLoadedP95MS": 1.163378,
-      "StandbyLoadedP99MS": 1.259192,
-      "StandbyLoadedReads": 8620
+      "StandbyLoadedP50MS": 0.097197,
+      "StandbyLoadedP95MS": 0.166823,
+      "StandbyLoadedP99MS": 1.416404,
+      "StandbyLoadedReads": 2481
     }
   },
   {
@@ -742,32 +742,32 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.712883834,
-    "RequestsPerSecond": 718.2095813944352,
+    "Seconds": 0.163645358,
+    "RequestsPerSecond": 3128.7169172253575,
     "Latency": {
-      "P50MS": 11.14428,
-      "P95MS": 11.46297,
-      "P99MS": 12.150224
+      "P50MS": 1.781857,
+      "P95MS": 5.143324,
+      "P99MS": 19.710336
     },
-    "PublishedSeconds": 0.820791504,
-    "ReplicatedSeconds": 0.865343657,
+    "PublishedSeconds": 0.194155304,
+    "ReplicatedSeconds": 0.1958484,
     "Extra": {
-      "OwnerIdleP50MS": 0.053094,
-      "OwnerIdleP95MS": 0.063381,
-      "OwnerIdleP99MS": 0.070663,
+      "OwnerIdleP50MS": 0.051355,
+      "OwnerIdleP95MS": 0.071227,
+      "OwnerIdleP99MS": 0.085751,
       "OwnerIdleReads": 1000,
-      "OwnerLoadedP50MS": 0.047886,
-      "OwnerLoadedP95MS": 0.066916,
-      "OwnerLoadedP99MS": 0.080092,
-      "OwnerLoadedReads": 30296,
-      "StandbyIdleP50MS": 0.061219,
-      "StandbyIdleP95MS": 1.141823,
-      "StandbyIdleP99MS": 1.438511,
+      "OwnerLoadedP50MS": 0.053078,
+      "OwnerLoadedP95MS": 0.10089,
+      "OwnerLoadedP99MS": 0.364101,
+      "OwnerLoadedReads": 4569,
+      "StandbyIdleP50MS": 0.097018,
+      "StandbyIdleP95MS": 0.123816,
+      "StandbyIdleP99MS": 0.144144,
       "StandbyIdleReads": 1000,
-      "StandbyLoadedP50MS": 0.087585,
-      "StandbyLoadedP95MS": 1.165065,
-      "StandbyLoadedP99MS": 1.260679,
-      "StandbyLoadedReads": 8726
+      "StandbyLoadedP50MS": 0.098207,
+      "StandbyLoadedP95MS": 0.162011,
+      "StandbyLoadedP99MS": 1.098215,
+      "StandbyLoadedReads": 2592
     }
   },
   {
@@ -776,12 +776,12 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.994061946,
-    "RequestsPerSecond": 515.0584448587272,
+    "Seconds": 0.187823371,
+    "RequestsPerSecond": 2725.9653432585874,
     "Latency": {
-      "P50MS": 15.435118,
-      "P95MS": 18.859338,
-      "P99MS": 20.164754
+      "P50MS": 2.728821,
+      "P95MS": 4.845654,
+      "P99MS": 6.206967
     }
   },
   {
@@ -790,12 +790,12 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 1.041411729,
-    "RequestsPerSecond": 491.64032413159043,
+    "Seconds": 0.210334063,
+    "RequestsPerSecond": 2434.2229342091873,
     "Latency": {
-      "P50MS": 15.781211,
-      "P95MS": 19.356512,
-      "P99MS": 19.978262
+      "P50MS": 2.891534,
+      "P95MS": 5.835964,
+      "P99MS": 8.666298
     }
   },
   {
@@ -804,12 +804,12 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 1.022962836,
-    "RequestsPerSecond": 500.50694119253416,
+    "Seconds": 0.197629143,
+    "RequestsPerSecond": 2590.7110268651013,
     "Latency": {
-      "P50MS": 15.744267,
-      "P95MS": 20.050622,
-      "P99MS": 20.958494
+      "P50MS": 2.834413,
+      "P95MS": 5.085312,
+      "P99MS": 6.666218
     }
   },
   {
@@ -818,12 +818,12 @@
     "Repetition": 0,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.837703164,
-    "RequestsPerSecond": 611.1950175229373,
+    "Seconds": 0.103480376,
+    "RequestsPerSecond": 4947.798025009109,
     "Latency": {
-      "P50MS": 12.914449,
-      "P95MS": 14.312411,
-      "P99MS": 15.774794
+      "P50MS": 1.374329,
+      "P95MS": 3.297726,
+      "P99MS": 4.909697
     }
   },
   {
@@ -832,12 +832,12 @@
     "Repetition": 1,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.83728119,
-    "RequestsPerSecond": 611.5030483367242,
+    "Seconds": 0.094535753,
+    "RequestsPerSecond": 5415.940358564659,
     "Latency": {
-      "P50MS": 12.996559,
-      "P95MS": 14.204391,
-      "P99MS": 14.784807
+      "P50MS": 1.28678,
+      "P95MS": 2.728809,
+      "P99MS": 5.227909
     }
   },
   {
@@ -846,12 +846,12 @@
     "Repetition": 2,
     "Requests": 512,
     "Callers": 8,
-    "Seconds": 0.842957016,
-    "RequestsPerSecond": 607.3856558304036,
+    "Seconds": 0.093764017,
+    "RequestsPerSecond": 5460.516905968309,
     "Latency": {
-      "P50MS": 12.993545,
-      "P95MS": 14.290719,
-      "P99MS": 14.593883
+      "P50MS": 1.229999,
+      "P95MS": 2.840658,
+      "P99MS": 4.935161
     }
   }
 ]

@@ -421,7 +421,8 @@ func TestChangeSchema(t *testing.T) {
 	checkNative(t, w.Close())
 
 	// The namespace reopens at the version it holds, whatever tables the
-	// configuration declares; its stores must still match.
+	// configuration declares; the stores it was created with must lead its
+	// stores.
 	w, err = OpenWriter(path, "project:alpha", cfg, DefaultWriterOptions())
 	checkNative(t, err)
 	if w.schema.Version != 4 || len(w.schema.Tables) != 1 {
@@ -433,7 +434,7 @@ func TestChangeSchema(t *testing.T) {
 	}
 	checkNative(t, w.Close())
 	other := schemaConfig()
-	other.Namespaces[0].Stores = other.Namespaces[0].Stores[:1]
+	other.Namespaces[0].Stores = other.Namespaces[0].Stores[1:]
 	if _, err = OpenWriter(path, "project:alpha", other, DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
 		t.Fatalf("diverging stores: %v", err)
 	}

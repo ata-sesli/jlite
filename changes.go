@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -164,45 +165,65 @@ func (r *Runtime) runChanges() {
 		<-r.stop
 		cancel()
 	}()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
 	for {
-		select {
-		case <-r.stop:
-			return
-		case <-ticker.C:
-		}
 		r.mu.RLock()
 		nodes := make(map[string]*Node, len(r.nodes))
 		for name, n := range r.nodes {
 			nodes[name] = n
 		}
 		r.mu.RUnlock()
+		// A pass wakes on a commit to any owner that tracks tables. Each
+		// signal is captured before its owner publishes, so a commit in
+		// between wakes the next pass. The timer retries failures and covers
+		// changes that commit nothing, such as a new owner or stream.
+		cases := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(r.stop)}}
+		delay := time.Second
 		for name, n := range nodes {
-			r.publishNode(ctx, name, n)
+			if n.writer == nil {
+				continue
+			}
+			changed := n.writer.changes()
+			watch, wait := r.publishNode(ctx, name, n)
+			delay = min(delay, wait)
+			if watch {
+				cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(changed)})
+			}
+		}
+		timer := time.NewTimer(delay)
+		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)})
+		chosen, _, _ := reflect.Select(cases)
+		timer.Stop()
+		if chosen == 0 {
+			return
 		}
 	}
 }
 
-func (r *Runtime) publishNode(ctx context.Context, name string, n *Node) {
+// publishNode publishes a namespace's tracked tables. It reports whether
+// the namespace tracks tables, so its commits wake the publisher, and when
+// to publish again without a commit: at once while pages remain, soon after
+// a failure, otherwise after the fallback interval.
+func (r *Runtime) publishNode(ctx context.Context, name string, n *Node) (watch bool, wait time.Duration) {
+	const retry = 100 * time.Millisecond
 	if n.writer == nil || n.link == nil || n.revoked() {
-		return
+		return false, time.Second
 	}
 	a, err := r.cfg.normalized().assignment(name)
 	if err != nil {
-		return
+		return false, time.Second
 	}
 	// A schema change can drop, rename or untrack tables: reconcile again.
 	if revision := n.writer.trackingRevision.Load(); !n.tracked || n.trackedRevision != revision {
 		if err = n.writer.reconcileTracking(a); err != nil {
 			n.noteTracking(TrackingProgress{LastError: "reconcile: " + err.Error()})
-			return
+			return true, retry
 		}
 		n.tracked, n.trackedRevision = true, revision
 	}
 	if len(a.Tracking) == 0 {
-		return
+		return false, time.Second
 	}
+	wait = time.Second
 	progress := make([]TrackingProgress, 0, len(a.Tracking))
 	js, s, streamErr := r.changes(ctx)
 	schema := n.writer.liveSchema()
@@ -212,16 +233,24 @@ func (r *Runtime) publishNode(ctx context.Context, name string, n *Node) {
 		if _, ok := schema.table(spec.Table); spec.Table != "" && !ok {
 			err = fmt.Errorf("table %q is not in the namespace's schema", spec.Table)
 		}
+		more := false
 		if err == nil {
-			p, err = r.publishTable(ctx, js, s, n, a, spec.Table)
+			p, more, err = r.publishTable(ctx, js, s, n, a, spec.Table)
 		}
 		p.Table = spec.Table
 		if err != nil && !errors.Is(err, errTrackingPaused) {
 			p.LastError = err.Error()
 		}
+		switch {
+		case err != nil:
+			wait = min(wait, retry)
+		case more:
+			wait = 0
+		}
 		progress = append(progress, p)
 	}
 	n.noteTracking(progress...)
+	return true, wait
 }
 
 // noteTracking replaces the node's reported tracking progress.
@@ -255,22 +284,23 @@ func decodeBatch(data []byte, namespace, table string) (ChangeBatch, error) {
 	return b, nil
 }
 
-// publishTable publishes pages until the table reaches its head, bounded per call.
-func (r *Runtime) publishTable(ctx context.Context, js jetstream.JetStream, s jetstream.Stream, n *Node, a Assignment, table string) (TrackingProgress, error) {
-	var p TrackingProgress
+// publishTable publishes pages until the table reaches its head, bounded per
+// call. More reports pages left or a published batch whose native history
+// the next pass releases.
+func (r *Runtime) publishTable(ctx context.Context, js jetstream.JetStream, s jetstream.Stream, n *Node, a Assignment, table string) (p TrackingProgress, more bool, err error) {
 	native := nativeTable(table)
 	for range 16 {
 		last, err := lastBatch(ctx, s, a.Namespace, table)
 		if err != nil {
-			return p, err
+			return p, false, err
 		}
 		status, err := n.writer.trackingStatus(native)
 		if err != nil {
-			return p, err
+			return p, false, err
 		}
 		p = progressOf(status, last)
 		if changesPaused.Load() {
-			return p, nil
+			return p, false, errTrackingPaused
 		}
 		consumer, registered := nativeConsumer(status)
 		// A consumer ahead of the last batch was registered by a reset that
@@ -282,7 +312,7 @@ func (r *Runtime) publishTable(ctx context.Context, js jetstream.JetStream, s je
 			if err = n.writer.trackingWrite(func(db *zova.DB) error {
 				return db.AcknowledgeTracking(native, trackingConsumer, last.Revision)
 			}); err != nil && !errors.Is(err, errTrackingPaused) {
-				return p, err
+				return p, false, err
 			}
 		}
 		var next ChangeBatch
@@ -294,32 +324,32 @@ func (r *Runtime) publishTable(ctx context.Context, js jetstream.JetStream, s je
 				reset = true
 			case zova.StatusOK:
 				if err != nil {
-					return p, err
+					return p, false, err
 				}
 			default:
-				return p, err
+				return p, false, err
 			}
 		}
 		if reset {
 			// Expired, reset or never published: register at the head and
 			// tell subscribers to read the table again.
 			if next, token, err = n.writer.registerChanges(native, status.Incarnation); err != nil {
-				return p, err
+				return p, false, err
 			}
 			next.Reset = true
 		} else if len(next.Entries) == 0 {
-			return p, nil
+			return p, false, nil
 		}
 		next.Namespace, next.Table, next.OwnershipEpoch, next.Previous, next.CommitToken = a.Namespace, table, n.epoch, last.Sequence, token
 		if err = r.publishBatch(ctx, js, n, next); err != nil {
-			return p, err
+			return p, false, err
 		}
 		p.Published = next.Revision
 		if next.Revision >= next.Head {
-			return p, nil
+			return p, true, nil
 		}
 	}
-	return p, nil
+	return p, true, nil
 }
 
 func nativeConsumer(s zova.TrackingStatus) (zova.TrackingConsumerStatus, bool) {

@@ -165,7 +165,7 @@ func TestTransferFrames(t *testing.T) {
 func transferStream(t *testing.T, js jetstream.JetStream, id transferID) jetstream.Stream {
 	t.Helper()
 	stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: id.streamName(), Subjects: []string{id.subject()},
-		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, MaxBytes: 8 << 20, MaxMsgSize: transferChunk + 4096})
+		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, MaxBytes: 8 << 20, MaxMsgSize: transferChunk + 4096, RePublish: republish(id.subject())})
 	if err != nil {
 		t.Fatal(err)
 	}

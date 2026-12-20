@@ -20,7 +20,7 @@ separate. There is no automatic migration.
 ## Build and test
 
 The Linux build pins Go **1.27.1** and Zig **0.17.0**. The Go v2 bindings
-and C ABI come from the same [Zova commit](https://github.com/ata-sesli/zova/commit/66438e571bf95ad740e30804c666d2dafcae95eb)
+and C ABI come from the same [Zova commit](https://github.com/ata-sesli/zova/commit/3b3074525f5fe382ad4f1e6d7671f8777cb001f9)
 (**2.0.0-alpha.1**, format 16). The NATS Go client is **1.54.0** and the
 test server is **2.15.0**.
 
@@ -123,9 +123,13 @@ namespaces. Include the data and socket paths as in the example above.
     {"namespace": "project:alpha", "owner": "a"},
     {"namespace": "project:beta", "owner": "a", "policy": {"read": "owner"}}
   ],
-  "limits": {"max_request_bytes": 131072, "batch_wait": "10ms"}
+  "limits": {"max_request_bytes": 131072, "batch_wait": "1ms"}
 }
 ```
+
+`batch_wait` defaults to zero: the writer commits the writes already queued
+at once. A positive wait collects more writes into each batch before
+committing.
 
 Use `ctl namespaces` to inspect the assignments and `ctl --namespace project:alpha`
 before a namespace-specific command. The current policy defaults are
@@ -142,12 +146,14 @@ After correcting a failed open, retry it with
 
 ### Bound stores and relational tables
 
-A namespace can declare bound stores and relational tables. Stores are fixed
-when the namespace is created. The declared tables are the namespace's first
-schema (version 0); `Runtime.ChangeSchema` changes them later (see Online
-maintenance). At version 0, reopening with different tables fails with
-`ErrIdentityMismatch`; after a change, the namespace's own schema applies
-whatever tables the declaration lists. Different stores always fail.
+A namespace can declare bound stores and relational tables. The declared
+stores and tables are the namespace's first schema (version 0);
+`Runtime.AddStores` adds stores and `Runtime.ChangeSchema` changes tables
+later (see Online maintenance). At version 0, reopening with different tables
+fails with `ErrIdentityMismatch`; after a change, the namespace's own schema
+applies whatever tables the declaration lists. The declared stores must be the
+stores the namespace was created with, or opening fails. Stores are never
+removed.
 
 ```json
 {"namespace": "project:alpha", "owner": "a",
@@ -253,7 +259,8 @@ node it came `From`. `EdgeType` restricts either to one edge type.
 `ctl write FILE` sends a `WriteRequest`, `ctl read FILE` a `ReadRequest`, and
 `ctl search LIMIT FILE` a federated vector search: a JSON array of
 `ReadRequest`s, one per namespace. `ctl schema` prints the namespace's current
-schema and `ctl change-schema FILE` applies a table list (see Online
+schema, `ctl change-schema FILE` applies a table list and `ctl add-stores
+FILE` adds stores from a JSON array of `{"role", "name"}` (see Online
 maintenance). `-` reads the file from stdin. A write or read without a
 namespace uses `--namespace`, or the node's only namespace. Write requests and
 table lists use the snake_case fields shown above; read requests use the Go
@@ -342,7 +349,8 @@ and reopens just the affected namespace during a change. Requests can fail
 briefly. Use the original request identity when retrying a write.
 
 A successful change records desired membership. Nodes reconcile at startup
-and poll every second. Check `AssignmentRevision`, `Ready`, `PlacementError`
+and whenever the control stream stores a placement record, with a one-second
+fallback. Check `AssignmentRevision`, `Ready`, `PlacementError`
 and the owner's `Standbys` reports for local progress. Use a token wait to
 verify catch-up. Only reports for the current revision count. Removal must
 preserve the configured acknowledgement count. Removed nodes stop serving
@@ -572,20 +580,28 @@ JLite does not install ACLs.
 - Each node needs stream info, message get and subscription access to its own
   `_JLITE_REPLY.<node>.>` inbox.
 - Only the owner creates the three streams, updates the bootstrap manifest,
-  purges covered bootstrap and envelope prefixes, and publishes to
+  purges covered bootstrap and envelope prefixes, deletes an envelope stream
+  holding a message it did not publish, and publishes to
   `jlite.v3.bootstrap.<namespace>.<history>` and
   `jlite.v3.replication.<namespace>.<history>`.
 - A standby publishes only to `jlite.v3.ack.<namespace>.<history>.<node>` with
   its own node ID. An account with just the old read permissions cannot report
   progress. Never grant a standby another node's acknowledgement subject.
+- The replication streams republish the headers of each stored message under
+  `_JLITE_NOTIFY.`, so nodes wake on new data instead of polling. The owner
+  subscribes to `_JLITE_NOTIFY.jlite.v3.ack.<namespace>.<history>.*` and a
+  standby to `_JLITE_NOTIFY.jlite.v3.replication.<namespace>.<history>`.
 
 Every node with a broker connection subscribes to its own
 `jlite.v3.rpc.<node>` and needs to answer requests on it (NATS
 `allow_responses`). Grant publish on `jlite.v3.rpc.*` only to cluster nodes:
 a forwarded request has the same authority as a client request on the owner.
 
-Managed nodes also need info and message get for `JLITEV3_CONTROL` and
-publish access to their own `jlite.v3.control.node.<node>`. Only the fixed
+Managed nodes also need info and message get for `JLITEV3_CONTROL`,
+publish access to their own `jlite.v3.control.node.<node>`, and subscribe
+access to `_JLITE_NOTIFY.jlite.v3.control.assignment.*`. The control stream
+republishes the headers of each placement record there, and nodes reconcile
+placements when one arrives instead of polling. Only the fixed
 owner of a namespace and the nodes trusted to revoke it may publish
 `jlite.v3.control.assignment.<namespace>` and
 `jlite.v3.control.authority.<namespace>`. The stream orders records on these
@@ -625,16 +641,17 @@ Zova and resumes from the cut. Its old reader remains available during staging.
 Transport failures retry automatically, including a standby starting before the
 owner. A lost envelope stream can be rebuilt from a fresh export. An unexpected
 replacement, a different database or an invalid native history blocks replication.
-So does a foreign or out-of-turn message in the envelope stream: it is never
-applied, but the owner and standby stop at it until the operator deletes the
-envelope stream, which the owner rebuilds from a fresh export. If the broker
-loses its data, a static owner rebuilds every stream; a managed cluster loses
-its control stream too and refuses writes until it is restored. On a full
-disk the owner's writer fails stop: free space, then close and reopen it. The
-refresh export needs room for a full copy of the namespace.
 Investigate the original owner and controller before recovery. JLite never
 remints the history, and promotes a standby on its own only with automatic
 failover enabled.
+
+A foreign or out-of-turn message in the envelope stream is never applied. The
+owner deletes a stream holding one and rebuilds it from a fresh export, which
+standbys install. If the broker loses its data, a static owner rebuilds every
+stream; a managed cluster loses its control stream too and refuses writes
+until it is restored. On a full disk the owner's writer fails stop: free
+space, then close and reopen it. The refresh export needs room for a full copy
+of the namespace.
 
 Check `LastError` for replication problems. `Ready` refers to local availability.
 Compare `BootstrapCut`, `Published`, `Received` and `Applied` only within the same
@@ -690,8 +707,9 @@ schema, request results and sequence, and takes its new name and a new
 database identity. A request's identity includes its namespace, so
 retrying a request from before the backup under the new name fails with
 `ErrRequestConflict` instead of writing again. Replication then starts as for
-any new namespace, and standbys bootstrap from the owner. The backup's stores must be the
-namespace's stores. The tables follow the same rule as reopening: at schema
+any new namespace, and standbys bootstrap from the owner. The namespace must
+declare the stores the backup's namespace was created with; stores added
+later come with the backup. The tables follow the same rule as reopening: at schema
 version 0 they must match the backup's. A mismatch leaves the namespace
 offline; an interrupted restore starts over on the next open. Once the
 namespace exists, `restore` is ignored. Like `tracking`, it is read only from
@@ -721,8 +739,7 @@ with `ErrSchemaConflict`, and nothing changes, when:
 - rows do not fit, for example a `null` in a new `not_null` column, a
   duplicate key, or a new key column on a table that has rows;
 - a rename is ambiguous, or names a table or column that does not exist;
-- an index build on a table to be dropped or reshaped is unfinished;
-- the stores change.
+- an index build on a table to be dropped or reshaped is unfinished.
 
 The DDL and the next schema version commit in one transaction on main and
 reach standbys through replication. The owner, standbys, table reads, change
@@ -740,6 +757,17 @@ schema on the owner or a standby, and `NodeStatus.SchemaVersion` its
 version. `ctl change-schema FILE` takes the table list as JSON. The
 configuration keeps the tables the namespace was created with. A
 transaction whose rows do not fit a participant's schema aborts.
+
+`Runtime.AddStores(ctx, namespace, stores)` (CLI `add-stores FILE`) binds
+stores to a namespace on its owner. Each new store gets a file beside main,
+and its request ledger commits with the next schema version in one
+transaction on main. Stores the namespace already has are skipped, so a
+retry changes nothing; at most 30 stores fit. The call returns like a schema
+change. On a replicated namespace the stores join the history at the owner's
+next cut, and standbys add them as they apply it, without a new bootstrap. A
+bind waits for a bootstrap export the owner is writing. The configuration
+keeps the stores the namespace was created with. Zova cannot unbind a store
+while replication is enabled, so stores are never removed.
 
 ## Phase 7 transaction qualification
 
@@ -779,7 +807,10 @@ participants, placement revisions and coordinator authority before prepare.
 Takeover requires the expected revision. Only the recorded decision authorizes
 resolution. If either stream disappears or changes identity, prepared work stays
 held. Controller Zova persists the stream binding, namespace holds, recovery
-cursor and retry keys. Each retry reads the authoritative record again.
+cursor and retry keys. Each retry reads the authoritative record again. The
+stream republishes the headers of each stored record to
+`_JLITE_NOTIFY.jlite.v3.decision.<xid>`; coordinators and participants
+subscribe to it and step on each record instead of polling.
 
 A hold blocks ordinary writes, membership changes and public owner retirement.
 Prepare and resolution require the namespace acknowledgement

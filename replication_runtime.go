@@ -2,11 +2,14 @@ package jlite
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
@@ -36,6 +39,9 @@ type localBinding struct {
 }
 
 type replicationLink struct {
+	// exports is held while a bootstrap export copies the set's members;
+	// a store bind waits for it.
+	exports          sync.Mutex
 	previousBinding  string
 	revision         uint64
 	policy           NamespacePolicy
@@ -59,11 +65,19 @@ type replicationLink struct {
 	cursor, number          uint64
 	producer                *nativeProducer
 	standby                 *zova.Standby
-	reader                  *zova.DB
-	nc                      *nats.Conn
-	js                      jetstream.JetStream
-	cancel                  context.CancelFunc
-	done, changed           chan struct{}
+	// readers serves standby reads. Reads share readMu; applying,
+	// installing a generation and closing hold it alone.
+	readers       *zova.Pool
+	readMu        sync.RWMutex
+	nc            *nats.Conn
+	js            jetstream.JetStream
+	cancel        context.CancelFunc
+	done, changed chan struct{}
+	// sub delivers stream notifications: acknowledgements to the owner and
+	// envelopes to a standby. Each one signals notify.
+	sub     *nats.Subscription
+	notify  chan struct{}
+	acksDue atomic.Bool
 	// auth is the owner's authority chain in managed mode. Nothing is
 	// published past its confirmed cut.
 	auth    *authority
@@ -77,11 +91,42 @@ func (l *replicationLink) close() (err error) {
 	if l.producer != nil {
 		err = l.producer.close()
 	}
-	if l.reader != nil {
-		err = errors.Join(err, l.reader.Close())
+	l.readMu.Lock()
+	if l.readers != nil {
+		err = errors.Join(err, l.readers.Close())
+		l.readers = nil
 	}
+	l.readMu.Unlock()
 	if l.standby != nil {
 		err = errors.Join(err, l.standby.Close())
+	}
+	return err
+}
+
+// listen subscribes to the notifications the loop waits on: acknowledgements
+// for the owner, envelopes of the current history for a standby. The flush
+// makes the subscription active before the pass that follows reads state.
+func (l *replicationLink) listen(ctx context.Context, owner bool) error {
+	subject := notifySubject(l.envelopes().subject())
+	if owner {
+		subject = notifySubject(l.base.ackSubject("*"))
+	}
+	if l.sub != nil && l.sub.Subject == subject && l.sub.IsValid() {
+		return nil
+	}
+	if l.sub != nil {
+		_ = l.sub.Unsubscribe()
+	}
+	var err error
+	l.sub, err = l.nc.Subscribe(subject, func(*nats.Msg) {
+		l.acksDue.Store(true)
+		select {
+		case l.notify <- struct{}{}:
+		default:
+		}
+	})
+	if err == nil {
+		err = l.nc.FlushWithContext(ctx)
 	}
 	return err
 }
@@ -186,7 +231,7 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller, metrics: r.metrics,
 		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true, grant: p.Grant},
-		done: make(chan struct{}), changed: make(chan struct{}),
+		done: make(chan struct{}), changed: make(chan struct{}), notify: make(chan struct{}, 1),
 	}
 	if r.options.RefreshBytes != 0 {
 		l.refreshBytes = min(l.refreshBytes, r.options.RefreshBytes)
@@ -263,7 +308,7 @@ func (l *replicationLink) envelopes() transferID {
 func (l *replicationLink) provision(ctx context.Context, id transferID, description string) (jetstream.Stream, error) {
 	stream, err := l.js.Stream(ctx, id.streamName())
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
-		stream, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: id.streamName(), Subjects: []string{id.subject()}, Description: description, Storage: jetstream.FileStorage, Replicas: id.streamReplicas(), MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096})
+		stream, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: id.streamName(), Subjects: []string{id.subject()}, Description: description, Storage: jetstream.FileStorage, Replicas: id.streamReplicas(), MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096, RePublish: republish(id.subject())})
 	}
 	if err != nil {
 		return nil, err
@@ -307,7 +352,9 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 				_ = os.RemoveAll(tmp)
 			}
 		}()
+		l.exports.Lock()
 		cut, err := w.db.ExportBootstrap(filepath.Join(tmp, "data"), "jlite-bootstrap")
+		l.exports.Unlock()
 		if err != nil {
 			return err
 		}
@@ -466,15 +513,29 @@ func (l *replicationLink) openStandby(ctx context.Context, path string, found bo
 	if p.Received.HistoryID != l.base.history || p.Received.K < l.number || p.Received.K > l.number+1 || l.number < l.base.number {
 		return ErrSequenceGap
 	}
-	l.reader, err = zova.OpenWithOptions(active, zova.OpenOptions{ReadOnly: true})
+	l.readers, err = zova.OpenPool(active, zova.PoolOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
-	return l.verifyReader(l.reader)
+	return l.verifyReaders(l.readers)
 }
 
-func (l *replicationLink) verifyReader(reader *zova.DB) error {
-	state, err := readWriterState(reader)
+// read runs fn on a standby reader.
+func (l *replicationLink) read(fn func(*zova.DB) error) error {
+	l.readMu.RLock()
+	defer l.readMu.RUnlock()
+	if l.readers == nil {
+		return ErrNodeClosed
+	}
+	return withReader(l.readers, fn)
+}
+
+func (l *replicationLink) verifyReaders(readers *zova.Pool) error {
+	var state WriterState
+	err := withReader(readers, func(db *zova.DB) (err error) {
+		state, err = readWriterState(db)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -576,11 +637,11 @@ func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
 	if pos.Applied != pos.Received || pos.Applied.HistoryID != b.History || pos.Applied.K != b.Cut {
 		return errors.Join(errBootstrapInvalid, ErrIdentityMismatch)
 	}
-	candidate.reader, err = zova.OpenWithOptions(staged, zova.OpenOptions{ReadOnly: true})
+	candidate.readers, err = zova.OpenPool(staged, zova.PoolOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
-	if err = candidate.verifyReader(candidate.reader); err != nil {
+	if err = candidate.verifyReaders(candidate.readers); err != nil {
 		return errors.Join(errBootstrapInvalid, err)
 	}
 	if size, err = setBytes(staged); err != nil {
@@ -612,16 +673,18 @@ func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
 		b.Namespace, string(data), int64(b.Cursor), int64(b.Cut)); err != nil {
 		return err
 	}
-	oldReader, oldStandby, oldSet := l.reader, l.standby, l.set
+	l.readMu.Lock()
+	oldReaders, oldStandby, oldSet := l.readers, l.standby, l.set
 	l.binding, l.base, l.number, l.cursor, l.set = b, candidate.base, b.Cut, b.Cursor, filepath.Base(stage)
-	l.reader, l.standby = candidate.reader, candidate.standby
+	l.readers, l.standby = candidate.readers, candidate.standby
+	l.readMu.Unlock()
 	if n != nil {
 		n.status.Received, n.status.Applied, n.status.BootstrapCut = b.Cut, b.Cut, b.Cut
 		close(l.changed)
 		l.changed = make(chan struct{})
 	}
-	if oldReader != nil {
-		err = errors.Join(oldReader.Close(), oldStandby.Close())
+	if oldReaders != nil {
+		err = errors.Join(oldReaders.Close(), oldStandby.Close())
 	}
 	if err == nil && oldSet != "" {
 		err = os.RemoveAll(filepath.Join(dir, oldSet))
@@ -649,6 +712,9 @@ func (n *Node) replicate(ctx context.Context) {
 		}
 		if l.nc == nil || !l.nc.IsConnected() {
 			err = l.connect()
+		}
+		if err == nil {
+			err = l.listen(step, n.writer != nil)
 		}
 		if err == nil {
 			if n.writer != nil {
@@ -688,20 +754,39 @@ func (n *Node) replicate(ctx context.Context) {
 		if more && err == nil {
 			continue
 		}
-		delay := 100 * time.Millisecond
-		if err != nil {
-			delay = time.Second
-		}
+		// Commits and stream notifications drive the loop. Core delivery
+		// may drop a notification, and a new export has none, so it still
+		// checks once a second. Zova's producer cuts a commit into an
+		// envelope on its own thread without a notification: while a commit
+		// is unpublished, the owner checks again shortly.
+		delay := time.Second
 		if err != nil {
 			wake = nil
+		} else if n.writer != nil && n.unpublished() {
+			delay = 2 * time.Millisecond
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
+		case <-l.notify:
 		case <-time.After(delay):
 		}
 	}
+}
+
+// unpublished reports a commit whose envelope is not yet published. The
+// producer may not have cut it yet.
+func (n *Node) unpublished() bool {
+	w := n.writer
+	w.mu.Lock()
+	t, err := w.db.CommitToken()
+	w.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	committed, err := decodeToken(base64.RawURLEncoding.EncodeToString(t[:]))
+	return err == nil && committed.HistoryID == n.link.base.history && committed.K > n.link.number
 }
 
 func (n *Node) publishNext(ctx context.Context) (bool, error) {
@@ -808,7 +893,10 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if _, err = l.standby.Apply(0); err != nil {
+	l.readMu.Lock()
+	_, err = l.standby.Apply(0)
+	l.readMu.Unlock()
+	if err != nil {
 		return false, err
 	}
 	p, err := l.standby.Positions()

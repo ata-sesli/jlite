@@ -130,7 +130,9 @@ func TestRestoreDefaultStores(t *testing.T) {
 func TestRestoreRejectsMismatchedBackups(t *testing.T) {
 	backup, _, _ := backupSource(t)
 	for name, edit := range map[string]func(*Assignment){
-		"other stores": func(a *Assignment) { a.Stores = a.Stores[:1] },
+		// Stores added later come with the backup, so only the first ones
+		// must match.
+		"other stores": func(a *Assignment) { a.Stores = a.Stores[1:] },
 		"missing":      func(a *Assignment) { a.Restore = filepath.Join(filepath.Dir(a.Restore), "missing.zova") },
 		"relative":     func(a *Assignment) { a.Restore = "alpha.zova" },
 	} {
@@ -148,7 +150,7 @@ func TestRestoreRejectsMismatchedBackups(t *testing.T) {
 			checkNative(t, err)
 			defer r.Close()
 			s := r.Statuses()[0]
-			if s.Blocked == "" || name == "other stores" && !strings.Contains(s.Blocked, "declares") {
+			if s.Blocked == "" || name == "other stores" && !strings.Contains(s.Blocked, ErrIdentityMismatch.Error()) {
 				t.Fatalf("blocked %q", s.Blocked)
 			}
 		})

@@ -299,7 +299,15 @@ func TestChangeSwitchover(t *testing.T) {
 
 	p, err := a.Placement(ctx, ns)
 	checkNative(t, err)
-	p, err = a.NominateStandby(ctx, ns, "replica", p.Revision)
+	// Tracking commits can follow the write too: retry until the standby
+	// holds the owner's current cut.
+	revision := p.Revision
+	for {
+		if p, err = a.NominateStandby(ctx, ns, "replica", revision); !errors.Is(err, ErrStandbyBehind) || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	checkNative(t, err)
 	last := putKey(t, ctx, a, "final", "1")
 	checkNative(t, a.Drain(ctx))

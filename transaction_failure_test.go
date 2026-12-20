@@ -59,7 +59,7 @@ func TestTransactionProcessRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	child("prepare")
-	checkNative(t, right.recover(ctx))
+	recovered(t, ctx, right)
 	d, err := right.read(ctx, key)
 	checkNative(t, err)
 	if d.Decision != "" || d.Parts[0].PrepareToken == "" || d.Parts[1].PrepareToken == "" {
@@ -73,7 +73,7 @@ func TestTransactionProcessRecovery(t *testing.T) {
 	}
 	_, err = right.takeover(ctx, key, d.revision)
 	checkNative(t, err)
-	checkNative(t, right.recover(ctx))
+	recovered(t, ctx, right)
 	txRead(t, right, "beta", "recovered")
 	left := txOpen(t, managedOpen(t, dir, txConfig("owner"), o))
 	txRead(t, left, "alpha", "")
@@ -101,8 +101,8 @@ func TestTransactionProcessRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	checkNative(t, left.recover(ctx))
-	checkNative(t, right.recover(ctx))
+	recovered(t, ctx, left)
+	recovered(t, ctx, right)
 	txRead(t, left, "alpha", "recovered")
 	for _, r := range []*Runtime{left.r, right.r} {
 		for _, s := range r.Statuses() {

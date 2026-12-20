@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
-	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
@@ -232,6 +232,35 @@ func (w *Writer) liveSchema() namespaceSchema {
 // transaction on the namespace delays the change until it resolves or ctx
 // ends.
 func (r *Runtime) ChangeSchema(ctx context.Context, namespace string, tables []TableSpec) (SchemaResult, error) {
+	return r.changeMain(ctx, namespace, func(n *Node, w *Writer) (SchemaResult, bool, error) {
+		return w.changeSchema(tables)
+	})
+}
+
+// AddStores binds stores to a namespace this runtime owns. stores lists
+// stores to add; those the namespace already has are left as they are, so
+// a retry after a lost reply changes nothing. Each new store gets a file
+// beside main, and the namespace's schema moves to the next version.
+// Stores are never removed.
+//
+// A replicated namespace's standbys add the stores when they apply the
+// change; they need no new bootstrap. Like ChangeSchema, the call returns
+// after confirmation and the namespace's acknowledgement policy, and waits
+// out a pending distributed transaction on the namespace.
+func (r *Runtime) AddStores(ctx context.Context, namespace string, stores []StoreSpec) (SchemaResult, error) {
+	return r.changeMain(ctx, namespace, func(n *Node, w *Writer) (SchemaResult, bool, error) {
+		// A bootstrap export copies the set's members: a bind waits for it.
+		if n.link != nil {
+			n.link.exports.Lock()
+			defer n.link.exports.Unlock()
+		}
+		return w.addStores(stores)
+	})
+}
+
+// changeMain runs a schema change on main as a write: it waits while a
+// distributed transaction holds main, then settles the commit.
+func (r *Runtime) changeMain(ctx context.Context, namespace string, change func(*Node, *Writer) (SchemaResult, bool, error)) (SchemaResult, error) {
 	n, w, err := r.maintained(namespace)
 	if err != nil {
 		return SchemaResult{}, err
@@ -240,15 +269,20 @@ func (r *Runtime) ChangeSchema(ctx context.Context, namespace string, tables []T
 		return SchemaResult{}, err
 	}
 	defer r.finishWrite(namespace)
-	// A distributed transaction holds main until it resolves.
-	result, changed, err := w.changeSchema(tables)
+	// A distributed transaction holds main until it resolves; releasing the
+	// hold signals main. Capture the signal before each attempt.
+	released := w.changes()
+	result, changed, err := change(n, w)
 	for errors.Is(err, errTxHeld) {
 		select {
 		case <-ctx.Done():
 			return result, errors.Join(err, ctx.Err())
-		case <-time.After(50 * time.Millisecond):
+		case <-w.stop:
+			return result, ErrWriterClosed
+		case <-released:
 		}
-		result, changed, err = w.changeSchema(tables)
+		released = w.changes()
+		result, changed, err = change(n, w)
 	}
 	if err != nil || !changed {
 		return result, err
@@ -257,6 +291,104 @@ func (r *Runtime) ChangeSchema(ctx context.Context, namespace string, tables []T
 	err = n.settle(ctx, &commit)
 	result.Confirmed, result.Acknowledged = commit.Confirmed, commit.Acknowledged
 	return result, err
+}
+
+// addStores binds the stores the schema lacks, then commits their request
+// ledgers with the next schema version in one transaction on main. A bind
+// that the commit did not follow is found bound and kept on the next try.
+func (w *Writer) addStores(stores []StoreSpec) (result SchemaResult, changed bool, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err = w.available(); err != nil {
+		return result, false, err
+	}
+	current := w.schema
+	result.Version = current.Version
+	target := namespaceSchema{Stores: slices.Clone(current.Stores), Tables: current.Tables, Version: current.Version + 1}
+	var added []StoreSpec
+	for _, st := range stores {
+		if st.Name == "" {
+			st = storeOf(st.Role, "")
+		}
+		if !slices.Contains(target.Stores, st) {
+			target.Stores = append(target.Stores, st)
+			added = append(added, st)
+		}
+	}
+	if len(added) == 0 {
+		return result, false, nil
+	}
+	if err = target.validate(); err != nil {
+		return result, false, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	if w.draining {
+		return result, false, ErrDraining
+	}
+	if w.txHeld {
+		return result, false, errTxHeld
+	}
+	bound, err := w.db.ListStores()
+	if err != nil {
+		return result, false, err
+	}
+	for _, st := range added {
+		if slices.ContainsFunc(bound, func(e zova.StoreEntry) bool { return e.Role == storeRoles[st.Role] && e.Name == st.Name }) {
+			continue
+		}
+		// A file no bind kept holds nothing: create it anew.
+		file := storePath(w.path, st)
+		if err = os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return result, false, err
+		}
+		if err = zova.CreateStore(storeRoles[st.Role], file); err == nil {
+			err = w.db.BindNamedStore(storeRoles[st.Role], st.Name, file)
+		}
+		if err != nil {
+			return result, false, fmt.Errorf("bind %s store %q: %w", st.Role, st.Name, err)
+		}
+	}
+	target.raw = target.canonical()
+	scope := zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedMain}}
+	for _, st := range added {
+		scope.Writes = append(scope.Writes, zova.PreparedStore(storeRoles[st.Role], st.Name))
+	}
+	for attempt := 0; ; attempt++ {
+		if err = w.db.BeginPreparable(scope); err != nil {
+			return result, false, err
+		}
+		for _, st := range added {
+			if err == nil {
+				err = w.db.Exec(memberBookkeeping(storeSchema(st)))
+			}
+		}
+		if err == nil {
+			err = executeSQL(w.db, "UPDATE jlite_state SET schema=? WHERE singleton=1", target.raw)
+		}
+		if err == nil {
+			err = w.db.Commit()
+		}
+		if err == nil {
+			break
+		}
+		if rollback := w.db.Rollback(); rollback != nil {
+			w.failed = errors.Join(err, rollback)
+			return result, false, w.failed
+		}
+		if zovaStatus(err) != zova.StatusConflict || attempt >= conflictRetries {
+			return result, false, err
+		}
+	}
+	w.schemaMu.Lock()
+	w.schema = target
+	w.schemaMu.Unlock()
+	w.signal()
+	result.Version = target.Version
+	if w.managed {
+		if result.CommitToken, err = writerToken(w.db); err != nil {
+			err = errors.Join(ErrTokenUnavailable, err)
+		}
+	}
+	return result, true, err
 }
 
 func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed bool, err error) {
@@ -606,9 +738,11 @@ func (r *Runtime) Schema(namespace string) (Schema, error) {
 	return out, err
 }
 
-// replicaSchemaLocked returns the schema the standby's replica holds, from
-// its state as read. The caller holds n.mu.
-func (n *Node) replicaSchemaLocked(raw string) (namespaceSchema, error) {
+// replicaSchema returns the schema the standby's replica holds, from
+// its state as read.
+func (n *Node) replicaSchema(raw string) (namespaceSchema, error) {
+	n.schemaMu.Lock()
+	defer n.schemaMu.Unlock()
 	if raw != n.schemaRaw {
 		s, err := parseSchema(raw)
 		if err != nil {

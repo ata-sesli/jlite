@@ -3,6 +3,7 @@ package jlite
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -98,6 +99,7 @@ type Node struct {
 	tracked         bool
 	trackedRevision uint64
 	// A standby's schema, parsed from schemaRaw, its replica's state.
+	schemaMu  sync.Mutex
 	schema    namespaceSchema
 	schemaRaw string
 }
@@ -191,43 +193,33 @@ func (n *Node) Get(r ReadRequest) (ReadResult, error) {
 	var result ReadResult
 	var err error
 	if n.writer == nil {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if n.status.Closing {
-			return result, ErrNodeClosed
-		}
-		if r.Namespace != n.status.Namespace {
-			return result, ErrUnknownNamespace
-		}
-		if err := n.link.cfg.ValidateRead(r); err != nil {
+		if err = n.admitStandbyRead(r); err != nil {
 			return result, err
 		}
-		if r.CommitToken != "" {
-			t, err := parseToken(r.CommitToken)
+		// Reads run in parallel on the standby's pool, outside n.mu.
+		err = n.link.read(func(db *zova.DB) error {
+			state, err := readWriterState(db)
 			if err != nil {
-				return result, err
+				return err
 			}
-			reached, err := n.link.standby.Wait(t, zova.StandbyApplied, 0)
-			if err != nil {
-				return result, tokenError(err)
-			}
-			if !reached {
-				return result, ErrNotApplied
-			}
-		}
-		var state WriterState
-		var s namespaceSchema
-		if state, err = readWriterState(n.link.reader); err == nil {
 			// Wait before naming tables: a table can arrive with the main
 			// sequence the caller waits for. Stores count their own.
 			if r.Table != "" && state.Sequence < r.MinSequence {
-				return ReadResult{AppliedSequence: state.Sequence}, ErrNotApplied
+				result.AppliedSequence = state.Sequence
+				return ErrNotApplied
 			}
-			s, err = n.replicaSchemaLocked(state.schema)
-		}
-		if err == nil {
-			result, err = readLocal(n.link.reader, s, r, n.link.cfg.Limits)
-		}
+			s, err := n.replicaSchema(state.schema)
+			if err != nil {
+				return err
+			}
+			// A store added to the namespace arrives with the cut that
+			// adds it, before any write to it.
+			if st := r.member(); st.Role != "" && r.MinSequence > 0 && !slices.Contains(s.Stores, st) {
+				return ErrNotApplied
+			}
+			result, err = readLocal(db, s, r, n.link.cfg.Limits)
+			return err
+		})
 	} else {
 		result, err = n.writer.Get(r)
 	}
@@ -277,16 +269,50 @@ func (n *Node) Status() (NodeStatus, error) {
 	return s, err
 }
 
+// admitStandbyRead checks a standby read and its commit token under n.mu,
+// which also serializes the standby handle.
+func (n *Node) admitStandbyRead(r ReadRequest) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.status.Closing {
+		return ErrNodeClosed
+	}
+	if r.Namespace != n.status.Namespace {
+		return ErrUnknownNamespace
+	}
+	if err := n.link.cfg.ValidateRead(r); err != nil {
+		return err
+	}
+	if r.CommitToken == "" {
+		return nil
+	}
+	t, err := parseToken(r.CommitToken)
+	if err != nil {
+		return err
+	}
+	reached, err := n.link.standby.Wait(t, zova.StandbyApplied, 0)
+	if err != nil {
+		return tokenError(err)
+	}
+	if !reached {
+		return ErrNotApplied
+	}
+	return nil
+}
+
 func (n *Node) snapshotLocked() (NodeStatus, error) {
 	if n.writer == nil {
-		state, err := readWriterState(n.link.reader)
+		var state WriterState
 		var schema namespaceSchema
-		if err == nil {
-			schema, err = n.replicaSchemaLocked(state.schema)
-		}
-		if err == nil {
-			n.status.Stores, err = storeProgress(n.link.reader, schema)
-		}
+		err := n.link.read(func(db *zova.DB) (err error) {
+			if state, err = readWriterState(db); err == nil {
+				schema, err = n.replicaSchema(state.schema)
+			}
+			if err == nil {
+				n.status.Stores, err = storeProgress(db, schema)
+			}
+			return err
+		})
 		n.status.SchemaVersion = schema.Version
 		if err == nil {
 			err = n.storageLocked()

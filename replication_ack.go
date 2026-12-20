@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
@@ -32,11 +33,21 @@ func (id transferID) ackStream() string {
 }
 func registration(node string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(node))) }
 
+// Replication streams republish the headers of every stored message under
+// this prefix. The owner and standbys wake on it instead of polling.
+func notifySubject(subject string) string { return "_JLITE_NOTIFY." + subject }
+
+// A wildcard source keeps its token: the acknowledging node.
+func republish(subject string) *jetstream.RePublish {
+	destination := notifySubject(strings.Replace(subject, "*", "{{wildcard(1)}}", 1))
+	return &jetstream.RePublish{Source: subject, Destination: destination, HeadersOnly: true}
+}
+
 func (l *replicationLink) openAcks(ctx context.Context) (jetstream.Stream, error) {
 	name, subject := l.base.ackStream(), l.base.ackSubject("*")
 	s, err := l.js.Stream(ctx, name)
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
-		s, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: name, Subjects: []string{subject}, Storage: jetstream.FileStorage, Replicas: l.base.streamReplicas(), MaxMsgsPerSubject: 1, MaxBytes: 1 << 20, MaxMsgSize: 2048})
+		s, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: name, Subjects: []string{subject}, Storage: jetstream.FileStorage, Replicas: l.base.streamReplicas(), MaxMsgsPerSubject: 1, MaxBytes: 1 << 20, MaxMsgSize: 2048, RePublish: republish(subject)})
 	}
 	if err != nil {
 		return nil, err
@@ -45,7 +56,7 @@ func (l *replicationLink) openAcks(ctx context.Context) (jetstream.Stream, error
 	if l.base.grant != nil && c.Replicas != 3 {
 		return nil, ErrStreamPolicy
 	}
-	if len(c.Subjects) != 1 || c.Subjects[0] != subject || c.Storage != jetstream.FileStorage || c.MaxMsgsPerSubject != 1 || c.Discard != jetstream.DiscardOld || c.MaxBytes <= 0 || c.MaxBytes > 1<<20 || c.MaxMsgSize != 2048 || c.NoAck || c.Mirror != nil || len(c.Sources) != 0 || c.SubjectTransform != nil {
+	if len(c.Subjects) != 1 || c.Subjects[0] != subject || c.Storage != jetstream.FileStorage || c.MaxMsgsPerSubject != 1 || c.Discard != jetstream.DiscardOld || c.MaxBytes <= 0 || c.MaxBytes > 1<<20 || c.MaxMsgSize != 2048 || c.NoAck || c.Mirror != nil || len(c.Sources) != 0 || c.SubjectTransform != nil || c.RePublish == nil || *c.RePublish != *republish(subject) {
 		return nil, ErrStreamPolicy
 	}
 	return s, nil
@@ -113,10 +124,17 @@ func (l *replicationLink) acceptAck(w *Writer, node string, a standbyAck) error 
 	return nil
 }
 
-func (l *replicationLink) collect(ctx context.Context, w *Writer) error {
-	if time.Since(l.lastCollect) < 500*time.Millisecond {
+// collect reads the standbys' acknowledgements after a notification, and
+// at least once a second because core delivery may drop one.
+func (l *replicationLink) collect(ctx context.Context, w *Writer) (err error) {
+	if !l.acksDue.Swap(false) && time.Since(l.lastCollect) < time.Second {
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			l.acksDue.Store(true)
+		}
+	}()
 	l.lastCollect = time.Now()
 	s, err := l.openAcks(ctx)
 	if err != nil {

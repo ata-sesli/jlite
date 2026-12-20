@@ -56,17 +56,18 @@ type command struct {
 	Subscription string `json:"subscription,omitempty"`
 	Table        string `json:"table,omitempty"`
 	// Write is set by "write", Read by "read", Searches and Limit by
-	// "search", and Tables by "change-schema".
+	// "search", Tables by "change-schema" and Stores by "add-stores".
 	Write    *jlite.WriteRequest `json:"write,omitempty"`
 	Read     *jlite.ReadRequest  `json:"read,omitempty"`
 	Searches []jlite.ReadRequest `json:"searches,omitempty"`
 	Limit    int                 `json:"limit,omitempty"`
 	Tables   []jlite.TableSpec   `json:"tables,omitempty"`
+	Stores   []jlite.StoreSpec   `json:"stores,omitempty"`
 }
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "write", "change-schema":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "write", "change-schema", "add-stores":
 		return true
 	}
 	return false
@@ -88,7 +89,8 @@ type response struct {
 	Metrics *jlite.Metrics `json:"metrics,omitempty"`
 	// Matches is set by "search".
 	Matches []jlite.VectorMatch `json:"matches,omitempty"`
-	// Schema is set by "schema", SchemaChange by "change-schema".
+	// Schema is set by "schema", SchemaChange by "change-schema" and
+	// "add-stores".
 	Schema       *jlite.Schema       `json:"schema,omitempty"`
 	SchemaChange *jlite.SchemaResult `json:"schema_change,omitempty"`
 }
@@ -282,6 +284,12 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 		defer cancel()
 		var s jlite.SchemaResult
 		s, err = n.ChangeSchema(wait, c.Namespace, c.Tables)
+		r.SchemaChange = &s
+	case "add-stores":
+		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		var s jlite.SchemaResult
+		s, err = n.AddStores(wait, c.Namespace, c.Stores)
 		r.SchemaChange = &s
 	case "changes":
 		// Deliver and acknowledge one batch.
@@ -487,7 +495,7 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file")
 		}
 		if *grant != 0 && a[0] != "get" && a[0] != "put" && a[0] != "delete" {
 			return errors.New("--ownership-epoch requires get, put or delete")
@@ -535,6 +543,10 @@ func run(ctx context.Context, args []string) error {
 			}
 		case a[0] == "change-schema" && len(a) == 2:
 			if err := readJSON(a[1], "schema", &c.Tables); err != nil {
+				return err
+			}
+		case a[0] == "add-stores" && len(a) == 2:
+			if err := readJSON(a[1], "stores", &c.Stores); err != nil {
 				return err
 			}
 		case a[0] == "schema" && len(a) == 1:

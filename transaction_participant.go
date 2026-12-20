@@ -191,6 +191,8 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status NodeStatus) error 
 			return err
 		}
 		w.txHeld = false
+		// Wake a schema change or index build waiting for the hold.
+		w.signal()
 		return nil
 	}
 	if d.Decision == "" {

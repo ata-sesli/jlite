@@ -146,7 +146,7 @@ func TestPlannedSwitchover(t *testing.T) {
 		}
 	}
 	bootName := id.streamName() + "_" + id.history
-	boot, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: bootName, Subjects: []string{id.subject()}, Storage: jetstream.FileStorage, Replicas: 3, MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096})
+	boot, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: bootName, Subjects: []string{id.subject()}, Storage: jetstream.FileStorage, Replicas: 3, MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096, RePublish: republish(id.subject())})
 	checkNative(t, err)
 	uploaded, err := id.publishBootstrap(ctx, js, boot, 0, export, t.TempDir(), bootstrapLimit)
 	checkNative(t, err)

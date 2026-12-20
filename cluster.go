@@ -108,7 +108,8 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 	s, err := js.Stream(ctx, controlName)
 	seed := clusterSeed(r.cfg)
 	if errors.Is(err, jetstream.ErrStreamNotFound) && initial && r.controller.streamCreated == "" {
-		s, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: controlName, Description: seed, Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true})
+		s, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: controlName, Description: seed, Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true,
+			RePublish: republish(placementSubject("*"))})
 	}
 	if err != nil {
 		return nil, err
@@ -121,7 +122,8 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 	if len(c.Subjects) != 1 || c.Subjects[0] != controlPrefix+">" || c.Storage != jetstream.FileStorage ||
 		c.Retention != jetstream.LimitsPolicy || c.MaxMsgsPerSubject != 1 || c.MaxAge != 0 || c.MaxMsgs > 0 || c.MaxBytes > 0 ||
 		c.Discard != jetstream.DiscardOld || c.NoAck || !c.DenyDelete || !c.DenyPurge || c.Mirror != nil ||
-		len(c.Sources) != 0 || c.SubjectTransform != nil || c.AllowMsgTTL || c.AllowRollup || c.Sealed {
+		len(c.Sources) != 0 || c.SubjectTransform != nil || c.AllowMsgTTL || c.AllowRollup || c.Sealed ||
+		c.RePublish == nil || *c.RePublish != *republish(placementSubject("*")) {
 		return nil, ErrStreamPolicy
 	}
 	created := info.Created.UTC().Format(time.RFC3339Nano)
@@ -135,6 +137,52 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 		return nil, ErrStreamIdentity
 	}
 	return s, nil
+}
+
+// broadcast wakes every waiter at once. A waiter takes the channel before it
+// reads the state it waits on, so a fire in between still wakes it.
+type broadcast struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+// wait returns a channel closed by the next fire.
+func (b *broadcast) wait() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch == nil {
+		b.ch = make(chan struct{})
+	}
+	return b.ch
+}
+
+func (b *broadcast) fire() {
+	b.mu.Lock()
+	if b.ch != nil {
+		close(b.ch)
+		b.ch = nil
+	}
+	b.mu.Unlock()
+}
+
+// subscribeControl fires b on each notification on the current control
+// connection. The subscription ends with that connection.
+func (r *Runtime) subscribeControl(ctx context.Context, subject string, b *broadcast) (*nats.Subscription, error) {
+	if _, err := r.controlBroker(ctx); err != nil {
+		return nil, err
+	}
+	m := r.cluster
+	m.mu.Lock()
+	nc := m.nc
+	m.mu.Unlock()
+	sub, err := nc.Subscribe(subject, func(*nats.Msg) { b.fire() })
+	if err != nil {
+		return nil, err
+	}
+	if err = nc.FlushWithContext(ctx); err != nil {
+		return nil, errors.Join(err, sub.Unsubscribe())
+	}
+	return sub, nil
 }
 
 func (r *Runtime) publishControl(ctx context.Context, subject string, data []byte, expected uint64) error {

@@ -258,6 +258,7 @@ func (r *Runtime) TransactionStatus(ctx context.Context, id string) (Transaction
 func (t *txSite) await(ctx context.Context, d txRecord) (TransactionResult, error) {
 	key := d.key()
 	for d.Decision == "" {
+		changed := t.r.txChanged.wait()
 		// Other errors can clear: a superseded placement aborts on a later step.
 		if err := t.step(ctx, key); errors.Is(err, errTxInvariant) || errors.Is(err, ErrNodeClosed) {
 			return txResult(d), err
@@ -267,10 +268,13 @@ func (t *txSite) await(ctx context.Context, d txRecord) (TransactionResult, erro
 				break
 			}
 		}
+		// A vote is a new record. Check again after a second in case a
+		// notification was dropped.
 		select {
 		case <-ctx.Done():
 			return t.abandon(key)
-		case <-time.After(50 * time.Millisecond):
+		case <-changed:
+		case <-time.After(time.Second):
 		}
 	}
 	if d.Decision == txAbort {

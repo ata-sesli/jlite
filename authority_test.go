@@ -111,6 +111,25 @@ func pausableBroker(t *testing.T, o NodeOptions) (NodeOptions, func(bool)) {
 // authorityRig opens the owner on its own broker options and a peer that
 // performs revocations. The owner's reconcile lock is held, so the owner
 // keeps its node attached and learns of a revocation only from its chain.
+// awaitCut waits until the owner publishes the cut holding a commit, so the
+// next write lands in a later cut and needs a confirmation of its own.
+func awaitCut(t *testing.T, n *Node, token string) {
+	t.Helper()
+	k := commitK(t, token)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		s, err := n.Status()
+		checkNative(t, err)
+		if s.Published >= k {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cut %d not published: %+v", k, s)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func authorityRig(t *testing.T, o, ownerOptions NodeOptions) (owner, other *Runtime, n *Node) {
 	t.Helper()
 	other = managedOpen(t, t.TempDir(), managedConfig("other"), o)
@@ -181,6 +200,7 @@ func TestAuthorityRevokeBeforeCommit(t *testing.T) {
 	ctx := t.Context()
 	one, err := n.Write(ctx, authWrite("one"))
 	checkNative(t, err)
+	awaitCut(t, n, one.CommitToken)
 	grant, err := other.Placement(ctx, authNS)
 	checkNative(t, err)
 	revoked, err := other.RevokeOwner(ctx, authNS, grant.Revision)
@@ -205,6 +225,7 @@ func TestAuthorityRevokeBeforeConfirmation(t *testing.T) {
 	ctx := t.Context()
 	one, err := n.Write(ctx, authWrite("one"))
 	checkNative(t, err)
+	awaitCut(t, n, one.CommitToken)
 	cut := commitK(t, one.CommitToken)
 	reached, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -237,6 +258,7 @@ func TestAuthorityRevokeAfterConfirmation(t *testing.T) {
 	ctx := t.Context()
 	one, err := n.Write(ctx, authWrite("one"))
 	checkNative(t, err)
+	awaitCut(t, n, one.CommitToken)
 	reached, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	setAuthorityFault(t, func(a authorityRecord, stored bool) error {
@@ -288,6 +310,7 @@ func TestAuthorityLostReplyOutsideDedup(t *testing.T) {
 	ctx := t.Context()
 	one, err := n.Write(ctx, authWrite("one"))
 	checkNative(t, err)
+	awaitCut(t, n, one.CommitToken)
 	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.dedup")
 	checkNative(t, err)
 	defer nc.Close()
@@ -330,6 +353,7 @@ func TestAuthorityPartitionedOwner(t *testing.T) {
 	ctx := t.Context()
 	one, err := n.Write(ctx, authWrite("one"))
 	checkNative(t, err)
+	awaitCut(t, n, one.CommitToken)
 	pause(true)
 	// Admitted and committed locally, but never confirmed.
 	if _, err = n.Write(ctx, authWrite("two")); !errors.Is(err, ErrUnconfirmed) {
@@ -358,6 +382,7 @@ func TestAuthorityStaleHead(t *testing.T) {
 	ctx := t.Context()
 	one, err := n.Write(ctx, authWrite("one"))
 	checkNative(t, err)
+	awaitCut(t, n, one.CommitToken)
 	seq, own, err := r.authorityHead(ctx, authNS)
 	checkNative(t, err)
 	two, err := n.Write(ctx, authWrite("two"))
@@ -525,6 +550,7 @@ func TestAuthorityControlLeaderLoss(t *testing.T) {
 	defer cancel()
 	one, err := n.Write(ctx, authWrite("one"))
 	checkNative(t, err)
+	awaitCut(t, n, one.CommitToken)
 	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.leader")
 	checkNative(t, err)
 	defer nc.Close()

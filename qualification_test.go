@@ -17,7 +17,8 @@ func replicatedControl(t *testing.T, o NodeOptions, cfg Config) {
 	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.control")
 	checkNative(t, err)
 	defer nc.Close()
-	_, err = js.CreateStream(t.Context(), jetstream.StreamConfig{Name: controlName, Description: clusterSeed(cfg.normalized()), Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage, Replicas: 3, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true})
+	_, err = js.CreateStream(t.Context(), jetstream.StreamConfig{Name: controlName, Description: clusterSeed(cfg.normalized()), Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage, Replicas: 3, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true,
+		RePublish: republish(placementSubject("*"))})
 	checkNative(t, err)
 }
 

@@ -32,7 +32,7 @@ func replicatedService(t *testing.T, managed bool) {
 	}
 	standbyPerms := &server.Permissions{
 		Publish:   &server.SubjectPermission{Allow: []string{"$JS.API.STREAM.INFO.*", "$JS.API.STREAM.MSG.GET.*", "jlite.v3.ack.test.*.b"}},
-		Subscribe: &server.SubjectPermission{Allow: []string{"_JLITE_REPLY.b.>"}},
+		Subscribe: &server.SubjectPermission{Allow: []string{"_JLITE_REPLY.b.>", "_JLITE_NOTIFY.jlite.v3.replication.test.*"}},
 	}
 	if managed {
 		standbyPerms.Publish.Allow = append(standbyPerms.Publish.Allow, "jlite.v3.control.node.b")

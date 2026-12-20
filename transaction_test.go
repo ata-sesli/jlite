@@ -314,6 +314,12 @@ func TestTransactionParticipantReclaim(t *testing.T) {
 	}
 	// Recovery walks past superseded revisions.
 	for _, s := range []*txSite{txOpen(t, a), txOpen(t, b)} {
-		checkNative(t, s.recover(ctx))
+		recovered(t, ctx, s)
 	}
+}
+
+func recovered(t *testing.T, ctx context.Context, s *txSite) {
+	t.Helper()
+	_, err := s.recover(ctx)
+	checkNative(t, err)
 }

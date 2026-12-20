@@ -48,8 +48,8 @@ func restartableBroker(t *testing.T) (o NodeOptions, restart func(lose bool)) {
 }
 
 // An envelope that reaches the stream ahead of its turn is never applied.
-// Replication stops on both sides until the operator deletes the envelope
-// stream, which the owner then rebuilds from a fresh export.
+// The owner finds it where its next frame belongs, deletes the stream and
+// rebuilds it from a fresh export, which the standby installs.
 func TestFailureOutOfOrderEnvelope(t *testing.T) {
 	o, open := recoveryCluster(t)
 	owner := open("owner")
@@ -70,23 +70,17 @@ func TestFailureOutOfOrderEnvelope(t *testing.T) {
 		_, err = js.Publish(ctx, id.subject(), frame)
 		checkNative(t, err)
 	}
+	stray, err := js.Stream(ctx, id.streamName())
+	checkNative(t, err)
 	second := putKey(t, ctx, owner, "b", "2")
-	awaitReplication(t, owner, func(o NodeStatus) bool { return strings.Contains(o.LastError, "stream identity") })
-	awaitReplication(t, replica, func(r NodeStatus) bool { return strings.Contains(r.LastError, "invalid or incomplete transfer") })
-	// Nothing past the gap is received or applied while it stands.
-	for range 20 {
-		r, err := replica.Status(s.Namespace)
-		checkNative(t, err)
-		if r.Received != s.Published || r.Applied != s.Published {
-			t.Fatalf("replica moved past the gap: %+v", r)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	checkNative(t, js.DeleteStream(ctx, id.streamName()))
 	awaitReplication(t, replica, func(r NodeStatus) bool {
-		return r.LocalSequence >= second.Sequence && r.HistoryID == s.HistoryID && r.LastError == ""
+		return r.LocalSequence >= second.Sequence && r.HistoryID == s.HistoryID && r.LastError == "" && r.BootstrapCut > s.BootstrapCut
 	})
+	rebuilt, err := js.Stream(ctx, id.streamName())
+	checkNative(t, err)
+	if rebuilt.CachedInfo().Created.Equal(stray.CachedInfo().Created) {
+		t.Fatal("the stream holding the foreign message survived")
+	}
 	for key, value := range map[string]string{"a": "1", "b": "2"} {
 		got, err := replica.Read(ctx, ReadRequest{Namespace: s.Namespace, Key: key, MinSequence: second.Sequence})
 		if err != nil || string(got.Value) != value {
@@ -234,6 +228,8 @@ func TestFailureDiskExhaustion(t *testing.T) {
 	cfg.NodeID = "owner"
 	owner, err := OpenRuntime(dir, cfg, o)
 	checkNative(t, err)
+	// The replica opened before the owner's bootstrap existed and retries.
+	awaitReplication(t, replica, func(s NodeStatus) bool { return s.Role == "standby" })
 	ctx := t.Context()
 	ns := testWrite().Namespace
 	ballast := filepath.Join(full, "ballast")

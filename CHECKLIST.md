@@ -167,8 +167,11 @@ item when its code and tests are on `main`.
   their indexes, tracked ones are untracked and reset, and table reads take
   the schema from their snapshot. `TestChangeSchema`, `TestIndexSwitchover`,
   `TestChangeSubscription`.
-- [ ] Add stores to a namespace (Zova forbids binding stores while
-  replication is enabled).
+- [x] Add stores to a namespace, also while it replicates (Zova
+  80de7fc): `Runtime.AddStores` and `ctl add-stores`; standbys add them
+  with the history, and reopen and restore take the namespace's own
+  stores. `TestAddStores`, `TestAddStoresReplicated`. Removing stores is not
+  supported: Zova refuses to unbind under replication.
 
 ## Phase 12 — Observability and qualification
 

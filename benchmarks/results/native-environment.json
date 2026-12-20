@@ -23,9 +23,9 @@
   "GraphDriver": "overlay",
   "DataFilesystem": "btrfs (container overlay on /home); test temporary directories",
   "Networking": "authenticated embedded NATS over loopback",
-  "SourceRevision": "5787479a7d9b84e76b4b209894c6527896794aa3 with uncommitted changes; see native-source.sha256",
+  "SourceRevision": "c9944dbc767c119cb68337ad0475b182b9997670 with uncommitted changes; see native-source.sha256",
   "Command": "JLITE_BENCHMARK_OUTPUT=/src/benchmarks/results/native.json sh scripts/go.sh test -count=1 -timeout=1800s -run TestBenchmarkMatrix -v .",
   "RaceDetector": false,
-  "Seconds": 436.4,
+  "Seconds": 94.8,
   "Isolation": "Shared host; no other test or build jobs ran during the measurement."
 }

@@ -126,7 +126,7 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema, re
 		}
 	}
 	if err == nil && restored {
-		err = adoptRestored(db, namespace, cfg, schema)
+		err = adoptRestored(db, namespace, cfg)
 	}
 	if err == nil && created && !restored {
 		var id [16]byte
@@ -167,8 +167,10 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema, re
 			live, err = parseSchema(s.schema)
 		}
 		if err == nil {
-			// Past version 0 the namespace's own schema rules; stores never change.
-			if e := live.validate(); e != nil || !slices.Equal(live.Stores, schema.Stores) || live.Version == 0 && live.canonical() != schema.canonical() {
+			// Past version 0 the namespace's own schema rules. Stores are
+			// only added, after the configured ones.
+			configured := len(schema.Stores) <= len(live.Stores) && slices.Equal(live.Stores[:len(schema.Stores)], schema.Stores)
+			if e := live.validate(); e != nil || !configured || live.Version == 0 && live.canonical() != schema.canonical() {
 				err = errors.Join(ErrIdentityMismatch, e)
 			}
 		}
@@ -217,12 +219,17 @@ func restoreSet(source, main, restoring string) (*zova.DB, error) {
 }
 
 // adoptRestored makes a restored set this namespace's: it must hold the
-// namespace's stores as bound stores, and it takes the namespace's name,
+// stores its schema names as bound stores, and it takes the namespace's name,
 // this node as owner and a new database identity. Its records, rows,
 // schema, request results and sequence stay.
-func adoptRestored(db *zova.DB, namespace string, cfg Config, schema namespaceSchema) error {
-	if _, err := readWriterState(db); err != nil {
+func adoptRestored(db *zova.DB, namespace string, cfg Config) error {
+	state, err := readWriterState(db)
+	if err != nil {
 		return fmt.Errorf("%w: the backup is not a jlite namespace", err)
+	}
+	schema, err := parseSchema(state.schema)
+	if err != nil {
+		return err
 	}
 	bound, err := db.ListStores()
 	if err != nil {
@@ -247,7 +254,7 @@ func adoptRestored(db *zova.DB, namespace string, cfg Config, schema namespaceSc
 	}
 	if want := sorted(schema.Stores); !slices.Equal(sorted(got), want) {
 		// Zova copies stores all named default into main without their ledgers.
-		return fmt.Errorf("%w: the backup binds stores %v, the namespace declares %v", ErrIdentityMismatch, sorted(got), want)
+		return fmt.Errorf("%w: the backup binds stores %v, its schema names %v", ErrIdentityMismatch, sorted(got), want)
 	}
 	var id [16]byte
 	if _, err = rand.Read(id[:]); err != nil {

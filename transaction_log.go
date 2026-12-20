@@ -64,7 +64,23 @@ type txSite struct {
 func decisionConfig(r *Runtime) jetstream.StreamConfig {
 	return jetstream.StreamConfig{Name: txStream, Description: clusterSeed(r.cfg) + ":" + r.controller.streamCreated,
 		Subjects: []string{txPrefix + "*"}, Storage: jetstream.FileStorage, Replicas: 3, MaxMsgsPerSubject: 1,
-		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew, DenyDelete: true, DenyPurge: true, MaxMsgSize: txMaxBytes}
+		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew, DenyDelete: true, DenyPurge: true, MaxMsgSize: txMaxBytes,
+		RePublish: republish(txPrefix + "*")}
+}
+
+// listenTx subscribes to the decision stream's notifications on the current
+// control connection, which is replaced after it closes.
+func (r *Runtime) listenTx(ctx context.Context) error {
+	r.txMu.Lock()
+	defer r.txMu.Unlock()
+	if r.txSub != nil && r.txSub.IsValid() {
+		return nil
+	}
+	sub, err := r.subscribeControl(ctx, notifySubject(txPrefix+"*"), &r.txChanged)
+	if err == nil {
+		r.txSub = sub
+	}
+	return err
 }
 
 // Provisioning is separate. Missing decision storage is never recreated by recovery.
@@ -91,7 +107,8 @@ func (t *txSite) log(ctx context.Context) (jetstream.Stream, error) {
 		c.Storage != want.Storage || c.Replicas != 3 || c.Retention != want.Retention || c.Discard != want.Discard ||
 		c.MaxAge != 0 || c.MaxMsgs > 0 || c.MaxMsgsPerSubject != 1 || c.MaxBytes > 0 || c.MaxMsgSize != txMaxBytes ||
 		!c.DenyDelete || !c.DenyPurge || c.NoAck || c.AllowRollup || c.AllowMsgTTL || c.Mirror != nil || len(c.Sources) != 0 ||
-		c.SubjectTransform != nil || c.Sealed || c.AllowDirect || info.Cluster == nil || info.Cluster.Leader == "" {
+		c.SubjectTransform != nil || c.Sealed || c.AllowDirect || info.Cluster == nil || info.Cluster.Leader == "" ||
+		c.RePublish == nil || *c.RePublish != *want.RePublish {
 		return nil, ErrStreamPolicy
 	}
 	if t.created != "" && info.Created.UTC().Format(time.RFC3339Nano) != t.created {

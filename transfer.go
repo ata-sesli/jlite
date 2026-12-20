@@ -98,8 +98,12 @@ func (id transferID) permissions(cfg Config) (SubjectPermissions, error) {
 		Publish: []string{"$JS.API.STREAM.INFO." + name, "$JS.API.STREAM.MSG.GET." + name}}
 	if cfg.NodeID == a.Owner {
 		p.Publish = append(p.Publish, id.subject())
+		if !id.bootstrap {
+			p.Subscribe = append(p.Subscribe, notifySubject(id.ackSubject("*")))
+		}
 	} else if !id.bootstrap {
 		p.Publish = append(p.Publish, id.ackSubject(cfg.NodeID))
+		p.Subscribe = append(p.Subscribe, notifySubject(id.subject()))
 	}
 	return p, nil
 }
@@ -212,6 +216,10 @@ func (id transferID) receive(dst io.Writer, limit int64, next func() ([]byte, er
 // publish resumes from the last complete transfer's checkpoint. After an
 // uncertain ack, compare every already stored fragment before appending.
 // The returned checkpoint advances only after the entire transfer succeeds.
+// errForeignFragment marks a stored message this owner did not publish
+// where its next frame belongs.
+var errForeignFragment = fmt.Errorf("%w: foreign message in the envelope stream", ErrStreamIdentity)
+
 func (id transferID) publish(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, previous uint64, src io.ReadSeeker, limit int64) (uint64, error) {
 	info, err := stream.Info(ctx)
 	if err != nil {
@@ -231,7 +239,7 @@ func (id transferID) publish(ctx context.Context, js jetstream.JetStream, stream
 				return err
 			}
 			if msg.Subject != id.subject() || !bytes.Equal(msg.Data, frame) {
-				return ErrStreamIdentity
+				return errForeignFragment
 			}
 		} else {
 			ack, err := js.Publish(ctx, id.subject(), frame, jetstream.WithExpectStream(info.Config.Name),
@@ -289,7 +297,8 @@ func (id transferID) envelopeStream(ctx context.Context, js jetstream.JetStream)
 	}
 	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != id.subject() || cfg.Storage != jetstream.FileStorage ||
 		cfg.Discard != jetstream.DiscardNew || cfg.Retention != jetstream.LimitsPolicy || cfg.MaxBytes <= 0 ||
-		cfg.MaxAge != 0 || cfg.NoAck || cfg.Mirror != nil || len(cfg.Sources) != 0 || cfg.SubjectTransform != nil {
+		cfg.MaxAge != 0 || cfg.NoAck || cfg.Mirror != nil || len(cfg.Sources) != 0 || cfg.SubjectTransform != nil ||
+		cfg.RePublish == nil || *cfg.RePublish != *republish(id.subject()) {
 		return nil, ErrStreamPolicy
 	}
 	return stream, nil

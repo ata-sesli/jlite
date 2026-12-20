@@ -29,8 +29,8 @@ host. Storage was btrfs.
 
 Every sample starts from fresh databases and a fresh embedded NATS 2.15.0
 server with file storage and `SyncAlways`, over authenticated loopback. Zova
-is 66438e5 with CWAL. Writer limits are the defaults, including the 10 ms
-batch collection window (`BatchWait`). The native refresh threshold is the
+is 66438e5 with CWAL. Writer limits are the defaults, with no batch
+collection wait (`BatchWait` 0). The native refresh threshold is the
 default.
 
 Unless a row says otherwise, a sample warms up with 16 writes, then 8
@@ -46,72 +46,74 @@ last write. "Replicated" runs until every running standby has applied it.
 
 | Row | Case | Requests/s (range) | P50 / P95 / P99 ms | Published s | Replicated s |
 |---|---|---|---|---|---|
-| 1 | Standalone Zova | 10,336 (10,229–10,430) | 0.14 / 1.33 / 1.52 | | |
-| 2 | JLite local namespace | 730 (723–731) | 10.92 / 11.25 / 11.38 | | |
-| 3 | Replicating owner, standby stopped | 715 (714–716) | 11.08 / 11.77 / 12.22 | 0.82 | |
-| 4 | Owner with one standby | 715 (709–718) | 11.05 / 11.83 / 12.03 | 0.82 | 0.84 |
-| 5 | Owner with three standbys | 710 (708–710) | 11.16 / 11.93 / 12.19 | 0.83 | 0.90 |
-| 6 | Synchronous received, one standby | 15 (15–15) | 528.6 / 532.3 / 542.2 | 33.74 | 33.74 |
-| 7 | Synchronous applied, one standby | 15 (15–15) | 519.0 / 520.4 / 523.8 | 33.21 | 33.21 |
-| 8 | Cross-namespace transactions | 2.5 (2.4–2.5) | 400.4 / 419.7 / 501.5 | | |
-| 9 | Objects, 256 KiB | 37 (35–37) | 103.8 / 141.9 / 142.1 | 1.86 | 1.95 |
-| 10 | Vectors, 16 × 128 dims | 265 (249–266) | 29.4 / 35.7 / 46.4 | 2.04 | 2.09 |
-| 11 | Graph, 8 nodes + 8 edges | 177 (177–181) | 42.6 / 62.5 / 69.8 | 3.00 | 3.11 |
-| 12 | Standby restart under writes | 603 (601–604) | 13.09 / 15.46 / 16.83 | 3.51 | 3.55 |
-| 13 | Online backup under writes | 608 (601–609) | 13.10 / 15.42 / 16.58 | 3.47 | 3.53 |
-| 14 | Reads under writes | 718 (718–719) | 11.12 / 11.46 / 12.15 | 0.82 | 0.85 |
-| 15 | Same member | 501 (492–515) | 15.74 / 19.36 / 20.16 | | |
-| 15 | Disjoint members | 611 (607–612) | 12.99 / 14.29 / 14.78 | | |
+| 1 | Standalone Zova | 10,192 (9,427–11,550) | 0.12 / 1.33 / 1.55 | | |
+| 2 | JLite local namespace | 7,368 (7,033–7,539) | 0.99 / 1.89 / 2.30 | | |
+| 3 | Replicating owner, standby stopped | 4,977 (4,924–5,132) | 1.25 / 2.78 / 12.41 | 0.13 | |
+| 4 | Owner with one standby | 4,892 (4,373–5,490) | 1.30 / 2.80 / 11.35 | 0.12 | 0.12 |
+| 5 | Owner with three standbys | 4,389 (4,324–4,463) | 1.31 / 2.97 / 12.32 | 0.17 | 0.17 |
+| 6 | Synchronous received, one standby | 156 (156–157) | 51.10 / 53.04 / 56.20 | 3.27 | 3.28 |
+| 7 | Synchronous applied, one standby | 156 (156–157) | 51.10 / 53.37 / 54.47 | 3.28 | 3.28 |
+| 8 | Cross-namespace transactions | 14.1 (11.5–20.0) | 61.2 / 94.7 / 98.5 | | |
+| 9 | Objects, 256 KiB | 67 (65–67) | 56.5 / 74.1 / 86.0 | 1.01 | 1.02 |
+| 10 | Vectors, 16 × 128 dims | 323 (320–328) | 23.5 / 35.1 / 37.1 | 1.63 | 1.64 |
+| 11 | Graph, 8 nodes + 8 edges | 207 (197–211) | 37.4 / 59.2 / 73.5 | 2.51 | 2.53 |
+| 12 | Standby restart under writes | 3,658 (3,549–3,755) | 1.62 / 4.23 / 13.51 | 0.60 | 0.60 |
+| 13 | Online backup under writes | 3,856 (3,493–4,005) | 1.57 / 3.74 / 14.15 | 0.55 | 0.56 |
+| 14 | Reads under writes | 2,986 (2,971–3,129) | 1.87 / 5.55 / 19.31 | 0.19 | 0.19 |
+| 15 | Same member | 2,591 (2,434–2,726) | 2.83 / 5.09 / 6.67 | | |
+| 15 | Disjoint members | 5,416 (4,948–5,461) | 1.29 / 2.84 / 4.94 | | |
 
 ### Row notes
 
 1. One Zova transaction per request, `INSERT … ON CONFLICT` into a keyed
    table, serialized by a mutex as a single writer. No request ledger and no
    batching.
-2. A namespace without replicas or a broker. With 8 closed-loop callers each
-   batch waits out the 10 ms collection window, so throughput is about 8
-   writes per 11 ms. Rows 2–5 and 14 are bound by this window, not by storage
-   or publication.
+2. A namespace without replicas or a broker. The writer commits the writes
+   already queued as one batch without waiting for more.
 3. The namespace names a standby that is never started.
-4. One running standby.
+4. One running standby. Its envelope stream republishes a notification of
+   each stored message, which wakes the standby.
 5. Three running standbys.
 6. and 7. `write: replicated` and `write: applied` with one required standby.
-   Each write waits for the standby's acknowledgement, and the owner collects
-   acknowledgements at most every 500 ms (`replicationLink.collect`). The
-   batch of 8 callers therefore completes about once per 520 ms. This
-   interval, not the standby, bounds synchronous durability.
+   Each write waits for the standby's acknowledgement, which the owner
+   receives as a notification. Zova's producer cuts commits into envelopes
+   at most every 50 ms (`min_cut_interval_ms`), and commits within that
+   interval share one envelope. This interval bounds synchronous latency.
 8. Each transaction writes one record in each of two namespaces owned by
    different nodes. Three brokers replicate the control and decision streams.
    A namespace stays held until its participant resolves, and a held
    participant votes no, so transactions over the same namespaces run one at
    a time: 1 caller and 64 requests. A request lasts until both participants
-   release their holds. The coordinator's decision (`Transact` returning)
-   took a median P50 of 174 ms (P95 242, P99 260); the rest is resolution.
+   release their holds. Coordinators and participants step on decision-stream
+   notifications. The coordinator's decision (`Transact` returning) took a
+   median P50 of 49 ms (P95 83, P99 88); the rest is resolution.
 9. 4 callers and 64 objects, each 256 KiB, uploaded as chunk writes and an
-   assemble: 9.1 MiB/s.
+   assemble: 16.7 MiB/s.
 10. One collection created first; 16 vectors of 128 dimensions per request:
-    about 4,250 vectors/s.
+    about 5,170 vectors/s.
 11. One graph created first; per request, 8 nodes and a ring of 8 edges:
-    about 2,830 elements/s.
+    about 3,310 elements/s.
 12. 2,048 requests. The standby stops after a quarter of them and restarts
-    0.86 s later at half. Recovery, from restart until it applied every write
-    committed before the restart, took 1.70 s.
+    0.13 s later at half. Recovery, from restart until it applied every write
+    committed before the restart, took 0.29 s.
 13. 2,048 requests. An online `Backup` starts after a quarter of them. It took
-    37 ms while 24 writes completed.
+    24 ms while 113 writes completed.
 14. While the owner takes writes, two readers per node read warm-up records
     with `Get`. Read latency in ms, idle then under writes:
 
     | Node | Idle P50 / P95 / P99 | Under writes P50 / P95 / P99 | Reads under writes |
     |---|---|---|---|
-    | Owner | 0.053 / 0.063 / 0.077 | 0.048 / 0.068 / 0.080 | 30,296 |
-    | Standby | 0.089 / 1.221 / 1.439 | 0.088 / 1.165 / 1.261 | 8,620 |
+    | Owner | 0.051 / 0.071 / 0.083 | 0.053 / 0.097 / 0.229 | 5,205 |
+    | Standby | 0.094 / 0.125 / 0.144 | 0.098 / 0.165 / 1.187 | 2,542 |
 
-    Writes do not raise read latency on either node. Standby reads have a
-    roughly 1.2 ms tail even when idle. Its cause was not investigated.
+    Standby reads use a read-only pool and run in parallel. Applying an
+    envelope excludes reads, which likely accounts for the standby's P99
+    under writes. Row 14's write throughput is lower than row 4's while the
+    readers run on the same host.
 15. A local namespace with four object stores, each its own member with its
     own writer. Callers put 256-byte objects either all into one store or
-    spread over the four. Disjoint members gave 22% more throughput and lower
-    latency. Both stay bound by the collection window.
+    spread over the four. Disjoint members gave about twice the throughput
+    and lower latency.
 
 Rows 12 and 13 run four times as many requests as row 4, so their throughput
 is not directly comparable with it.
@@ -121,5 +123,5 @@ is not directly comparable with it.
 This measures one host over loopback with single-node brokers (three for row
 8) and recoverable disks. It does not measure TLS across machines, network
 latency or partitions, power loss, large datasets, or mixed production
-traffic. The failure tests cover crashes and exhaustion separately. No
-runtime change was made to obtain these results.
+traffic. The failure tests cover crashes and exhaustion separately. The run
+used default settings; nothing was tuned for it.

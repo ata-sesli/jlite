@@ -123,29 +123,30 @@ type txWork struct {
 	Retry  map[string]bool
 }
 
-func (t *txSite) recover(ctx context.Context) error {
+// recover reports more when catch-up or retries remain.
+func (t *txSite) recover(ctx context.Context) (more bool, err error) {
 	r := t.r
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
 	if r.closed {
-		return ErrNodeClosed
+		return false, ErrNodeClosed
 	}
 	s, err := t.log(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	c := r.controller
 	prior, err := c.txValue("cursor")
 	if err != nil {
-		return err
+		return false, err
 	}
 	work := txWork{Retry: map[string]bool{}}
 	if prior != "" && (json.Unmarshal([]byte(prior), &work) != nil || work.Retry == nil) {
-		return errTxInvariant
+		return false, errTxInvariant
 	}
 	last := s.CachedInfo().State.LastSeq
 	if last < work.Cursor {
-		return ErrStreamIdentity
+		return false, ErrStreamIdentity
 	}
 	// Bound catch-up work per pass. A crash before the single checkpoint
 	// replays the same keys, which is safe even after an uncertain resolution.
@@ -158,11 +159,11 @@ func (t *txSite) recover(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		key, ok := strings.CutPrefix(msg.Subject, txPrefix)
 		if !ok || msg.Sequence != work.Cursor+1 || len(key) != 32 {
-			return errTxInvariant
+			return false, errTxInvariant
 		}
 		work.Retry[key] = true
 		work.Cursor++
@@ -180,12 +181,12 @@ func (t *txSite) recover(ctx context.Context) error {
 	}
 	data, err := json.Marshal(work)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if prior != string(data) {
 		if err = executeSQL(c.db, "INSERT INTO transaction_work VALUES('cursor',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", string(data)); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return errors.Join(failures...)
+	return len(work.Retry) > 0 || work.Cursor < last, errors.Join(failures...)
 }

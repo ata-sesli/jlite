@@ -251,20 +251,28 @@ func (t *txSite) superseded(ctx context.Context, d txRecord) (bool, error) {
 	return false, nil
 }
 
+// run steps transactions as the decision stream stores their records. Core
+// delivery may drop a notification, so it also checks once a second. Work
+// awaiting local evidence, which has no notification, retries sooner.
 func (t *txSite) run(ctx context.Context) error {
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
 	for {
-		err := t.recover(ctx)
+		changed := t.r.txChanged.wait()
+		listening := t.r.listenTx(ctx) == nil
+		more, err := t.recover(ctx)
 		if errors.Is(err, errTxInvariant) || errors.Is(err, ErrNodeClosed) || errors.Is(err, ErrStreamIdentity) || errors.Is(err, ErrStreamPolicy) {
 			return err
+		}
+		delay := time.Second
+		if more || err != nil || !listening {
+			delay = 100 * time.Millisecond
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.r.stop:
 			return ErrNodeClosed
-		case <-ticker.C:
+		case <-changed:
+		case <-time.After(delay):
 		}
 	}
 }

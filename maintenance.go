@@ -282,16 +282,19 @@ func (r *Runtime) stepIndex(ctx context.Context, n *Node, db *zova.DB, b *zova.I
 		if err = r.maintenanceOpen(ctx, n); err != nil {
 			return err
 		}
+		released := n.writer.changes()
 		done, err := b.Step()
 		switch zovaStatus(err) {
 		case zova.StatusOK:
 		case zova.StatusBusy:
-			// A batch did not get main's write lock; a prepared transaction
-			// can hold it.
+			// A batch did not get main's write lock. A prepared transaction
+			// or a commit in progress holds it, and main signals when either
+			// ends. The timer covers a holder that commits nothing.
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(20 * time.Millisecond):
+			case <-released:
+			case <-time.After(100 * time.Millisecond):
 			}
 			continue
 		case zova.StatusIndexBuildExpired:
@@ -489,15 +492,17 @@ func (n *Node) withDB(fn func(*zova.DB, namespaceSchema) error) error {
 	if n.status.Closing {
 		return ErrNodeClosed
 	}
-	state, err := readWriterState(n.link.reader)
-	if err != nil {
-		return err
-	}
-	s, err := n.replicaSchemaLocked(state.schema)
-	if err != nil {
-		return err
-	}
-	return fn(n.link.reader, s)
+	return n.link.read(func(db *zova.DB) error {
+		state, err := readWriterState(db)
+		if err != nil {
+			return err
+		}
+		s, err := n.replicaSchema(state.schema)
+		if err != nil {
+			return err
+		}
+		return fn(db, s)
+	})
 }
 
 // path is the main member of the node's current database set. The caller

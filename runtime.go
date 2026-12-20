@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/nats-io/nats.go"
 )
 
 // Runtime hosts every namespace assigned to the local node, one Node and one
@@ -29,9 +31,12 @@ type Runtime struct {
 	stop          chan struct{}
 	retries       sync.WaitGroup
 	controller    *controller
-	txMu          sync.Mutex // protects tx and txErr
+	txMu          sync.Mutex // protects tx, txErr and txSub
 	tx            *txSite
 	txErr         error
+	txSub         *nats.Subscription
+	txChanged     broadcast // fires when the decision stream stores a record
+	placed        broadcast // fires when the control stream stores a placement
 	closeOnce     sync.Once
 	closeErr      error
 	cfg           Config

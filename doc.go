@@ -1,3 +1,4 @@
-// Package jlite provides static namespace placement, persistent controller
-// state, local transactional writes and experimental asynchronous standbys.
+// Package jlite defines the configuration, requests, results and errors of
+// jlite namespaces, and validates them. Package jlite/cluster runs the nodes
+// that serve them.
 package jlite

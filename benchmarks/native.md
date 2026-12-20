@@ -12,10 +12,10 @@ Evidence for this run:
 - [Source checksums](results/native-source.sha256)
 
 The harness is `TestBenchmarkMatrix` in
-[benchmark_matrix_test.go](../benchmark_matrix_test.go). It is opt-in:
+[cluster/benchmark_matrix_test.go](../cluster/benchmark_matrix_test.go). It is opt-in:
 
 ```sh
-JLITE_BENCHMARK_OUTPUT=native.json sh scripts/go.sh test -count=1 -timeout=1800s -run TestBenchmarkMatrix -v .
+JLITE_BENCHMARK_OUTPUT=native.json sh scripts/go.sh test -count=1 -timeout=1800s -run TestBenchmarkMatrix -v ./cluster
 ```
 
 `JLITE_BENCHMARK_ROWS=4,14` selects rows. Run it without the race detector.

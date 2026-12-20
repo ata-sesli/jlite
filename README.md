@@ -33,6 +33,11 @@ sh scripts/go.sh test -race -count=1 -v ./...
 sh scripts/go.sh vet ./...
 ```
 
+Package `jlite` holds the configuration, requests, results and errors, with no
+Zova or NATS dependency. Package `jlite/cluster` opens runtimes and nodes and
+runs replication, placement, switchover and transactions. The Zova storage
+engine is internal.
+
 Setup verifies the source archive checksum and builds the native library
 under `.local`. The Go wrapper selects that library and its matching headers.
 The controller uses plain WAL for its single database. Namespace databases
@@ -280,7 +285,7 @@ Use a dedicated authenticated JetStream account for the cluster. Set
 `JLITE_NATS_URL`, `JLITE_NATS_USER`, and `JLITE_NATS_PASSWORD` in each service's
 environment with separate credentials. Use `tls://` outside loopback. Credentials
 stay out of the cluster file and controller. Go callers set `NodeOptions.Broker`
-on the result of `DefaultNodeOptions()` and use `OpenRuntime`.
+on the result of `cluster.DefaultNodeOptions()` and use `cluster.OpenRuntime`.
 
 Save this shared assignment as `cluster.json`.
 
@@ -1010,7 +1015,7 @@ error.
 
 ## Transport development
 
-Run `sh scripts/go.sh test -v -count=1 -run '^TestNative' .` to exercise the
+Run `sh scripts/go.sh test -v -count=1 -run '^TestNative' ./cluster` to exercise the
 producer, source restart, bootstrap, opaque envelopes, and read-only standby
 verification. The tests use both in-process delivery and isolated JetStream
 streams. They distinguish native receipt from application and check recovery

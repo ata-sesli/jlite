@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"jlite"
+	"jlite/cluster"
 )
 
 const demoNamespace = "project:alpha"
@@ -98,7 +99,7 @@ type response struct {
 // readWait bounds a get with a minimum sequence; it stays inside the socket deadline.
 const readWait = 3 * time.Second
 
-func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
+func applyCommand(ctx context.Context, n *cluster.Runtime, c command) response {
 	if r, ok := applyNodeCommand(ctx, n, c); ok {
 		return r
 	}
@@ -107,7 +108,7 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 
 // applyNodeCommand applies the commands that need no namespace, and reports
 // whether c was one.
-func applyNodeCommand(ctx context.Context, n *jlite.Runtime, c command) (response, bool) {
+func applyNodeCommand(ctx context.Context, n *cluster.Runtime, c command) (response, bool) {
 	var r response
 	var err error
 	switch c.Operation {
@@ -176,7 +177,7 @@ func applyNodeCommand(ctx context.Context, n *jlite.Runtime, c command) (respons
 
 // applyNamespaceCommand applies a command to one namespace; a node hosting
 // one namespace needs no namespace argument.
-func applyNamespaceCommand(ctx context.Context, n *jlite.Runtime, c command) response {
+func applyNamespaceCommand(ctx context.Context, n *cluster.Runtime, c command) response {
 	if hosted := n.Namespaces(); c.Namespace == "" && len(hosted) == 1 {
 		c.Namespace = hosted[0]
 	}
@@ -285,7 +286,7 @@ func applyNamespaceCommand(ctx context.Context, n *jlite.Runtime, c command) res
 	case "changes":
 		// Deliver and acknowledge one batch.
 		o := jlite.SubscribeOptions{Namespace: c.Namespace, Table: c.Table, Name: c.Subscription}
-		var sub *jlite.Subscription
+		var sub *cluster.Subscription
 		if sub, err = n.Subscribe(ctx, o); err != nil {
 			break
 		}
@@ -317,7 +318,7 @@ func applyNamespaceCommand(ctx context.Context, n *jlite.Runtime, c command) res
 	return r
 }
 
-func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
+func serveSocket(ctx context.Context, path string, n *cluster.Runtime) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -482,7 +483,7 @@ func serve(ctx context.Context, s serveOptions) error {
 	if err := os.MkdirAll(s.data, 0700); err != nil {
 		return err
 	}
-	o := jlite.DefaultNodeOptions()
+	o := cluster.DefaultNodeOptions()
 	o.Broker.URL = os.Getenv("JLITE_NATS_URL")
 	o.Broker.Username = os.Getenv("JLITE_NATS_USER")
 	o.Broker.Password = os.Getenv("JLITE_NATS_PASSWORD")
@@ -491,7 +492,7 @@ func serve(ctx context.Context, s serveOptions) error {
 	if err != nil {
 		return err
 	}
-	n, err := jlite.OpenRuntime(s.data, cfg, o)
+	n, err := cluster.OpenRuntime(s.data, cfg, o)
 	if err != nil {
 		return err
 	}
@@ -617,7 +618,7 @@ func main() {
 
 // serveMetrics serves the runtime's metrics in the Prometheus text format at
 // /metrics until stop is called.
-func serveMetrics(ln net.Listener, n *jlite.Runtime) (stop func()) {
+func serveMetrics(ln net.Listener, n *cluster.Runtime) (stop func()) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		m, err := n.Metrics()

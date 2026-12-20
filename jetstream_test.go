@@ -1,18 +1,18 @@
-package jlite
+package jlite_test
 
 import (
 	"context"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"jlite/internal/testkit"
 )
 
 func TestJetStreamDurableReplay(t *testing.T) {
 	storeDir := t.TempDir()
-	s := startJetStream(t, storeDir)
-	nc, js := connectJetStream(t, s.ClientURL())
+	s := testkit.StartJetStream(t, storeDir)
+	nc, js := testkit.ConnectJetStream(t, s.ClientURL())
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{
@@ -48,8 +48,8 @@ func TestJetStreamDurableReplay(t *testing.T) {
 
 	// Reuse only this test's store directory to verify persisted stream and
 	// durable consumer progress across a real server restart.
-	s = startJetStream(t, storeDir)
-	_, js = connectJetStream(t, s.ClientURL())
+	s = testkit.StartJetStream(t, storeDir)
+	_, js = testkit.ConnectJetStream(t, s.ClientURL())
 	stream, err = js.Stream(ctx, "SMOKE")
 	if err != nil {
 		t.Fatal(err)
@@ -87,20 +87,6 @@ func TestJetStreamDurableReplay(t *testing.T) {
 	if err := msg.DoubleAck(ctx); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func connectJetStream(t *testing.T, url string) (*nats.Conn, jetstream.JetStream) {
-	t.Helper()
-	nc, err := nats.Connect(url, nats.Timeout(2*time.Second), nats.NoReconnect())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return nc, js
 }
 
 func fetchOne(t *testing.T, consumer jetstream.Consumer) jetstream.Msg {

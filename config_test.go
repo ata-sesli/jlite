@@ -1,45 +1,40 @@
-package jlite
+package jlite_test
 
 import (
 	"errors"
 	"testing"
+
+	"jlite"
+	"jlite/internal/testkit"
 )
 
-func testConfig() Config {
-	return Config{
-		NodeID: "owner", Nodes: []string{"owner", "replica", "other"},
-		Namespaces: []Assignment{{Namespace: "project:alpha", Owner: "owner", Replicas: []string{"replica"}}},
-		Limits:     DefaultLimits(),
-	}
-}
-
 func TestConfigRejectsConflictingAssignments(t *testing.T) {
-	if err := testConfig().Validate(); err != nil {
+	if err := testkit.Config().Validate(); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		name string
-		edit func(*Config)
+		edit func(*jlite.Config)
 	}{
-		{"unknown local node", func(c *Config) { c.NodeID = "missing" }},
-		{"duplicate node", func(c *Config) { c.Nodes = append(c.Nodes, "owner") }},
-		{"unknown owner", func(c *Config) { c.Namespaces[0].Owner = "missing" }},
-		{"unknown replica", func(c *Config) { c.Namespaces[0].Replicas = []string{"missing"} }},
-		{"duplicate replica", func(c *Config) { c.Namespaces[0].Replicas = []string{"replica", "replica"} }},
-		{"owner as replica", func(c *Config) { c.Namespaces[0].Replicas = []string{"owner"} }},
-		{"duplicate namespace", func(c *Config) { c.Namespaces = append(c.Namespaces, c.Namespaces[0]) }},
-		{"conflicting owner", func(c *Config) {
-			c.Namespaces = append(c.Namespaces, Assignment{Namespace: "project:alpha", Owner: "other"})
+		{"unknown local node", func(c *jlite.Config) { c.NodeID = "missing" }},
+		{"duplicate node", func(c *jlite.Config) { c.Nodes = append(c.Nodes, "owner") }},
+		{"unknown owner", func(c *jlite.Config) { c.Namespaces[0].Owner = "missing" }},
+		{"unknown replica", func(c *jlite.Config) { c.Namespaces[0].Replicas = []string{"missing"} }},
+		{"duplicate replica", func(c *jlite.Config) { c.Namespaces[0].Replicas = []string{"replica", "replica"} }},
+		{"owner as replica", func(c *jlite.Config) { c.Namespaces[0].Replicas = []string{"owner"} }},
+		{"duplicate namespace", func(c *jlite.Config) { c.Namespaces = append(c.Namespaces, c.Namespaces[0]) }},
+		{"conflicting owner", func(c *jlite.Config) {
+			c.Namespaces = append(c.Namespaces, jlite.Assignment{Namespace: "project:alpha", Owner: "other"})
 		}},
-		{"zero limits", func(c *Config) { c.Limits = Limits{} }},
-		{"negative wait", func(c *Config) { c.Limits.BatchWait = -1 }},
-		{"negative limit", func(c *Config) { c.Limits.MaxValueBytes = -1 }},
-		{"batch too small", func(c *Config) { c.Limits.MaxBatchBytes = c.Limits.MaxRequestBytes - 1 }},
+		{"zero limits", func(c *jlite.Config) { c.Limits = jlite.Limits{} }},
+		{"negative wait", func(c *jlite.Config) { c.Limits.BatchWait = -1 }},
+		{"negative limit", func(c *jlite.Config) { c.Limits.MaxValueBytes = -1 }},
+		{"batch too small", func(c *jlite.Config) { c.Limits.MaxBatchBytes = c.Limits.MaxRequestBytes - 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := testConfig()
+			c := testkit.Config()
 			tc.edit(&c)
-			if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			if err := c.Validate(); !errors.Is(err, jlite.ErrInvalidConfig) {
 				t.Fatalf("Validate = %v, want invalid config", err)
 			}
 		})
@@ -48,7 +43,7 @@ func TestConfigRejectsConflictingAssignments(t *testing.T) {
 
 func TestNamespaceRejectsUnsafeNames(t *testing.T) {
 	for _, name := range []string{"", "a.b", "*", "a>", "a b", "a\n", "a/b", "a\\b", "a\x00", "é", "-a"} {
-		c := testConfig()
+		c := testkit.Config()
 		c.Namespaces[0].Namespace = name
 		if err := c.Validate(); err == nil {
 			t.Errorf("accepted namespace %q", name)
@@ -57,31 +52,31 @@ func TestNamespaceRejectsUnsafeNames(t *testing.T) {
 }
 
 func TestConfiguredOwnerWritesAndAssignedNodesRead(t *testing.T) {
-	c := testConfig()
-	r := WriteRequest{RequestID: "request-1", Namespace: "project:alpha", Mutations: []Mutation{{Operation: Put, Key: "document", Value: []byte("hello")}}}
+	c := testkit.Config()
+	r := jlite.WriteRequest{RequestID: "request-1", Namespace: "project:alpha", Mutations: []jlite.Mutation{{Operation: jlite.Put, Key: "document", Value: []byte("hello")}}}
 	if err := c.ValidateWrite(r); err != nil {
 		t.Fatal(err)
 	}
 	c.NodeID = "replica"
-	if err := c.ValidateWrite(r); !errors.Is(err, ErrNotOwner) {
+	if err := c.ValidateWrite(r); !errors.Is(err, jlite.ErrNotOwner) {
 		t.Fatalf("replica write = %v", err)
 	}
-	if err := c.ValidateRead(ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key}); err != nil {
+	if err := c.ValidateRead(jlite.ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key}); err != nil {
 		t.Fatal(err)
 	}
 	c.NodeID = "other"
-	if err := c.ValidateRead(ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key}); !errors.Is(err, ErrNotAssigned) {
+	if err := c.ValidateRead(jlite.ReadRequest{Namespace: r.Namespace, Key: r.Mutations[0].Key}); !errors.Is(err, jlite.ErrNotAssigned) {
 		t.Fatalf("unassigned read = %v", err)
 	}
 	c.NodeID = "owner"
 	r.Namespace = "missing"
-	if err := c.ValidateWrite(r); !errors.Is(err, ErrUnknownNamespace) {
+	if err := c.ValidateWrite(r); !errors.Is(err, jlite.ErrUnknownNamespace) {
 		t.Fatalf("unknown namespace write = %v", err)
 	}
 }
 
 func TestDefaultLimitsAreBounded(t *testing.T) {
-	l := DefaultLimits()
+	l := jlite.DefaultLimits()
 	if l.MaxKeyBytes != 256 || l.MaxValueBytes != 64<<10 || l.MaxRequestBytes != 128<<10 ||
 		l.MaxBatchOperations != 500 || l.MaxBatchBytes != 1<<20 || l.BatchWait != 0 {
 		t.Fatalf("unexpected defaults: %+v", l)

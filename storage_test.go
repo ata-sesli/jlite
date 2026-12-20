@@ -1,4 +1,4 @@
-package jlite
+package jlite_test
 
 import (
 	"errors"
@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	"jlite/internal/testkit"
 )
 
 func TestZovaTransactionsSurviveReopen(t *testing.T) {
@@ -38,7 +39,7 @@ func TestZovaTransactionsSurviveReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := queryInt(t, db, "PRAGMA synchronous"); got != 2 {
+	if got := testkit.QueryInt(t, db, "PRAGMA synchronous"); got != 2 {
 		t.Fatalf("synchronous = %d, want FULL (2)", got)
 	}
 	if err := db.BeginImmediate(); err != nil {
@@ -51,10 +52,10 @@ func TestZovaTransactionsSurviveReopen(t *testing.T) {
 	if err := db.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if got := queryInt(t, db, "SELECT count(*) FROM records"); got != 0 {
+	if got := testkit.QueryInt(t, db, "SELECT count(*) FROM records"); got != 0 {
 		t.Fatalf("rollback left %d records", got)
 	}
-	if got := queryInt(t, db, "SELECT sequence FROM progress"); got != 0 {
+	if got := testkit.QueryInt(t, db, "SELECT sequence FROM progress"); got != 0 {
 		t.Fatalf("rollback left sequence %d", got)
 	}
 	if err := db.BeginImmediate(); err != nil {
@@ -75,10 +76,10 @@ func TestZovaTransactionsSurviveReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := queryInt(t, db, "SELECT sequence FROM progress"); got != 1 {
+	if got := testkit.QueryInt(t, db, "SELECT sequence FROM progress"); got != 1 {
 		t.Fatalf("reopened sequence = %d, want 1", got)
 	}
-	if got := queryInt(t, db, "SELECT count(*) FROM records WHERE id = 1 AND value = x'0001ff'"); got != 1 {
+	if got := testkit.QueryInt(t, db, "SELECT count(*) FROM records WHERE id = 1 AND value = x'0001ff'"); got != 1 {
 		t.Fatalf("reopened matching records = %d, want 1", got)
 	}
 }
@@ -97,7 +98,7 @@ func TestZovaReturnsTypedErrors(t *testing.T) {
 	if !errors.As(err, &zerr) || zerr.Status != zova.StatusConstraint {
 		t.Fatalf("duplicate key error = %v, want typed constraint error", err)
 	}
-	if got := queryInt(t, db, "SELECT count(*) FROM records"); got != 1 {
+	if got := testkit.QueryInt(t, db, "SELECT count(*) FROM records"); got != 1 {
 		t.Fatalf("failed insert changed record count to %d", got)
 	}
 	if err := db.Close(); err != nil {
@@ -130,26 +131,4 @@ func insertRecord(t *testing.T, db *zova.DB, id int64, value []byte) {
 	if err != nil || step != zova.StepDone {
 		t.Fatalf("insert step = %v, %v", step, err)
 	}
-}
-
-func queryInt(t *testing.T, db *zova.DB, sql string) int64 {
-	t.Helper()
-	stmt, err := db.Prepare(sql)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := stmt.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	step, err := stmt.Step()
-	if err != nil || step != zova.StepRow {
-		t.Fatalf("query step = %v, %v", step, err)
-	}
-	value, err := stmt.ColumnInt64(0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return value
 }

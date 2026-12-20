@@ -37,7 +37,7 @@ func ParseConfig(data []byte, node string) (Config, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return Config{}, fmt.Errorf("%w: trailing data", ErrInvalidConfig)
 	}
-	c := Config{ClusterID: f.ClusterID, NodeID: node, Nodes: f.Nodes, Namespaces: f.Namespaces, Limits: DefaultLimits()}.normalized()
+	c := Config{ClusterID: f.ClusterID, NodeID: node, Nodes: f.Nodes, Namespaces: f.Namespaces, Limits: DefaultLimits()}.Normalized()
 	for _, limit := range []struct {
 		from *int
 		to   *int

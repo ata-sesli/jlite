@@ -14,11 +14,12 @@ import (
 	"time"
 
 	"jlite"
+	"jlite/cluster"
 )
 
 func TestLocalSocketWriteStatusReadAndShutdown(t *testing.T) {
-	o := jlite.DefaultNodeOptions()
-	n, err := jlite.OpenRuntime(t.TempDir(), demoConfig("owner"), o)
+	o := cluster.DefaultNodeOptions()
+	n, err := cluster.OpenRuntime(t.TempDir(), demoConfig("owner"), o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +119,7 @@ func TestLocalSocketWriteStatusReadAndShutdown(t *testing.T) {
 }
 
 // startSocket serves n on a fresh control socket until the test ends.
-func startSocket(t *testing.T, n *jlite.Runtime) string {
+func startSocket(t *testing.T, n *cluster.Runtime) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "jlite-sock-")
 	if err != nil {
@@ -146,7 +147,7 @@ func TestControlRowsStoresSearchAndSchema(t *testing.T) {
 		{Namespace: "alpha", Owner: "owner", Stores: vectors, Tables: []jlite.TableSpec{users}},
 		{Namespace: "beta", Owner: "owner", Stores: vectors},
 	}}
-	n, err := jlite.OpenRuntime(t.TempDir(), cfg, jlite.DefaultNodeOptions())
+	n, err := cluster.OpenRuntime(t.TempDir(), cfg, cluster.DefaultNodeOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

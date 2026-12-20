@@ -1,29 +1,15 @@
-package jlite
+package jlite_test
 
 import (
 	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sort"
 	"testing"
 	"time"
+
+	"jlite/internal/testkit"
 )
-
-type benchmarkPercentiles struct{ P50MS, P95MS, P99MS float64 }
-
-func benchmarkLatency(values []time.Duration) benchmarkPercentiles {
-	if len(values) == 0 {
-		return benchmarkPercentiles{}
-	}
-	copy := append([]time.Duration(nil), values...)
-	sort.Slice(copy, func(i, j int) bool { return copy[i] < copy[j] })
-	rank := func(p int) float64 {
-		i := (len(copy)*p+99)/100 - 1
-		return float64(copy[i]) / float64(time.Millisecond)
-	}
-	return benchmarkPercentiles{rank(50), rank(95), rank(99)}
-}
 
 type callTiming struct {
 	Calls   int
@@ -32,7 +18,7 @@ type callTiming struct {
 
 type diagnosticTiming struct {
 	callTiming
-	Latency benchmarkPercentiles
+	Latency testkit.BenchmarkPercentiles
 }
 
 func summarizeDiagnosticTiming(values []time.Duration) diagnosticTiming {
@@ -40,7 +26,7 @@ func summarizeDiagnosticTiming(values []time.Duration) diagnosticTiming {
 	for _, x := range values {
 		total += x
 	}
-	return diagnosticTiming{callTiming{len(values), float64(total) / float64(time.Millisecond)}, benchmarkLatency(values)}
+	return diagnosticTiming{callTiming{len(values), float64(total) / float64(time.Millisecond)}, testkit.BenchmarkLatency(values)}
 }
 
 func TestDurableStorageDiagnostic(t *testing.T) {

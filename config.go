@@ -87,7 +87,7 @@ type NamespacePolicy struct {
 	Recovery         string `json:"recovery"`
 }
 
-func (p NamespacePolicy) normalized() NamespacePolicy {
+func (p NamespacePolicy) Normalized() NamespacePolicy {
 	if p.Replication == "" {
 		p.Replication = "owner-standby"
 	}
@@ -103,8 +103,10 @@ func (p NamespacePolicy) normalized() NamespacePolicy {
 	return p
 }
 
-func (a Assignment) validatePolicy() error {
-	p := a.Policy.normalized()
+// ValidatePolicy checks the namespace's durability policy against its
+// replicas: every policy but local writes and reads needs a replica.
+func (a Assignment) ValidatePolicy() error {
+	p := a.Policy.Normalized()
 	remote := p.Write == "replicated" || p.Write == "applied"
 	if (p.Read == "at_least" || p.Write != "local") && len(a.Replicas) == 0 {
 		return fmt.Errorf("%w: %q needs a native replication history", ErrInvalidConfig, a.Namespace)
@@ -133,12 +135,14 @@ type Config struct {
 	Limits     Limits
 }
 
-func (c Config) normalized() Config {
+// Normalized returns a copy of c that shares no slices with it, with each
+// policy's defaults filled in.
+func (c Config) Normalized() Config {
 	c.Nodes = slices.Clone(c.Nodes)
 	c.Namespaces = slices.Clone(c.Namespaces)
 	for i, a := range c.Namespaces {
 		c.Namespaces[i].Replicas = slices.Clone(a.Replicas)
-		c.Namespaces[i].Policy = a.Policy.normalized()
+		c.Namespaces[i].Policy = a.Policy.Normalized()
 		c.Namespaces[i].Stores = slices.Clone(a.Stores)
 		c.Namespaces[i].Tables = slices.Clone(a.Tables)
 		c.Namespaces[i].Tracking = slices.Clone(a.Tracking)
@@ -161,7 +165,7 @@ func (c Config) normalized() Config {
 // Validate rejects unknown identities, unsafe subject tokens, duplicate
 // assignments, and invalid limits. It does not authenticate NATS publishers.
 func (c Config) Validate() error {
-	if c.ClusterID != "" && !validID(c.ClusterID) {
+	if c.ClusterID != "" && !ValidID(c.ClusterID) {
 		return ErrInvalidConfig
 	}
 	if err := c.Limits.validate(); err != nil {
@@ -169,7 +173,7 @@ func (c Config) Validate() error {
 	}
 	nodes := make(map[string]bool, len(c.Nodes))
 	for _, node := range c.Nodes {
-		if !validID(node) || nodes[node] {
+		if !ValidID(node) || nodes[node] {
 			return fmt.Errorf("%w: invalid or duplicate node %q", ErrInvalidConfig, node)
 		}
 		nodes[node] = true
@@ -179,14 +183,14 @@ func (c Config) Validate() error {
 	}
 	namespaces := make(map[string]bool, len(c.Namespaces))
 	for _, a := range c.Namespaces {
-		if !validID(a.Namespace) || namespaces[a.Namespace] || !nodes[a.Owner] {
+		if !ValidID(a.Namespace) || namespaces[a.Namespace] || !nodes[a.Owner] {
 			return fmt.Errorf("%w: invalid namespace, duplicate assignment, or unknown owner for %q", ErrInvalidConfig, a.Namespace)
 		}
 		namespaces[a.Namespace] = true
-		if err := a.validatePolicy(); err != nil {
+		if err := a.ValidatePolicy(); err != nil {
 			return err
 		}
-		if err := a.schema().validate(); err != nil {
+		if err := a.Schema().Validate(); err != nil {
 			return err
 		}
 		for _, t := range a.Tables {
@@ -198,7 +202,7 @@ func (c Config) Validate() error {
 		// which can differ from the configured tables.
 		tracked := make(map[string]bool, len(a.Tracking))
 		for _, t := range a.Tracking {
-			if t.Table != "" && !validIdentifier(t.Table, 63) || tracked[t.Table] {
+			if t.Table != "" && !ValidIdentifier(t.Table, 63) || tracked[t.Table] {
 				return fmt.Errorf("%w: tracked table %q is invalid or repeated", ErrInvalidConfig, t.Table)
 			}
 			tracked[t.Table] = true
@@ -221,7 +225,8 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func (c Config) assignment(namespace string) (Assignment, error) {
+// Assignment validates c and returns the namespace's assignment.
+func (c Config) Assignment(namespace string) (Assignment, error) {
 	if err := c.Validate(); err != nil {
 		return Assignment{}, err
 	}
@@ -236,7 +241,7 @@ func (c Config) assignment(namespace string) (Assignment, error) {
 // ValidateWrite admits only valid requests addressed to the configured owner.
 // Admission does not apply or persist the request.
 func (c Config) ValidateWrite(r WriteRequest) error {
-	a, err := c.assignment(r.Namespace)
+	a, err := c.Assignment(r.Namespace)
 	if err != nil {
 		return err
 	}
@@ -246,16 +251,16 @@ func (c Config) ValidateWrite(r WriteRequest) error {
 	if err := r.Validate(c.Limits); err != nil {
 		return err
 	}
-	return a.schema().checkMutations(r.Mutations)
+	return a.Schema().CheckMutations(r.Mutations)
 }
 
 // ValidateRead admits local reads only on hosts assigned to the namespace.
 func (c Config) ValidateRead(r ReadRequest) error {
-	a, err := c.assignment(r.Namespace)
+	a, err := c.Assignment(r.Namespace)
 	if err != nil {
 		return err
 	}
-	if !a.hosts(c.NodeID) {
+	if !a.Hosts(c.NodeID) {
 		return ErrNotAssigned
 	}
 	if a.Policy.Read == "owner" && c.NodeID != a.Owner {
@@ -287,8 +292,8 @@ func (c Config) ValidateRead(r ReadRequest) error {
 			}
 			return nil
 		}
-		if len(r.PrimaryKey) != 0 || r.Limit < 0 || r.Limit > maxQueryRows {
-			return fmt.Errorf("%w: a query takes Where, After and a limit of 1 to %d rows", ErrInvalidRequest, maxQueryRows)
+		if len(r.PrimaryKey) != 0 || r.Limit < 0 || r.Limit > MaxQueryRows {
+			return fmt.Errorf("%w: a query takes Where, After and a limit of 1 to %d rows", ErrInvalidRequest, MaxQueryRows)
 		}
 		return nil
 	}
@@ -299,8 +304,8 @@ func (c Config) ValidateRead(r ReadRequest) error {
 }
 
 func validateObjectRead(r ReadRequest, l Limits) error {
-	_, ok := parseContentID(r.Object)
-	ok = ok && (r.Store == "" || validIdentifier(r.Store, 32))
+	_, ok := ParseContentID(r.Object)
+	ok = ok && (r.Store == "" || ValidIdentifier(r.Store, 32))
 	ok = ok && r.Collection == "" && len(r.Vector) == 0 && r.Graph == "" && r.Direction == "" && r.Depth == 0 && r.EdgeType == ""
 	if !ok || r.Table != "" || r.Key != "" || len(r.PrimaryKey) != 0 || len(r.Where) != 0 || len(r.After) != 0 || r.Limit != 0 ||
 		r.Length < 0 || r.Length > l.MaxValueBytes || r.Manifest && (r.Offset != 0 || r.Length != 0) {
@@ -309,7 +314,8 @@ func validateObjectRead(r ReadRequest, l Limits) error {
 	return nil
 }
 
-func (a Assignment) hosts(node string) bool {
+// Hosts reports whether node owns or replicates the namespace.
+func (a Assignment) Hosts(node string) bool {
 	if node == a.Owner {
 		return true
 	}
@@ -321,7 +327,9 @@ func (a Assignment) hosts(node string) bool {
 	return false
 }
 
-func validID(id string) bool {
+// ValidID reports whether id is a valid node, request or stream ID: 1 to 128
+// ASCII letters and digits, with -, _ and : allowed after the first.
+func ValidID(id string) bool {
 	if len(id) == 0 || len(id) > 128 {
 		return false
 	}

@@ -7,8 +7,12 @@ import (
 
 // ProtocolVersion identifies opaque native transfers and the controller format.
 const ProtocolVersion = 3
+
 const OwnershipEpoch = 1
-const maxSequence = math.MaxInt64
+
+// MaxSequence bounds the stream sequences, revisions and positions jlite
+// accepts: the largest that SQLite stores as an integer.
+const MaxSequence = math.MaxInt64
 
 var (
 	ErrUnsupportedVersion = errors.New("unsupported protocol version")

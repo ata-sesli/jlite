@@ -154,7 +154,7 @@ func (r WriteRequest) Validate(l Limits) error {
 	if err := l.validate(); err != nil {
 		return err
 	}
-	if !validID(r.RequestID) || !validID(r.Namespace) {
+	if !ValidID(r.RequestID) || !ValidID(r.Namespace) {
 		return fmt.Errorf("%w: invalid request or namespace identity", ErrInvalidRequest)
 	}
 	if len(r.Mutations) == 0 {
@@ -184,9 +184,9 @@ func (r WriteRequest) Validate(l Limits) error {
 	return nil
 }
 
-// normalized returns a copy that shares no memory with r, with nil and empty
+// Normalized returns a copy that shares no memory with r, with nil and empty
 // values made identical.
-func (r WriteRequest) normalized() WriteRequest {
+func (r WriteRequest) Normalized() WriteRequest {
 	mutations := make([]Mutation, len(r.Mutations))
 	for i, m := range r.Mutations {
 		m.Value = normalizedValue(m.Value)
@@ -236,7 +236,7 @@ func (r WriteRequest) Fingerprint(l Limits) (string, error) {
 	payload := struct {
 		Namespace string     `json:"namespace"`
 		Mutations []Mutation `json:"mutations"`
-	}{r.Namespace, r.normalized().Mutations}
+	}{r.Namespace, r.Normalized().Mutations}
 	wire, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
@@ -252,7 +252,7 @@ func RetryResult(r WriteRequest, stored StoredWrite, l Limits) (WriteResult, err
 	if err != nil {
 		return WriteResult{}, err
 	}
-	if stored.Result.Sequence == 0 || stored.Result.Sequence > maxSequence {
+	if stored.Result.Sequence == 0 || stored.Result.Sequence > MaxSequence {
 		return WriteResult{}, fmt.Errorf("%w: invalid stored result position", ErrInvalidRequest)
 	}
 	if r.RequestEpoch != stored.RequestEpoch || r.RequestID != stored.RequestID || r.Namespace != stored.Result.Namespace || fingerprint != stored.Fingerprint {
@@ -326,18 +326,12 @@ type ReadResult struct {
 	AppliedSequence uint64
 }
 
-func (r WriteRequest) relational() bool {
-	for _, m := range r.Mutations {
-		if m.Table != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func validateKey(key string, l Limits) error {
 	if len(key) == 0 || len(key) > l.MaxKeyBytes || !utf8.ValidString(key) || strings.ContainsRune(key, 0) {
 		return fmt.Errorf("%w: key must be nonempty UTF-8 without NUL within the byte limit", ErrInvalidRequest)
 	}
 	return nil
 }
+
+// MaxQueryRows bounds the rows of one query page.
+const MaxQueryRows = 1000

@@ -840,61 +840,26 @@ Establish operational correctness and measurable performance. Add diagnostics an
 
 Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) to inform engine requirements. Qualify JLite separately for network and distributed failures.
 
-## 7. Proposed Go project structure
+## 7. Go project structure
 
-Keep the existing flat package structure during the initial replication rewrite. Introduce internal packages gradually as distributed coordination grows.
+The public data types sit at the root, and the implementation sits in packages that depend on it. Dependencies run one way: `jlite` ← `internal/engine` ← `cluster` ← `cmd/jlite`.
 
 ```text
 jlite/
-├── cmd/
-│   └── jlite/
-│       └── main.go
+├── cmd/jlite/          CLI: serve, ctl and the control socket
+├── cluster/            Runtime, Node, Subscription; replication, placement,
+│                       authority, switchover, failover, transactions, forwarding
 ├── internal/
-│   ├── storage/
-│   │   ├── database.go
-│   │   ├── namespace.go
-│   │   ├── writer.go
-│   │   └── reader.go
-│   ├── replication/
-│   │   ├── producer.go
-│   │   ├── publisher.go
-│   │   ├── standby.go
-│   │   ├── bootstrap.go
-│   │   ├── retention.go
-│   │   └── recovery.go
-│   ├── transport/
-│   │   ├── nats.go
-│   │   ├── jetstream.go
-│   │   ├── envelope.go
-│   │   └── framing.go
-│   ├── cluster/
-│   │   ├── membership.go
-│   │   ├── placement.go
-│   │   ├── ownership.go
-│   │   ├── fencing.go
-│   │   └── reconciliation.go
-│   ├── transaction/
-│   │   ├── coordinator.go
-│   │   ├── participant.go
-│   │   ├── decision.go
-│   │   └── recovery.go
-│   ├── changes/
-│   │   ├── consumer.go
-│   │   └── publisher.go
-│   └── diagnostics/
-│       ├── status.go
-│       └── metrics.go
+│   ├── engine/         Writer, schema and SQL, bound stores, change tracking
+│   └── testkit/        configurations and broker helpers shared by tests
 ├── benchmarks/
 ├── scripts/
-├── config.go
-├── client.go
-├── node.go
-├── request.go
-├── transaction.go
+├── *.go                package jlite: Config, requests, results, errors,
+│                       limits and validation; no Zova or NATS import
 └── go.mod
 ```
 
-Keep the public package small and application-oriented.
+Keep the public package small and application-oriented. Root tests are the external package `jlite_test`.
 
 ## 8. Existing JLite code disposition
 

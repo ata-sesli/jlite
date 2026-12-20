@@ -151,6 +151,28 @@ func (n *Node) maintainSource(ctx context.Context) (bool, error) {
 // not publish. Nothing can be published past it, and the message was never
 // applied. The next pass finds the stream lost and rebuilds it from a fresh
 // export, which standbys install. The error stays visible for that pass.
+// dropRetired deletes the envelope, bootstrap and acknowledgement streams of
+// the history a successor took over from. Standbys of that lineage install
+// the successor's history instead, so nothing reads them again, and each
+// stream would otherwise keep its storage reservation. It is best effort: a
+// stream already gone or a broker that denies the delete leaves the open
+// unaffected.
+func (l *replicationLink) dropRetired(ctx context.Context) {
+	cut, err := engine.DecodeToken(l.base.grant.Cut)
+	if err != nil {
+		return
+	}
+	ns := l.base.namespace
+	retired := transferID{namespace: ns, history: cut.HistoryID}
+	// The retired lineage's bootstrap is the namespace's initial one or
+	// the one named by its own grant.
+	initial := transferID{namespace: ns, bootstrap: true}
+	lineage := transferID{namespace: ns, bootstrap: true, grant: &jlite.SuccessorGrant{History: cut.HistoryID}}
+	for _, name := range []string{retired.streamName(), retired.ackStream(), initial.streamName(), lineage.streamName()} {
+		_ = l.js.DeleteStream(ctx, name)
+	}
+}
+
 func (l *replicationLink) dropForeign(ctx context.Context, err error) error {
 	if !errors.Is(err, errForeignFragment) {
 		return err

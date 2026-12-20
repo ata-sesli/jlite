@@ -617,7 +617,8 @@ JLite does not install ACLs.
   `_JLITE_REPLY.<node>.>` inbox.
 - Only the owner creates the three streams, updates the bootstrap manifest,
   purges covered bootstrap and envelope prefixes, deletes an envelope stream
-  holding a message it did not publish, and publishes to
+  holding a message it did not publish, deletes the three streams of the
+  history it took over as a successor, and publishes to
   `jlite.v3.bootstrap.<namespace>.<history>` and
   `jlite.v3.replication.<namespace>.<history>`.
 - A standby publishes only to `jlite.v3.ack.<namespace>.<history>.<node>` with
@@ -673,6 +674,11 @@ with `NodeOptions.RefreshBytes`. The owner verifies the new upload and advertise
 its cut and cursor before pruning old frames. A returning standby behind that
 cursor verifies a replacement set, switches generations through controller
 Zova and resumes from the cut. Its old reader remains available during staging.
+
+A successor deletes the envelope, bootstrap and acknowledgement streams of the
+history it took over once it opens as owner, since standbys of that lineage
+install its new history instead. The delete is best effort; a broker that
+denies it leaves the streams and their storage reservations in place.
 
 Transport failures retry automatically, including a standby starting before the
 owner. A lost envelope stream can be rebuilt from a fresh export. An unexpected

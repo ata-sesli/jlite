@@ -278,6 +278,9 @@ func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) 
 			if err == nil {
 				_, err = l.openAcks(ctx)
 			}
+			if err == nil && p.Grant != nil {
+				l.dropRetired(ctx)
+			}
 		}
 		n.status.Published = l.number
 		n.status.SkippedThrough = l.binding.SkippedThrough

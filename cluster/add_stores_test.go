@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
@@ -178,6 +179,8 @@ func TestAddStoresReplicated(t *testing.T) {
 	p, err = a.NominateStandby(ctx, ns, "replica", p.Revision)
 	testkit.Check(t, err)
 	main := putKey(t, ctx, a, "k2", "v2")
+	previous, err := a.Status(ns)
+	testkit.Check(t, err)
 	testkit.Check(t, a.Drain(ctx))
 	cut, err := engine.DecodeToken(main.CommitToken)
 	testkit.Check(t, err)
@@ -196,6 +199,13 @@ func TestAddStoresReplicated(t *testing.T) {
 	}
 	if got := testkit.ReadObjectBytes(t, ctx, b.Read, "media", id, 0); !bytes.Equal(got, data) {
 		t.Fatal("successor object differs")
+	}
+	// The successor deleted the streams of the history it took over from.
+	retired := transferID{namespace: ns, history: previous.HistoryID}
+	for _, name := range []string{retired.streamName(), retired.ackStream(), transferID{namespace: ns, bootstrap: true}.streamName()} {
+		if _, err = js.Stream(ctx, name); !errors.Is(err, jetstream.ErrStreamNotFound) {
+			t.Errorf("retired stream %s: %v", name, err)
+		}
 	}
 	// The successor adds stores of its own.
 	if res, err = b.AddStores(ctx, ns, []jlite.StoreSpec{{Role: "graph"}}); err != nil || res.Version != 2 {

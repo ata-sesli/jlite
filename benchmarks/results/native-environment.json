@@ -1,0 +1,31 @@
+{
+  "Date": "2026-12-20",
+  "OS": {
+    "distribution": "fedora",
+    "variant": "xfce",
+    "version": "45"
+  },
+  "Kernel": "7.2.15-300.fc45.x86_64",
+  "Architecture": "amd64",
+  "CPU": "Intel Core i7-6700HQ, 2.60 GHz, 8 logical CPUs",
+  "MemoryBytes": 12410167296,
+  "PodmanClient": "6.1.3",
+  "PodmanEngine": "6.1.3",
+  "Rootless": true,
+  "ContainerImage": "localhost/jlite-dev:zig017",
+  "ContainerImageID": "e950e3134e34c1759e6105b982d2c91bd57c056370dd1395585add748811221d",
+  "ContainerLimits": "none: no CPU quota, memory limit or GOMAXPROCS override",
+  "GoVersion": "go1.27.1",
+  "Zig": "0.17.0",
+  "Zova": "66438e571bf95ad740e30804c666d2dafcae95eb (2.0.0-alpha.1, format 16)",
+  "NATSServer": "2.15.0, embedded, file storage, SyncAlways",
+  "NATSClient": "1.54.0",
+  "GraphDriver": "overlay",
+  "DataFilesystem": "btrfs (container overlay on /home); test temporary directories",
+  "Networking": "authenticated embedded NATS over loopback",
+  "SourceRevision": "5787479a7d9b84e76b4b209894c6527896794aa3 with uncommitted changes; see native-source.sha256",
+  "Command": "JLITE_BENCHMARK_OUTPUT=/src/benchmarks/results/native.json sh scripts/go.sh test -count=1 -timeout=1800s -run TestBenchmarkMatrix -v .",
+  "RaceDetector": false,
+  "Seconds": 436.4,
+  "Isolation": "Shared host; no other test or build jobs ran during the measurement."
+}

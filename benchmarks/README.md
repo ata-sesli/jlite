@@ -1,4 +1,10 @@
-# Batching measurements
+# Benchmarks
+
+[native.md](native.md) holds the current measurements: the 15-row Phase 12
+matrix on native Zova replication, with its harness `TestBenchmarkMatrix`.
+The rest of this directory measures the retired implementation.
+
+## Batching measurements
 
 The October 8, 2026 Fedora run completed 42 isolated samples: three repetitions
 of six payload/arrival combinations in each transaction mode, plus six overload
@@ -11,7 +17,7 @@ arrival rates, throughput stayed near the imposed rate; latency generally s
 increased with the collection window. These measurements concern the keyed-put
 prototype and its explicit writer/publisher/consumer APIs.
 
-## Historical results
+### Historical results
 
 These measurements describe the retired replication implementation. The
 benchmark runners were removed with that code. The commands in the linked
@@ -27,7 +33,7 @@ The source revision was `a3517f54512d5c33a2ece599f25c99898100bb09` with the
 benchmark changes uncommitted. The checksum file identifies those measured
 sources. The run took 665 seconds, excluding image verification/build.
 
-## Workload and controls
+### Workload and controls
 
 The host was Fedora 44, Linux/amd64, Intel Core i7-6700HQ at 2.60 GHz with eight
 logical CPUs and about 11.6 GiB RAM. Podman engine 5.8.4/client 6.1.0 used btrfs
@@ -70,7 +76,7 @@ The driver calls the lower-level APIs directly, without the demo's control-socke
 overhead or Node's idle/retry loop. Lag includes the deliberately accumulated
 backlog, so it is not an application's continuously running replication SLA.
 
-## Local burst results
+### Local burst results
 
 Each number is the median of three runs. Ranges show minimum–maximum local
 throughput. P95 is the median of the three per-run nearest-rank P95s, rather
@@ -88,7 +94,7 @@ byte-limited: observed maximum 47 operations, while smaller payloads reached the
 500-operation ceiling. Throughput variance was substantial, particularly for
 64-byte batches, so the ratios should not be treated as universal speedups.
 
-## Low-rate results
+### Low-rate results
 
 Both modes achieved approximately 98–100 operations/second against the
 100/second offer. Collection produced much smaller batches.
@@ -103,7 +109,7 @@ The 16 KiB low-rate results did not show the same latency direction as smaller
 values. Across all cases, batching changed transaction grouping and queueing;
 it did not increase the imposed low arrival rate.
 
-## Publication and recovery
+### Publication and recovery
 
 These are medians for draining the 1,024-write burst backlog. Publication/replica
 ages are measured from each successful local response to observed publication
@@ -121,7 +127,7 @@ at a time with retained-history verification. Local transaction batching does
 not remove that serial publication path. Offline replica batching improved
 catch-up by roughly 5.1–5.5× in the median comparisons.
 
-## Overload, memory and storage
+### Overload, memory and storage
 
 The overload workload offered requests from 128 callers for 1.5 seconds while
 publication stayed paused. Both modes used 64 admitted operations, 1 MiB admitted
@@ -157,7 +163,7 @@ indefinitely. Replacing or deleting a key does not bound historical metadata;
 budget by total logical write count as well as live data size. Stream/outbox
 payload limits do not bound SQLite indexes, WAL, free pages or this ledger.
 
-## Scope
+### Scope
 
 This measures one owner namespace and two replicas on one Fedora host, over
 loopback with a single file-backed JetStream server and recoverable disks. It

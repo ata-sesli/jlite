@@ -210,7 +210,7 @@ func TestIndexSwitchover(t *testing.T) {
 	}
 	saved, err := b.Backup(ctx, ns, filepath.Join(t.TempDir(), "standby.zova"))
 	checkNative(t, err)
-	if saved.Sequence != mark.Sequence || len(saved.Stores) != 0 { // a default store is copied inline
+	if saved.Sequence != mark.Sequence || len(saved.Stores) != 1 || saved.Stores[0].Name != "default" {
 		t.Fatalf("standby backup %+v, want sequence %d", saved, mark.Sequence)
 	}
 

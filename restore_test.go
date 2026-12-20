@@ -84,6 +84,49 @@ func TestRestoreCreatesNamespace(t *testing.T) {
 	}
 }
 
+// A backup of stores all named default copies each store into its own file
+// with its request ledger, so it restores like any other.
+func TestRestoreDefaultStores(t *testing.T) {
+	cfg := schemaConfig()
+	cfg.Namespaces[0].Stores = []StoreSpec{{Role: "vector", Name: "default"}, {Role: "object", Name: "default"}}
+	ns := cfg.Namespaces[0].Namespace
+	r, err := OpenRuntime(t.TempDir(), cfg, DefaultNodeOptions())
+	checkNative(t, err)
+	ctx := t.Context()
+	object := ObjectID([]byte("photo"))
+	put := WriteRequest{RequestID: "photo", Namespace: ns, Mutations: []Mutation{{Operation: ObjectPut, Key: object, Value: []byte("photo")}}}
+	first, err := r.Write(ctx, put)
+	checkNative(t, err)
+	backup := filepath.Join(t.TempDir(), "alpha.zova")
+	saved, err := r.Backup(ctx, ns, backup)
+	checkNative(t, err)
+	checkNative(t, r.Close())
+	stores := map[string]uint64{}
+	for _, p := range saved.Stores {
+		stores[p.Role+"/"+p.Name] = p.Sequence
+	}
+	if len(stores) != 2 || stores["object/default"] != first.Sequence {
+		t.Fatalf("backup %+v", saved)
+	}
+
+	cfg.Namespaces[0].Namespace = "project:restored"
+	cfg.Namespaces[0].Restore = backup
+	r, err = OpenRuntime(t.TempDir(), cfg, DefaultNodeOptions())
+	checkNative(t, err)
+	defer r.Close()
+	put.Namespace = "project:restored"
+	got, err := r.Get(ReadRequest{Namespace: put.Namespace, Store: "default", Object: object, Length: 16})
+	if err != nil || string(got.Value) != "photo" {
+		t.Fatalf("restored object: %+v %v", got, err)
+	}
+	// The store's request ledger came along: the request is known, and under
+	// the namespace's new name it is a different request, so it conflicts
+	// instead of writing again.
+	if again, err := r.Write(ctx, put); !errors.Is(err, ErrRequestConflict) {
+		t.Fatalf("retry after restore: %+v %v", again, err)
+	}
+}
+
 func TestRestoreRejectsMismatchedBackups(t *testing.T) {
 	backup, _, _ := backupSource(t)
 	for name, edit := range map[string]func(*Assignment){

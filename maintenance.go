@@ -532,7 +532,9 @@ func (r *Runtime) Backup(ctx context.Context, namespace, destination string) (re
 	if err != nil {
 		return result, err
 	}
-	err = db.BackupToWithProgress(destination, zova.BackupOptions{}, func(zova.Progress) error {
+	// StoreFiles copies each store into its own file even when all are named
+	// default, so their request ledgers come along.
+	err = db.BackupToWithProgress(destination, zova.BackupOptions{StoreFiles: true}, func(zova.Progress) error {
 		select {
 		case <-r.stop:
 			return ErrNodeClosed

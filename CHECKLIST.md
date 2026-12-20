@@ -6,8 +6,10 @@ item when its code and tests are on `main`.
 
 ## Phase 0 — Clean foundation
 
-- [ ] Run the suite on each supported platform and record that
-  replication-capable CWAL works there. Fedora only until macOS or Windows is
+- [x] Run the suite on each supported platform and record that
+  replication-capable CWAL works there. Fedora 45 (Linux/amd64, Podman)
+  passes the full race suite with native replication, recorded in the README
+  under "Supported platforms". Fedora only until macOS or Windows is
   requested.
 
 ## Phase 1 — Local namespace engine
@@ -21,8 +23,8 @@ item when its code and tests are on `main`.
 - [x] Keep the writer healthy on `Busy`, `Conflict` and backpressure; retry a
   conflicting batch whole.
 - [x] Run one batching writer per store member (Phase 10: object stores).
-- [ ] Measure read latency under writes and same-member versus disjoint-member
-  writers (Phase 12 benchmarks 14 and 15).
+- [x] Measure read latency under writes and same-member versus disjoint-member
+  writers (Phase 12 benchmarks 14 and 15). [benchmarks/native.md](benchmarks/native.md).
 
 ## Phase 3 — Distributed transport
 
@@ -142,9 +144,10 @@ item when its code and tests are on `main`.
   owner's configuration seeds the namespace when it is created; standbys
   bootstrap from it. `TestRestoreCreatesNamespace`,
   `TestRestoreRejectsMismatchedBackups`, `TestRestoreIntoCluster`.
-- [ ] Backups keep store request ledgers when every store is named `default`
-  (Zova inlines such stores without their member tables), so such backups
-  can be restored.
+- [x] Backups keep store request ledgers when every store is named `default`,
+  so such backups can be restored: backup and restore copy each store into
+  its own file (Zova's `StoreFiles`, from Zova 66438e5).
+  `TestRestoreDefaultStores`, `TestIndexSwitchover`.
 - [x] Move namespaces between nodes without draining the whole runtime:
   `DrainNamespace` (`ctl --namespace NS drain`) satisfies `Switchover` and
   `FenceOwner`; the runtime's other namespaces keep serving.
@@ -173,9 +176,14 @@ item when its code and tests are on `main`.
   tracking, ownership, recovery. `Runtime.Metrics`, `ctl metrics`,
   `serve --metrics-addr` (Prometheus text). `TestMetrics`,
   `TestTransactionAPI`, `TestNamespaceMove`, the CLI socket test.
-- [ ] Failure test: disk exhaustion.
-- [ ] Failure test: out-of-order envelope delivery.
-- [ ] Failure test: broker data loss.
+- [x] Failure test: disk exhaustion. `TestFailureDiskExhaustion`, opt-in with
+  a small dedicated filesystem (`JLITE_FULL_DISK`).
+- [x] Failure test: out-of-order envelope delivery.
+  `TestFailureOutOfOrderEnvelope`.
+- [x] Failure test: broker data loss. `TestFailureBrokerDataLoss`,
+  `TestFailureManagedBrokerDataLoss`.
 - [ ] Failure test: network partition across real hosts.
-- [ ] Failure test: expired change-tracking consumer.
-- [ ] Rerun all 15 benchmark rows on native replication.
+- [x] Failure test: expired change-tracking consumer.
+  `TestFailureExpiredTrackingConsumerAcrossRestart`.
+- [x] Rerun all 15 benchmark rows on native replication.
+  `TestBenchmarkMatrix`, [benchmarks/native.md](benchmarks/native.md).

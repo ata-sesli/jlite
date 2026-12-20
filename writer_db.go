@@ -203,7 +203,7 @@ func restoreSet(source, main, restoring string) (*zova.DB, error) {
 	if err = syncDir(filepath.Dir(main)); err != nil {
 		return nil, err
 	}
-	if err = zova.RestoreBackup(source, main); err != nil {
+	if err = zova.RestoreBackup(source, main, zova.RestoreOptions{StoreFiles: true}); err != nil {
 		return nil, fmt.Errorf("restore %s: %w", source, err)
 	}
 	db, err := zova.Open(main)

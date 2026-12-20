@@ -20,7 +20,7 @@ separate. There is no automatic migration.
 ## Build and test
 
 The Linux build pins Go **1.27.1** and Zig **0.17.0**. The Go v2 bindings
-and C ABI come from the same [Zova commit](https://github.com/ata-sesli/zova/commit/ba825e68288257c419f34fed6839ae94259a94f5)
+and C ABI come from the same [Zova commit](https://github.com/ata-sesli/zova/commit/66438e571bf95ad740e30804c666d2dafcae95eb)
 (**2.0.0-alpha.1**, format 16). The NATS Go client is **1.54.0** and the
 test server is **2.15.0**.
 
@@ -38,6 +38,18 @@ under `.local`. The Go wrapper selects that library and its matching headers.
 The controller uses plain WAL for its single database. Namespace databases
 require CWAL. Revalidate the integration against stable Zova 2.0 before
 relying on its guarantees.
+
+### Supported platforms
+
+Linux/amd64 on Fedora 45, through the Podman development image, is the only
+tested platform. There the full race suite passes, including native
+replication of CWAL namespaces. macOS and Windows are untested.
+
+Two tests are opt-in. `TestFailureDiskExhaustion` needs a small dedicated
+filesystem, such as `--mount type=tmpfs,destination=/full,tmpfs-size=128m`
+in Podman, named by `JLITE_FULL_DISK=/full`. `TestBenchmarkMatrix` runs the
+benchmark matrix in [benchmarks/native.md](benchmarks/native.md) when
+`JLITE_BENCHMARK_OUTPUT` names its results file.
 
 ## Run locally
 
@@ -613,8 +625,16 @@ Zova and resumes from the cut. Its old reader remains available during staging.
 Transport failures retry automatically, including a standby starting before the
 owner. A lost envelope stream can be rebuilt from a fresh export. An unexpected
 replacement, a different database or an invalid native history blocks replication.
+So does a foreign or out-of-turn message in the envelope stream: it is never
+applied, but the owner and standby stop at it until the operator deletes the
+envelope stream, which the owner rebuilds from a fresh export. If the broker
+loses its data, a static owner rebuilds every stream; a managed cluster loses
+its control stream too and refuses writes until it is restored. On a full
+disk the owner's writer fails stop: free space, then close and reopen it. The
+refresh export needs room for a full copy of the namespace.
 Investigate the original owner and controller before recovery. JLite never
-remints the history or promotes a standby on its own.
+remints the history, and promotes a standby on its own only with automatic
+failover enabled.
 
 Check `LastError` for replication problems. `Ready` refers to local availability.
 Compare `BootstrapCut`, `Published`, `Received` and `Applied` only within the same
@@ -648,9 +668,10 @@ Table queries use these indexes like any SQLite index.
 `Runtime.Backup(ctx, namespace, destination)` copies the namespace's database
 set at one snapshot to a new `.zova` path, on the owner or a standby, on its
 own handle. It never overwrites a file. The result names the request sequence
-the copy holds, and each store's. A namespace whose stores are all named
-`default` is copied into a single file: Zova inlines those stores without
-their request ledgers, so the result lists no stores. The copy has no
+the copy holds, and each store's. Each store is copied into its own file
+beside the destination, `<stem>.<kind>s.<name>.zova` (for example
+`alpha.objects.media.zova`), with its request ledger, even when every store
+is named `default`. Keep those files with the backup. The copy has no
 replication history.
 
 To restore a backup, declare a namespace the cluster has not used, with the
@@ -666,10 +687,11 @@ backup's absolute path on that node:
 When the owner creates the namespace, it copies the backup in instead of
 starting empty. The namespace keeps the backup's records, rows, objects,
 schema, request results and sequence, and takes its new name and a new
-database identity. Replication then starts as for any new namespace, and
-standbys bootstrap from the owner. The backup must bind the namespace's
-stores as separate stores, so a backup whose stores were all named `default`
-cannot be restored. The tables follow the same rule as reopening: at schema
+database identity. A request's identity includes its namespace, so
+retrying a request from before the backup under the new name fails with
+`ErrRequestConflict` instead of writing again. Replication then starts as for
+any new namespace, and standbys bootstrap from the owner. The backup's stores must be the
+namespace's stores. The tables follow the same rule as reopening: at schema
 version 0 they must match the backup's. A mismatch leaves the namespace
 offline; an interrupted restore starts over on the next open. Once the
 namespace exists, `restore` is ignored. Like `tracking`, it is read only from

@@ -213,3 +213,60 @@ func TestControlRowsStoresSearchAndSchema(t *testing.T) {
 		t.Fatalf("unknown field: %v", err)
 	}
 }
+
+func TestParseCtl(t *testing.T) {
+	stores := filepath.Join(t.TempDir(), "stores.json")
+	if err := os.WriteFile(stores, []byte(`[{"role":"graph","name":"social"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	valid := map[string]struct {
+		args  []string
+		flags command
+		want  command
+	}{
+		"bare":       {[]string{"namespaces"}, command{}, command{Operation: "namespaces"}},
+		"schema":     {[]string{"schema"}, command{Namespace: "alpha"}, command{Operation: "schema", Namespace: "alpha"}},
+		"get":        {[]string{"get", "doc", "7"}, command{CommitToken: "t", OwnershipEpoch: 2}, command{Operation: "get", Key: "doc", MinSequence: 7, CommitToken: "t", OwnershipEpoch: 2}},
+		"put":        {[]string{"put", "id", "doc", "v"}, command{RequestEpoch: 1}, command{Operation: "put", RequestID: "id", Key: "doc", Value: "v", RequestEpoch: 1}},
+		"switchover": {[]string{"switchover", "b", "3"}, command{}, command{Operation: "switchover", Standby: "b", Revision: 3}},
+		"promote":    {[]string{"promote", "4"}, command{}, command{Operation: "promote", Revision: 4}},
+		"changes":    {[]string{"changes", "sub", "users"}, command{}, command{Operation: "changes", Subscription: "sub", Table: "users"}},
+		"wait":       {[]string{"wait-applied", "tok"}, command{}, command{Operation: "wait-applied", CommitToken: "tok"}},
+	}
+	for name, tc := range valid {
+		c := tc.flags
+		if err := parseCtl(tc.args, &c); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got, _ := json.Marshal(c)
+		want, _ := json.Marshal(tc.want)
+		if string(got) != string(want) {
+			t.Fatalf("%s: %s, want %s", name, got, want)
+		}
+	}
+	c := command{}
+	if err := parseCtl([]string{"add-stores", stores}, &c); err != nil || len(c.Stores) != 1 || c.Stores[0].Name != "social" {
+		t.Fatalf("add-stores: %+v %v", c, err)
+	}
+	invalid := map[string]struct {
+		args  []string
+		flags command
+		want  string
+	}{
+		"empty":         {nil, command{}, "usage: jlite ctl"},
+		"epoch on get":  {[]string{"status"}, command{OwnershipEpoch: 1}, "--ownership-epoch requires"},
+		"token on put":  {[]string{"put", "id", "k", "v"}, command{CommitToken: "t"}, "--token requires get"},
+		"request epoch": {[]string{"get", "k"}, command{RequestEpoch: 1}, "--request-epoch requires"},
+		"revision":      {[]string{"promote", "0"}, command{}, "invalid assignment revision"},
+		"limit":         {[]string{"search", "0", stores}, command{}, "invalid search limit"},
+		"sequence":      {[]string{"get", "k", "x"}, command{}, "invalid minimum sequence"},
+		"arity":         {[]string{"status", "extra"}, command{}, "invalid control arguments"},
+		"file":          {[]string{"write", stores}, command{}, "invalid write JSON"},
+	}
+	for name, tc := range invalid {
+		c := tc.flags
+		if err := parseCtl(tc.args, &c); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: %v, want %q", name, err, tc.want)
+		}
+	}
+}

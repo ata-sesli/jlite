@@ -400,8 +400,7 @@ func (n *Node) noteAuthority() {
 		return
 	}
 	n.status.Confirmed, n.status.Revoked, n.authEnd = a.through.K, a.end != nil, a.end
-	close(n.link.changed)
-	n.link.changed = make(chan struct{})
+	n.link.changed.fire()
 }
 
 // waitConfirmed waits until a local commit is authoritative. A definite
@@ -410,7 +409,7 @@ func (n *Node) noteAuthority() {
 func (n *Node) waitConfirmed(ctx context.Context, pos zova.ReplicationPosition) error {
 	for {
 		n.mu.Lock()
-		confirmed, end, changed, history := n.status.Confirmed, n.authEnd, n.link.changed, n.status.HistoryID
+		confirmed, end, changed, history := n.status.Confirmed, n.authEnd, n.link.changed.wait(), n.status.HistoryID
 		n.mu.Unlock()
 		if pos.HistoryID != history {
 			return ErrIdentityMismatch

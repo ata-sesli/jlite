@@ -73,8 +73,8 @@ func checkZovaABI() error {
 
 // openWriterDB creates the namespace set with its bound stores, or reopens
 // it, and returns the schema in force: the configured one, or a later
-// version that extends it. Stores are bound before replication can be
-// enabled, which forbids it.
+// version that extends it. A new set binds its configured stores before
+// replication is enabled; Writer.addStores binds later ones.
 func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema, restore string) (*zova.DB, *os.File, string, namespaceSchema, error) {
 	if err := checkZovaABI(); err != nil {
 		return nil, nil, "", schema, err
@@ -104,12 +104,8 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema, re
 	case created:
 		db, err = zova.Create(absolute)
 		for _, st := range schema.Stores {
-			file := storePath(absolute, st)
 			if err == nil {
-				err = zova.CreateStore(storeRoles[st.Role], file)
-			}
-			if err == nil {
-				err = db.BindNamedStore(storeRoles[st.Role], st.Name, file)
+				err = createStore(db, absolute, st)
 			}
 		}
 	default:
@@ -129,52 +125,10 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema, re
 		err = adoptRestored(db, namespace, cfg)
 	}
 	if err == nil && created && !restored {
-		var id [16]byte
-		if _, err = rand.Read(id[:]); err == nil {
-			err = db.BeginImmediate()
-		}
-		if err == nil {
-			err = db.Exec(writerSchema)
-		}
-		for _, st := range schema.Stores {
-			if err == nil {
-				err = db.Exec(memberBookkeeping(storeSchema(st)))
-			}
-		}
-		for _, t := range schema.Tables {
-			if err == nil {
-				err = db.Exec(t.ddl())
-			}
-		}
-		if err == nil {
-			err = executeSQL(db, "INSERT INTO jlite_state VALUES(1,?,?,?,?,?,0,?)", int64(stateVersion), namespace, cfg.NodeID, cfg.NodeID, hex.EncodeToString(id[:]), schema.canonical())
-		}
-		if err == nil {
-			err = db.Commit()
-		}
-		if err != nil {
-			_ = db.Rollback()
-		}
+		err = initState(db, namespace, cfg, schema)
 	}
 	if err == nil {
-		var s WriterState
-		s, err = readWriterState(db)
-		if err == nil && (s.Namespace != namespace || s.NodeID != cfg.NodeID || s.Owner != cfg.NodeID) {
-			err = ErrIdentityMismatch
-		}
-		var live namespaceSchema
-		if err == nil {
-			live, err = parseSchema(s.schema)
-		}
-		if err == nil {
-			// Past version 0 the namespace's own schema rules. Stores are
-			// only added, after the configured ones.
-			configured := len(schema.Stores) <= len(live.Stores) && slices.Equal(live.Stores[:len(schema.Stores)], schema.Stores)
-			if e := live.validate(); e != nil || !configured || live.Version == 0 && live.canonical() != schema.canonical() {
-				err = errors.Join(ErrIdentityMismatch, e)
-			}
-		}
-		schema = live
+		schema, err = checkState(db, namespace, cfg, schema)
 	}
 	if err == nil && restored {
 		if err = os.Remove(restoring); err == nil {
@@ -189,6 +143,69 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema, re
 		return nil, nil, "", schema, err
 	}
 	return db, lock, absolute, schema, nil
+}
+
+// createStore creates a store file beside main and binds it to db.
+func createStore(db *zova.DB, main string, st StoreSpec) error {
+	file := storePath(main, st)
+	if err := zova.CreateStore(storeRoles[st.Role], file); err != nil {
+		return err
+	}
+	return db.BindNamedStore(storeRoles[st.Role], st.Name, file)
+}
+
+// initState creates the bookkeeping and tables of a new set in one
+// transaction, with a new database identity.
+func initState(db *zova.DB, namespace string, cfg Config, schema namespaceSchema) (err error) {
+	var id [16]byte
+	if _, err = rand.Read(id[:]); err == nil {
+		err = db.BeginImmediate()
+	}
+	if err == nil {
+		err = db.Exec(writerSchema)
+	}
+	for _, st := range schema.Stores {
+		if err == nil {
+			err = db.Exec(memberBookkeeping(storeSchema(st)))
+		}
+	}
+	for _, t := range schema.Tables {
+		if err == nil {
+			err = db.Exec(t.ddl())
+		}
+	}
+	if err == nil {
+		err = executeSQL(db, "INSERT INTO jlite_state VALUES(1,?,?,?,?,?,0,?)", int64(stateVersion), namespace, cfg.NodeID, cfg.NodeID, hex.EncodeToString(id[:]), schema.canonical())
+	}
+	if err == nil {
+		err = db.Commit()
+	}
+	if err != nil {
+		_ = db.Rollback()
+	}
+	return err
+}
+
+// checkState checks that the set is this node's namespace and returns the
+// schema in force: past version 0 the namespace's own, which may add stores
+// after the configured ones.
+func checkState(db *zova.DB, namespace string, cfg Config, configured namespaceSchema) (namespaceSchema, error) {
+	s, err := readWriterState(db)
+	if err != nil {
+		return namespaceSchema{}, err
+	}
+	if s.Namespace != namespace || s.NodeID != cfg.NodeID || s.Owner != cfg.NodeID {
+		return namespaceSchema{}, ErrIdentityMismatch
+	}
+	live, err := parseSchema(s.schema)
+	if err != nil {
+		return live, err
+	}
+	extends := len(configured.Stores) <= len(live.Stores) && slices.Equal(live.Stores[:len(configured.Stores)], configured.Stores)
+	if e := live.validate(); e != nil || !extends || live.Version == 0 && live.canonical() != configured.canonical() {
+		return live, errors.Join(ErrIdentityMismatch, e)
+	}
+	return live, nil
 }
 
 // restoreSet copies the backup at source into a new set at main, CWAL like

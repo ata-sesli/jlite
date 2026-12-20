@@ -68,8 +68,8 @@ type Writer struct {
 	pendingCount     int
 	pendingBytes     int
 
-	changeMu sync.Mutex
-	changed  chan struct{}
+	// changed fires on each commit of main or a store.
+	changed broadcast
 
 	// readMu guards the reader pool: readers hold it shared while a handle
 	// is checked out, so Close waits for them before closing the pool.
@@ -147,7 +147,7 @@ func openWriter(path, namespace string, cfg Config, options WriterOptions, manag
 	}
 	w := &Writer{managed: managed, db: db, lock: lock, path: absolute, cfg: cfg, schema: schema, namespace: namespace, options: options,
 		scope: zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedMain}},
-		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{})}
+		queue: make(chan *queuedWrite, options.MaxPendingOperations), stop: make(chan struct{}), done: make(chan struct{})}
 	go w.run()
 	return w, nil
 }
@@ -284,10 +284,7 @@ func (w *Writer) signal() {
 		w.parent.signal()
 		return
 	}
-	w.changeMu.Lock()
-	close(w.changed)
-	w.changed = make(chan struct{})
-	w.changeMu.Unlock()
+	w.changed.fire()
 }
 
 // changes returns a channel closed by the next commit. Capture it before
@@ -296,9 +293,7 @@ func (w *Writer) changes() <-chan struct{} {
 	if w.parent != nil {
 		return w.parent.changes()
 	}
-	w.changeMu.Lock()
-	defer w.changeMu.Unlock()
-	return w.changed
+	return w.changed.wait()
 }
 
 func (w *Writer) run() {

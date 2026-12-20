@@ -67,12 +67,15 @@ type replicationLink struct {
 	standby                 *zova.Standby
 	// readers serves standby reads. Reads share readMu; applying,
 	// installing a generation and closing hold it alone.
-	readers       *zova.Pool
-	readMu        sync.RWMutex
-	nc            *nats.Conn
-	js            jetstream.JetStream
-	cancel        context.CancelFunc
-	done, changed chan struct{}
+	readers *zova.Pool
+	readMu  sync.RWMutex
+	nc      *nats.Conn
+	js      jetstream.JetStream
+	cancel  context.CancelFunc
+	done    chan struct{}
+	// changed fires on each change of the node's status; it is used under
+	// the node's mu, like the status.
+	changed broadcast
 	// sub delivers stream notifications: acknowledgements to the owner and
 	// envelopes to a standby. Each one signals notify.
 	sub     *nats.Subscription
@@ -231,7 +234,7 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller, metrics: r.metrics,
 		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true, grant: p.Grant},
-		done: make(chan struct{}), changed: make(chan struct{}), notify: make(chan struct{}, 1),
+		done: make(chan struct{}), notify: make(chan struct{}, 1),
 	}
 	if r.options.RefreshBytes != 0 {
 		l.refreshBytes = min(l.refreshBytes, r.options.RefreshBytes)
@@ -680,8 +683,7 @@ func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
 	l.readMu.Unlock()
 	if n != nil {
 		n.status.Received, n.status.Applied, n.status.BootstrapCut = b.Cut, b.Cut, b.Cut
-		close(l.changed)
-		l.changed = make(chan struct{})
+		l.changed.fire()
 	}
 	if oldReaders != nil {
 		err = errors.Join(oldReaders.Close(), oldStandby.Close())
@@ -881,8 +883,7 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	}
 	n.mu.Lock()
 	n.status.Received = id.number
-	close(l.changed)
-	l.changed = make(chan struct{})
+	l.changed.fire()
 	n.mu.Unlock()
 	// Report native receipt independently of application. A failed report
 	// must not stop application or the later cumulative report.
@@ -907,8 +908,7 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 		return false, ErrSequenceGap
 	}
 	n.status.Applied = p.Applied.K
-	close(l.changed)
-	l.changed = make(chan struct{})
+	l.changed.fire()
 	if cursor > maxSequence {
 		return false, ErrSequenceGap
 	}

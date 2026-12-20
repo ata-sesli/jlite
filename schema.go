@@ -28,7 +28,7 @@ const (
 )
 
 // StoreSpec names one bound store of a namespace. Stores are bound when the
-// namespace is created and cannot be added later.
+// namespace is created or by Runtime.AddStores, and never removed.
 type StoreSpec struct {
 	Role string `json:"role"` // object, vector or graph
 	Name string `json:"name"`
@@ -96,6 +96,12 @@ func validIdentifier(name string, limit int) bool {
 	return true
 }
 
+// reservedName reports a table or index name that jlite, Zova or SQLite
+// keeps for itself.
+func reservedName(name string) bool {
+	return strings.HasPrefix(name, "jlite_") || strings.HasPrefix(name, "zova") || strings.HasPrefix(name, "sqlite")
+}
+
 func (s namespaceSchema) validate() error {
 	if len(s.Stores) > 30 {
 		return fmt.Errorf("%w: at most 30 stores", ErrInvalidConfig)
@@ -112,8 +118,7 @@ func (s namespaceSchema) validate() error {
 	}
 	tables := make(map[string]bool)
 	for _, t := range s.Tables {
-		reserved := strings.HasPrefix(t.Name, "jlite_") || strings.HasPrefix(t.Name, "zova") || strings.HasPrefix(t.Name, "sqlite")
-		if !validIdentifier(t.Name, 63) || reserved || tables[t.Name] || len(t.Columns) == 0 || len(t.Columns) > maxColumns || len(t.PrimaryKey) == 0 {
+		if !validIdentifier(t.Name, 63) || reservedName(t.Name) || tables[t.Name] || len(t.Columns) == 0 || len(t.Columns) > maxColumns || len(t.PrimaryKey) == 0 {
 			return fmt.Errorf("%w: invalid table %q", ErrInvalidConfig, t.Name)
 		}
 		tables[t.Name] = true
@@ -340,17 +345,6 @@ func (t TableSpec) keyClause(cells map[string]any) (string, []any) {
 	return strings.Join(parts, " AND "), args
 }
 
-func rowExists(db *zova.DB, t TableSpec, cells map[string]any) (found bool, err error) {
-	where, args := t.keyClause(cells)
-	s, err := prepareSQL(db, "SELECT 1 FROM "+quoted(t.Name)+" WHERE "+where, args...)
-	if err != nil {
-		return false, err
-	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	return step == zova.StepRow, err
-}
-
 // applyRow applies one relational mutation. ErrRowExists and ErrRowNotFound
 // reject only the request; every other error is a storage failure.
 func (s namespaceSchema) applyRow(db *zova.DB, m Mutation) error {
@@ -358,11 +352,11 @@ func (s namespaceSchema) applyRow(db *zova.DB, m Mutation) error {
 	if err != nil {
 		return err
 	}
+	where, keyArgs := t.keyClause(cells)
 	if m.Operation == Delete {
-		where, args := t.keyClause(cells)
-		return executeSQL(db, "DELETE FROM "+quoted(t.Name)+" WHERE "+where, args...)
+		return executeSQL(db, "DELETE FROM "+quoted(t.Name)+" WHERE "+where, keyArgs...)
 	}
-	found, err := rowExists(db, t, cells)
+	found, err := exists(db, "SELECT 1 FROM "+quoted(t.Name)+" WHERE "+where, keyArgs...)
 	if err != nil {
 		return err
 	}
@@ -394,7 +388,6 @@ func (s namespaceSchema) applyRow(db *zova.DB, m Mutation) error {
 	if len(sets) == 0 {
 		return nil // an upsert of only the key leaves an existing row as it is
 	}
-	where, keyArgs := t.keyClause(cells)
 	return executeSQL(db, "UPDATE "+quoted(t.Name)+" SET "+strings.Join(sets, ",")+" WHERE "+where, append(args, keyArgs...)...)
 }
 

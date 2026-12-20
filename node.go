@@ -241,7 +241,7 @@ func (n *Node) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
 			changed, stop = n.writer.changes(), n.writer.stop
 		} else {
 			n.mu.Lock()
-			changed, stop = n.link.changed, n.link.done
+			changed, stop = n.link.changed.wait(), n.link.done
 			n.mu.Unlock()
 		}
 		result, err := n.Get(r)

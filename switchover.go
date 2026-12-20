@@ -269,14 +269,9 @@ func (r *Runtime) promoteLocked(ctx context.Context, name string, revision uint6
 	return promotionStep("promoted")
 }
 
-// Re-read the terminal grant after any interruption. The successor starts
-// a distinct history; the previous history's tokens cannot acknowledge it.
-func (r *Runtime) finishPromotion(ctx context.Context, name string, revision uint64) (source promotionWork, err error) {
-	r.reconcile.Lock()
-	defer r.reconcile.Unlock()
-	return r.finishLocked(ctx, name, revision)
-}
-
+// finishLocked re-reads the terminal grant after any interruption; the
+// caller holds reconcile. The successor starts a distinct history; the
+// previous history's tokens cannot acknowledge it.
 func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64) (source promotionWork, err error) {
 	p, w, err := r.promotionSource(ctx, name, revision)
 	if err != nil {

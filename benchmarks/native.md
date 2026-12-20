@@ -76,9 +76,12 @@ last write. "Replicated" runs until every running standby has applied it.
 5. Three running standbys.
 6. and 7. `write: replicated` and `write: applied` with one required standby.
    Each write waits for the standby's acknowledgement, which the owner
-   receives as a notification. Zova's producer cuts commits into envelopes
-   at most every 50 ms (`min_cut_interval_ms`), and commits within that
-   interval share one envelope. This interval bounds synchronous latency.
+   receives as a notification. Zova's producer keeps cuts at least its
+   minimum cut interval apart (default 50 ms, settable from 1 ms with
+   `min_cut_interval_ms` or `--min-cut-interval`), and commits within one
+   interval share an envelope. An idle producer cuts at once; a commit soon
+   after the previous cut waits at most the rest of the interval, about half
+   of it on average under steady load.
 8. Each transaction writes one record in each of two namespaces owned by
    different nodes. Three brokers replicate the control and decision streams.
    A namespace stays held until its participant resolves, and a held

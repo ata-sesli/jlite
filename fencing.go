@@ -157,7 +157,7 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	}
 	for {
 		n.mu.Lock()
-		published, changed := n.status.Published, n.link.changed
+		published, changed := n.status.Published, n.link.changed.wait()
 		n.mu.Unlock()
 		if published >= pos.K {
 			break

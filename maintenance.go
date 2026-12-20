@@ -74,8 +74,7 @@ type BackupResult struct {
 
 func (s IndexSpec) sql(schema namespaceSchema) (string, error) {
 	t, ok := schema.table(s.Table)
-	reserved := strings.HasPrefix(s.Name, "jlite_") || strings.HasPrefix(s.Name, "zova") || strings.HasPrefix(s.Name, "sqlite")
-	if !ok || !validIdentifier(s.Name, 63) || reserved || len(s.Columns) == 0 || len(s.Columns) > maxColumns {
+	if !ok || !validIdentifier(s.Name, 63) || reservedName(s.Name) || len(s.Columns) == 0 || len(s.Columns) > maxColumns {
 		return "", fmt.Errorf("%w: invalid index %q", ErrInvalidRequest, s.Name)
 	}
 	columns := make([]string, len(s.Columns))
@@ -575,14 +574,8 @@ func (r *Runtime) Backup(ctx context.Context, namespace, destination string) (re
 }
 
 // attached reports whether a database of the name is attached to db.
-func attached(db *zova.DB, name string) (found bool, err error) {
-	s, err := prepareSQL(db, "SELECT 1 FROM pragma_database_list WHERE name=?", name)
-	if err != nil {
-		return false, err
-	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	return step == zova.StepRow, err
+func attached(db *zova.DB, name string) (bool, error) {
+	return exists(db, "SELECT 1 FROM pragma_database_list WHERE name=?", name)
 }
 
 // setBytes sums the files of the database set whose main member is path:

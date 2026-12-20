@@ -269,11 +269,11 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	}
 	switch {
 	case r.Object != "" || r.Offset != 0 || r.Length != 0 || r.Manifest:
-		return a.validateObjectRead(r, c.Limits)
+		return validateObjectRead(r, c.Limits)
 	case r.Collection != "" || len(r.Vector) != 0:
-		return a.validateVectorRead(r, c.Limits)
+		return validateVectorRead(r, c.Limits)
 	case r.Graph != "" || r.Direction != "" || r.Depth != 0 || r.EdgeType != "":
-		return a.validateGraphRead(r, c.Limits)
+		return validateGraphRead(r, c.Limits)
 	case r.Store != "":
 		return fmt.Errorf("%w: a store read names an object, collection or graph", ErrInvalidRequest)
 	case r.Table != "":
@@ -298,7 +298,7 @@ func (c Config) ValidateRead(r ReadRequest) error {
 	return validateKey(r.Key, c.Limits)
 }
 
-func (a Assignment) validateObjectRead(r ReadRequest, l Limits) error {
+func validateObjectRead(r ReadRequest, l Limits) error {
 	_, ok := parseContentID(r.Object)
 	ok = ok && (r.Store == "" || validIdentifier(r.Store, 32))
 	ok = ok && r.Collection == "" && len(r.Vector) == 0 && r.Graph == "" && r.Direction == "" && r.Depth == 0 && r.EdgeType == ""

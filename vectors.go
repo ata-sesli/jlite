@@ -119,7 +119,7 @@ func applyVector(v *zova.VectorStoreView, m Mutation) error {
 	return storeRejection(err)
 }
 
-func (a Assignment) validateVectorRead(r ReadRequest, l Limits) error {
+func validateVectorRead(r ReadRequest, l Limits) error {
 	ok := (r.Store == "" || validIdentifier(r.Store, 32)) &&
 		validateName(r.Collection, maxStoreName, l) == nil && r.Table == "" && len(r.PrimaryKey) == 0 && len(r.Where) == 0 && len(r.After) == 0 &&
 		r.Graph == "" && r.Direction == "" && r.Depth == 0 && r.EdgeType == ""

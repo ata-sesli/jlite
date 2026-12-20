@@ -336,14 +336,10 @@ func (w *Writer) addStores(stores []StoreSpec) (result SchemaResult, changed boo
 			continue
 		}
 		// A file no bind kept holds nothing: create it anew.
-		file := storePath(w.path, st)
-		if err = os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err = os.Remove(storePath(w.path, st)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return result, false, err
 		}
-		if err = zova.CreateStore(storeRoles[st.Role], file); err == nil {
-			err = w.db.BindNamedStore(storeRoles[st.Role], st.Name, file)
-		}
-		if err != nil {
+		if err = createStore(w.db, w.path, st); err != nil {
 			return result, false, fmt.Errorf("bind %s store %q: %w", st.Role, st.Name, err)
 		}
 	}
@@ -352,43 +348,20 @@ func (w *Writer) addStores(stores []StoreSpec) (result SchemaResult, changed boo
 	for _, st := range added {
 		scope.Writes = append(scope.Writes, zova.PreparedStore(storeRoles[st.Role], st.Name))
 	}
-	for attempt := 0; ; attempt++ {
-		if err = w.db.BeginPreparable(scope); err != nil {
-			return result, false, err
-		}
-		for _, st := range added {
-			if err == nil {
-				err = w.db.Exec(memberBookkeeping(storeSchema(st)))
+	err = w.retryConflicts(func() (bool, error) {
+		return w.commitMain(scope, func() (err error) {
+			for _, st := range added {
+				if err == nil {
+					err = w.db.Exec(memberBookkeeping(storeSchema(st)))
+				}
 			}
-		}
-		if err == nil {
-			err = executeSQL(w.db, "UPDATE jlite_state SET schema=? WHERE singleton=1", target.raw)
-		}
-		if err == nil {
-			err = w.db.Commit()
-		}
-		if err == nil {
-			break
-		}
-		if rollback := w.db.Rollback(); rollback != nil {
-			w.failed = errors.Join(err, rollback)
-			return result, false, w.failed
-		}
-		if zovaStatus(err) != zova.StatusConflict || attempt >= conflictRetries {
-			return result, false, err
-		}
+			return err
+		}, target)
+	})
+	if err != nil {
+		return result, false, err
 	}
-	w.schemaMu.Lock()
-	w.schema = target
-	w.schemaMu.Unlock()
-	w.signal()
-	result.Version = target.Version
-	if w.managed {
-		if result.CommitToken, err = writerToken(w.db); err != nil {
-			err = errors.Join(ErrTokenUnavailable, err)
-		}
-	}
-	return result, true, err
+	return w.installSchema(target)
 }
 
 func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed bool, err error) {
@@ -434,19 +407,77 @@ func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed 
 			return result, false, fmt.Errorf("untrack %s: %w", name, err)
 		}
 	}
+	err = w.retryConflicts(func() (bool, error) {
+		if err := w.checkNewTables(target); err != nil {
+			return true, err
+		}
+		return w.commitMain(w.scope, func() error { return applyPlan(w.db, plan) }, target)
+	})
+	if err != nil {
+		return result, false, err
+	}
+	return w.installSchema(target)
+}
+
+// checkNewTables refuses a table of target that would take an index's name.
+func (w *Writer) checkNewTables(target namespaceSchema) error {
+	for _, t := range target.Tables {
+		if _, ok := w.schema.table(t.Name); ok {
+			continue
+		}
+		_, taken, err := indexSQL(w.db, t.Name)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return fmt.Errorf("%w: %q names an index", ErrSchemaConflict, t.Name)
+		}
+	}
+	return nil
+}
+
+// commitMain runs change and records target as the schema in one
+// transaction declaring scope. clean reports that no transaction remains
+// open on the handle.
+func (w *Writer) commitMain(scope zova.PreparableScope, change func() error, target namespaceSchema) (clean bool, err error) {
+	if err = w.db.BeginPreparable(scope); err != nil {
+		return true, err
+	}
+	if err = change(); err == nil {
+		err = executeSQL(w.db, "UPDATE jlite_state SET schema=? WHERE singleton=1", target.raw)
+	}
+	if err == nil {
+		err = w.db.Commit()
+	}
+	if err == nil {
+		return true, nil
+	}
+	rollback := w.db.Rollback()
+	return rollback == nil, errors.Join(err, rollback)
+}
+
+// retryConflicts runs commit again after a conflict, up to conflictRetries
+// times. A failure that leaves a transaction open fails the writer.
+func (w *Writer) retryConflicts(commit func() (clean bool, err error)) error {
 	for attempt := 0; ; attempt++ {
-		var clean bool
-		if clean, err = w.applySchema(target, plan); err == nil {
-			break
+		clean, err := commit()
+		if err == nil {
+			return nil
 		}
 		if !clean {
 			w.failed = err
-			return result, false, err
+			return err
 		}
 		if zovaStatus(err) != zova.StatusConflict || attempt >= conflictRetries {
-			return result, false, err
+			return err
 		}
 	}
+}
+
+// installSchema makes the committed target the writer's schema and wakes
+// waiters; the change publisher reconciles tracking with it. A managed
+// writer's result carries the commit's token.
+func (w *Writer) installSchema(target namespaceSchema) (result SchemaResult, changed bool, err error) {
 	w.schemaMu.Lock()
 	w.schema = target
 	w.schemaMu.Unlock()
@@ -459,38 +490,6 @@ func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed 
 		}
 	}
 	return result, true, err
-}
-
-// applySchema commits the plan and the new version in one transaction on
-// main. clean reports that no transaction remains open on the handle.
-func (w *Writer) applySchema(target namespaceSchema, plan schemaPlan) (clean bool, err error) {
-	for _, t := range target.Tables {
-		if _, ok := w.schema.table(t.Name); ok {
-			continue
-		}
-		// A table cannot take the name of an index.
-		var taken bool
-		if _, taken, err = indexSQL(w.db, t.Name); err != nil {
-			return true, err
-		}
-		if taken {
-			return true, fmt.Errorf("%w: %q names an index", ErrSchemaConflict, t.Name)
-		}
-	}
-	if err = w.db.BeginPreparable(w.scope); err != nil {
-		return true, err
-	}
-	if err = applyPlan(w.db, plan); err == nil {
-		err = executeSQL(w.db, "UPDATE jlite_state SET schema=? WHERE singleton=1", target.raw)
-	}
-	if err == nil {
-		err = w.db.Commit()
-	}
-	if err == nil {
-		return true, nil
-	}
-	rollback := w.db.Rollback()
-	return rollback == nil, errors.Join(err, rollback)
 }
 
 // applyPlan runs the plan's statements in the caller's transaction. Renames

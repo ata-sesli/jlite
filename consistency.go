@@ -114,8 +114,7 @@ func (n *Node) observeProgress() {
 	n.status.Standbys = reports
 	n.status.Published = l.number
 	n.status.SkippedThrough = l.binding.SkippedThrough
-	close(l.changed)
-	l.changed = make(chan struct{})
+	l.changed.fire()
 }
 
 func (s NodeStatus) confirmed(p NamespacePolicy, pos zova.ReplicationPosition) (bool, error) {
@@ -149,7 +148,7 @@ func (n *Node) waitDurability(ctx context.Context, p NamespacePolicy, token stri
 	for {
 		n.mu.Lock()
 		ok, err := n.status.confirmed(p, pos)
-		changed := n.link.changed
+		changed := n.link.changed.wait()
 		n.mu.Unlock()
 		if err != nil || ok {
 			return err
@@ -196,7 +195,7 @@ func (r *Runtime) waitStandby(ctx context.Context, namespace, encoded string, wh
 			return ErrNodeClosed
 		}
 		reached, err := n.link.standby.Wait(t, which, 0)
-		changed := n.link.changed
+		changed := n.link.changed.wait()
 		n.mu.Unlock()
 		if err != nil || reached {
 			return tokenError(err)

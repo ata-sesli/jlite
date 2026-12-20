@@ -9,8 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 // Duration summarizes observed durations.
@@ -219,18 +217,9 @@ func lag(head, position uint64) uint64 {
 }
 
 // holds counts the namespaces this node holds a prepared transaction for.
-func (c *controller) holds() (count int, err error) {
-	s, err := prepareSQL(c.db, "SELECT count(*) FROM transaction_work WHERE name LIKE 'hold.%'")
-	if err != nil {
-		return 0, err
-	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	if err != nil || step == zova.StepDone {
-		return 0, err
-	}
-	v, err := s.ColumnInt64(0)
-	return int(v), err
+func (c *controller) holds() (int, error) {
+	count, _, err := selectInt(c.db, "SELECT count(*) FROM transaction_work WHERE name LIKE 'hold.%'")
+	return int(count), err
 }
 
 // WritePrometheus writes m in the Prometheus text exposition format.

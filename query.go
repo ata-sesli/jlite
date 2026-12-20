@@ -39,38 +39,19 @@ func queryRows(db *zova.DB, t TableSpec, r ReadRequest, l Limits) (result ReadRe
 		keys[i] = "r." + quoted(name)
 	}
 	if len(r.After) != 0 {
-		if len(r.After) != len(t.PrimaryKey) {
-			return result, fmt.Errorf("%w: After holds the complete primary key", ErrInvalidRequest)
+		after, err := decodeKey(t, r.After, "After")
+		if err != nil {
+			return result, err
 		}
-		marks := make([]string, len(t.PrimaryKey))
-		for i, name := range t.PrimaryKey {
-			c, _ := t.column(name)
-			raw, ok := r.After[name]
-			if !ok {
-				return result, fmt.Errorf("%w: After holds the complete primary key", ErrInvalidRequest)
-			}
-			v, err := decodeCell(c, raw)
-			if err != nil {
-				return result, err
-			}
-			if v == nil {
-				return result, fmt.Errorf("%w: key column %q is null", ErrInvalidRequest, name)
-			}
-			marks[i], args = "?", append(args, v)
-		}
-		conds = append(conds, "("+strings.Join(keys, ",")+")>("+strings.Join(marks, ",")+")")
+		marks := strings.Repeat(",?", len(after))[1:]
+		conds, args = append(conds, "("+strings.Join(keys, ",")+")>("+marks+")"), append(args, after...)
 	}
 	on := "1"
 	if len(conds) != 0 {
 		on = strings.Join(conds, " AND ")
 	}
-	cols := make([]string, len(t.Columns))
-	for i, c := range t.Columns {
-		cols[i] = "r." + quoted(c.Name)
-	}
 	args = append(args, int64(r.Limit+1))
-	s, err := prepareSQL(db, "SELECT s.sequence,"+keys[0]+" IS NOT NULL,"+strings.Join(cols, ",")+
-		" FROM jlite_state s LEFT JOIN "+quoted(t.Name)+" r ON "+on+" WHERE s.singleton=1 ORDER BY "+strings.Join(keys, ",")+" LIMIT ?", args...)
+	s, err := prepareSQL(db, rowSelect(t)+on+" WHERE s.singleton=1 ORDER BY "+strings.Join(keys, ",")+" LIMIT ?", args...)
 	if err != nil {
 		return result, err
 	}

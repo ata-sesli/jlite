@@ -189,21 +189,12 @@ func (c *controller) checkIdentity(node string) (err error) {
 	return nil
 }
 
-func (c *controller) initialized(a Assignment) (initialized bool, err error) {
-	s, err := prepareSQL(c.db, `SELECT initialized FROM namespace_work
+func (c *controller) initialized(a Assignment) (bool, error) {
+	value, found, err := selectInt(c.db, `SELECT initialized FROM namespace_work
  WHERE namespace=? AND owner=? AND revision=(SELECT revision FROM controller)`, a.Namespace, a.Owner)
-	if err != nil {
-		return false, err
+	if err == nil && !found {
+		err = ErrIdentityMismatch
 	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	if err != nil {
-		return false, err
-	}
-	if step != zova.StepRow {
-		return false, ErrIdentityMismatch
-	}
-	value, err := s.ColumnInt64(0)
 	return value == 1, err
 }
 

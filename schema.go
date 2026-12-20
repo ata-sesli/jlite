@@ -394,33 +394,15 @@ func (s namespaceSchema) applyRow(db *zova.DB, m Mutation) error {
 // readRow reads one row by primary key and the applied sequence in one
 // statement, so both come from the same snapshot.
 func readRow(db *zova.DB, t TableSpec, r ReadRequest) (result ReadResult, err error) {
-	key := make(map[string]any, len(t.PrimaryKey))
-	for name, raw := range r.PrimaryKey {
-		c, ok := t.column(name)
-		if !ok || !t.inKey(name) {
-			return result, fmt.Errorf("%w: %q is not a key column", ErrInvalidRequest, name)
-		}
-		if key[name], err = decodeCell(c, raw); err != nil {
-			return result, err
-		}
-		if key[name] == nil {
-			return result, fmt.Errorf("%w: key column %q is null", ErrInvalidRequest, name)
-		}
-	}
-	if len(key) != len(t.PrimaryKey) {
-		return result, fmt.Errorf("%w: incomplete primary key", ErrInvalidRequest)
-	}
-	cols := make([]string, len(t.Columns))
-	for i, c := range t.Columns {
-		cols[i] = "r." + quoted(c.Name)
+	key, err := decodeKey(t, r.PrimaryKey, "PrimaryKey")
+	if err != nil {
+		return result, err
 	}
 	parts := make([]string, len(t.PrimaryKey))
-	args := make([]any, len(t.PrimaryKey))
 	for i, c := range t.PrimaryKey {
-		parts[i], args[i] = "r."+quoted(c)+"=?", key[c]
+		parts[i] = "r." + quoted(c) + "=?"
 	}
-	s, err := prepareSQL(db, "SELECT s.sequence,r."+quoted(t.PrimaryKey[0])+" IS NOT NULL,"+strings.Join(cols, ",")+
-		" FROM jlite_state s LEFT JOIN "+quoted(t.Name)+" r ON "+strings.Join(parts, " AND ")+" WHERE s.singleton=1", args...)
+	s, err := prepareSQL(db, rowSelect(t)+strings.Join(parts, " AND ")+" WHERE s.singleton=1", key...)
 	if err != nil {
 		return result, err
 	}
@@ -451,6 +433,43 @@ func readRow(db *zova.DB, t TableSpec, r ReadRequest) (result ReadResult, err er
 		}
 	}
 	return result, nil
+}
+
+// rowSelect starts a statement that reads the applied sequence and rows of t
+// in one snapshot: column 0 is the sequence, column 1 whether a row joined,
+// and the table's columns follow. The caller appends the join condition.
+func rowSelect(t TableSpec) string {
+	cols := make([]string, len(t.Columns))
+	for i, c := range t.Columns {
+		cols[i] = "r." + quoted(c.Name)
+	}
+	return "SELECT s.sequence,r." + quoted(t.PrimaryKey[0]) + " IS NOT NULL," + strings.Join(cols, ",") +
+		" FROM jlite_state s LEFT JOIN " + quoted(t.Name) + " r ON "
+}
+
+// decodeKey decodes a complete primary key of t in key order. field names
+// the request field in errors.
+func decodeKey(t TableSpec, raw map[string]json.RawMessage, field string) ([]any, error) {
+	if len(raw) != len(t.PrimaryKey) {
+		return nil, fmt.Errorf("%w: %s holds the complete primary key", ErrInvalidRequest, field)
+	}
+	key := make([]any, len(t.PrimaryKey))
+	for i, name := range t.PrimaryKey {
+		cell, ok := raw[name]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s holds the complete primary key", ErrInvalidRequest, field)
+		}
+		c, _ := t.column(name)
+		v, err := decodeCell(c, cell)
+		if err != nil {
+			return nil, err
+		}
+		if v == nil {
+			return nil, fmt.Errorf("%w: key column %q is null", ErrInvalidRequest, name)
+		}
+		key[i] = v
+	}
+	return key, nil
 }
 
 func encodeCell(s *zova.Stmt, i int, c ColumnSpec) (json.RawMessage, error) {

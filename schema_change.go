@@ -723,6 +723,22 @@ func exists(db *zova.DB, query string, args ...any) (found bool, err error) {
 	return step == zova.StepRow, err
 }
 
+// selectInt returns the first column of the query's first row; found is
+// false when it returns no row.
+func selectInt(db *zova.DB, query string, args ...any) (value int64, found bool, err error) {
+	s, err := prepareSQL(db, query, args...)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	step, err := s.Step()
+	if err != nil || step != zova.StepRow {
+		return 0, false, err
+	}
+	value, err = s.ColumnInt64(0)
+	return value, err == nil, err
+}
+
 // Schema returns a namespace's current schema, on the owner or a standby.
 func (r *Runtime) Schema(namespace string) (Schema, error) {
 	n, err := r.node(namespace)

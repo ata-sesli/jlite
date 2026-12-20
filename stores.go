@@ -80,21 +80,9 @@ func maxItems(l Limits) int {
 }
 
 // memberSequence reads a store's request ledger position.
-func memberSequence(db *zova.DB, st StoreSpec) (sequence uint64, err error) {
-	s, err := prepareSQL(db, "SELECT sequence FROM "+storeSchema(st)+".jlite_progress WHERE singleton=1")
-	if err != nil {
-		return 0, err
-	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	if err != nil {
-		return 0, err
-	}
-	if step != zova.StepRow {
-		return 0, ErrIdentityMismatch
-	}
-	v, err := s.ColumnInt64(0)
-	if err == nil && v < 0 {
+func memberSequence(db *zova.DB, st StoreSpec) (uint64, error) {
+	v, found, err := selectInt(db, "SELECT sequence FROM "+storeSchema(st)+".jlite_progress WHERE singleton=1")
+	if err == nil && (!found || v < 0) {
 		err = ErrIdentityMismatch
 	}
 	return uint64(v), err

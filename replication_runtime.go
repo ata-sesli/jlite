@@ -344,46 +344,9 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 		return err
 	}
 	if !found {
-		// Until the controller records this cut, no transport data may be published.
-		tmp, err := os.MkdirTemp(filepath.Dir(path), ".export-")
-		if err != nil {
+		if err = l.exportCut(ctx, w, path, state); err != nil {
 			return err
 		}
-		keep := false
-		defer func() {
-			if !keep {
-				_ = os.RemoveAll(tmp)
-			}
-		}()
-		l.exports.Lock()
-		cut, err := w.db.ExportBootstrap(filepath.Join(tmp, "data"), "jlite-bootstrap")
-		l.exports.Unlock()
-		if err != nil {
-			return err
-		}
-		l.base.history, l.base.number = cut.HistoryID, cut.K
-		if g := l.base.grant; g != nil && cut.HistoryID != g.History {
-			return ErrObsoleteHistory
-		}
-		stream, err := l.provision(ctx, l.envelopes(), "")
-		if err != nil {
-			return err
-		}
-		if stream.CachedInfo().State.LastSeq != 0 {
-			return ErrStreamIdentity
-		}
-		l.binding = replicationBinding{Namespace: w.namespace, Owner: w.cfg.NodeID, Database: state.DatabaseID, History: cut.HistoryID, Cut: cut.K, SkippedThrough: cut.K, Created: stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)}
-		if err = syncDir(tmp); err != nil {
-			return err
-		}
-		if err = syncDir(filepath.Dir(path)); err != nil {
-			return err
-		}
-		l.pending = filepath.Base(tmp)
-		if err = l.save(); err != nil {
-			return err
-		}
-		keep = true
 	}
 	if l.auth != nil {
 		l.auth.history = l.base.history
@@ -410,48 +373,16 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 		return err
 	}
 	if l.pending != "" {
-		tmp := filepath.Join(filepath.Dir(path), l.pending)
-		export := filepath.Join(tmp, "data")
-		if l.auth != nil {
-			// An export ships state. Confirm its cut before it leaves.
-			if err = l.auth.confirm(ctx, w, l.binding.Cut); err != nil {
-				return err
-			}
-		}
-		if err = l.ctl.bindPublication(ctx, l.js, l.base); err != nil {
-			return err
-		}
-		data, err := json.Marshal(l.binding)
-		if err != nil {
-			return err
-		}
-		boot, err := l.provision(ctx, l.base, string(data))
-		if err != nil {
-			return err
-		}
-		if _, err = l.base.publishBootstrap(ctx, l.js, boot, 0, export, filepath.Dir(path), bootstrapLimit); err != nil {
-			return err
-		}
-		if err = executeSQL(l.ctl.db, "UPDATE replication_work SET pending_export='' WHERE namespace=?", l.base.namespace); err != nil {
-			return err
-		}
-		l.pending = ""
-		if err = os.RemoveAll(tmp); err != nil {
+		if err = l.shipExport(ctx, w, path); err != nil {
 			return err
 		}
 	}
-	s, err := prepareSQL(l.ctl.db, "SELECT envelope FROM publication_progress WHERE subject=? AND created=?", l.envelopes().subject(), l.binding.Created)
+	k, published, err := selectInt(l.ctl.db, "SELECT envelope FROM publication_progress WHERE subject=? AND created=?", l.envelopes().subject(), l.binding.Created)
 	if err != nil {
 		return err
 	}
-	defer s.Close()
-	step, err := s.Step()
-	if err != nil || step != zova.StepRow {
-		return errors.Join(ErrStreamIdentity, err)
-	}
-	k, err := s.ColumnInt64(0)
-	if err != nil {
-		return err
+	if !published {
+		return ErrStreamIdentity
 	}
 	l.number = uint64(k)
 	cursor, err := l.ctl.publicationPosition(l.envelopes(), l.binding.Created)
@@ -462,6 +393,78 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 		return ErrStreamIdentity
 	}
 	return nil
+}
+
+// exportCut exports a new bootstrap cut and records it as the pending
+// export. Until the controller records this cut, no transport data may be
+// published.
+func (l *replicationLink) exportCut(ctx context.Context, w *Writer, path string, state WriterState) (err error) {
+	tmp, err := os.MkdirTemp(filepath.Dir(path), ".export-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
+	l.exports.Lock()
+	cut, err := w.db.ExportBootstrap(filepath.Join(tmp, "data"), "jlite-bootstrap")
+	l.exports.Unlock()
+	if err != nil {
+		return err
+	}
+	l.base.history, l.base.number = cut.HistoryID, cut.K
+	if g := l.base.grant; g != nil && cut.HistoryID != g.History {
+		return ErrObsoleteHistory
+	}
+	stream, err := l.provision(ctx, l.envelopes(), "")
+	if err != nil {
+		return err
+	}
+	if stream.CachedInfo().State.LastSeq != 0 {
+		return ErrStreamIdentity
+	}
+	l.binding = replicationBinding{Namespace: w.namespace, Owner: w.cfg.NodeID, Database: state.DatabaseID, History: cut.HistoryID, Cut: cut.K, SkippedThrough: cut.K, Created: stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)}
+	if err = syncDir(tmp); err != nil {
+		return err
+	}
+	if err = syncDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	l.pending = filepath.Base(tmp)
+	return l.save()
+}
+
+// shipExport publishes the pending export as the bootstrap stream, then
+// clears it.
+func (l *replicationLink) shipExport(ctx context.Context, w *Writer, path string) error {
+	tmp := filepath.Join(filepath.Dir(path), l.pending)
+	if l.auth != nil {
+		// An export ships state. Confirm its cut before it leaves.
+		if err := l.auth.confirm(ctx, w, l.binding.Cut); err != nil {
+			return err
+		}
+	}
+	if err := l.ctl.bindPublication(ctx, l.js, l.base); err != nil {
+		return err
+	}
+	data, err := json.Marshal(l.binding)
+	if err != nil {
+		return err
+	}
+	boot, err := l.provision(ctx, l.base, string(data))
+	if err != nil {
+		return err
+	}
+	if _, err = l.base.publishBootstrap(ctx, l.js, boot, 0, filepath.Join(tmp, "data"), filepath.Dir(path), bootstrapLimit); err != nil {
+		return err
+	}
+	if err = executeSQL(l.ctl.db, "UPDATE replication_work SET pending_export='' WHERE namespace=?", l.base.namespace); err != nil {
+		return err
+	}
+	l.pending = ""
+	return os.RemoveAll(tmp)
 }
 
 func (l *replicationLink) stream(ctx context.Context) (jetstream.Stream, error) {
@@ -703,46 +706,19 @@ func (n *Node) replicate(ctx context.Context) {
 		if l.refresh != nil || n.writer == nil {
 			timeout = max(timeout, time.Minute)
 		}
-		step, cancel := context.WithTimeout(ctx, timeout)
-		var err error
-		var more bool
 		// Captured before publishing so a commit during the pass wakes the
 		// next one. Confirmation then follows the commit without polling.
 		var wake <-chan struct{}
 		if n.writer != nil {
 			wake = n.writer.changes()
 		}
-		if l.nc == nil || !l.nc.IsConnected() {
-			err = l.connect()
-		}
-		if err == nil {
-			err = l.listen(step, n.writer != nil)
-		}
-		if err == nil {
-			if n.writer != nil {
-				err = n.confirmLocal(step)
-				if err == nil {
-					more, err = n.maintainSource(step)
-				}
-				if err == nil {
-					// Publication does not depend on a responding standby.
-					if l.policy.Write == "published" {
-						n.observeProgress()
-					}
-					err = l.collect(step, n.writer)
-					n.observeProgress()
-				}
-			} else {
-				more, err = n.applyNext(step)
-				if err == nil && !more && !caughtUp {
-					caughtUp = true
-					l.metrics.catchUp.since(start)
-				}
-				if err == nil && (!more || time.Since(l.lastReport) > time.Second) {
-					err = l.report(step)
-				}
+		step, cancel := context.WithTimeout(ctx, timeout)
+		more, err := n.pass(step, func() {
+			if !caughtUp {
+				caughtUp = true
+				l.metrics.catchUp.since(start)
 			}
-		}
+		})
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -775,6 +751,47 @@ func (n *Node) replicate(ctx context.Context) {
 		case <-time.After(delay):
 		}
 	}
+}
+
+// pass runs one step of the replication loop. An owner confirms its
+// commits, maintains its source and collects acknowledgements; a standby
+// applies the next envelope, calling caughtUp when none is left, and
+// reports its position. more asks for another pass at once.
+func (n *Node) pass(ctx context.Context, caughtUp func()) (more bool, err error) {
+	l := n.link
+	if l.nc == nil || !l.nc.IsConnected() {
+		if err = l.connect(); err != nil {
+			return false, err
+		}
+	}
+	if err = l.listen(ctx, n.writer != nil); err != nil {
+		return false, err
+	}
+	if n.writer == nil {
+		if more, err = n.applyNext(ctx); err != nil {
+			return more, err
+		}
+		if !more {
+			caughtUp()
+		}
+		if !more || time.Since(l.lastReport) > time.Second {
+			err = l.report(ctx)
+		}
+		return more, err
+	}
+	if err = n.confirmLocal(ctx); err != nil {
+		return false, err
+	}
+	if more, err = n.maintainSource(ctx); err != nil {
+		return more, err
+	}
+	// Publication does not depend on a responding standby.
+	if l.policy.Write == "published" {
+		n.observeProgress()
+	}
+	err = l.collect(ctx, n.writer)
+	n.observeProgress()
+	return more, err
 }
 
 // unpublished reports a commit whose envelope is not yet published. The

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
-	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
@@ -17,12 +16,7 @@ import (
 // and its single-replica policy must remain unchanged.
 func replicatedControl(t *testing.T, o NodeOptions, cfg jlite.Config) {
 	t.Helper()
-	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.control")
-	testkit.Check(t, err)
-	defer nc.Close()
-	_, err = js.CreateStream(t.Context(), jetstream.StreamConfig{Name: controlName, Description: clusterSeed(cfg.Normalized()), Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage, Replicas: 3, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true,
-		RePublish: republish(placementSubject("*"))})
-	testkit.Check(t, err)
+	testkit.Check(t, ProvisionControl(t.Context(), cfg, o.Broker))
 }
 
 func TestQualificationRejectsSingleControlReplica(t *testing.T) {

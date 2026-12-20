@@ -36,6 +36,9 @@ item when its code and tests are on `main`.
 - [x] Reconnect the forwarding connection after a broker restart.
 - [ ] Run a three-node cluster on separate hosts and recover from network and
   broker interruptions.
+  `scripts/cluster.sh` runs the cluster in Podman on one host with per-node
+  limits; it took over a crashed owner and an isolated owner site there, which
+  is not separate-host qualification.
 
 ## Phase 6 — Cluster control plane
 

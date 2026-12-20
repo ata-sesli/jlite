@@ -116,6 +116,37 @@ sh scripts/podman-demo.sh ctl get greeting
 sh scripts/podman-demo.sh stop
 ```
 
+### Three-node Podman cluster
+
+`scripts/cluster.sh` runs a managed three-node cluster in rootless Podman on
+one host, for occasional distributed qualification rather than every change.
+Nodes `a`, `b` and `c` each run in a container next to their own NATS server,
+`nats-a`, `nats-b` and `nats-c`, which form one JetStream cluster over TLS
+with a private CA. Node X and `nats-X` share the network `jlite-site-X`, and
+the servers route over `jlite-core`. Each node is limited to `NODE_CPUS`
+(default 1) and `NODE_MEMORY` (default `1g`); `NODE_CPUSET="2 3 4"` pins the
+nodes and `NODE_LIMITS` adds `podman run` flags, such as
+`--device-write-bps /dev/sda:50mb`. CPU set and I/O limits need the `cpuset`
+and `io` controllers delegated to the user.
+
+```sh
+sh scripts/cluster.sh build                 # jlite and nats-server into .local/cluster/bin
+sh scripts/cluster.sh up                    # owner a, standbys b and c of project:alpha
+sh scripts/cluster.sh status
+sh scripts/cluster.sh ctl a put request-1 greeting hello
+sh scripts/cluster.sh ctl b get greeting 1
+sh scripts/cluster.sh kill a                # also stop, start: a b c nats-a nats-b nats-c
+sh scripts/cluster.sh isolate b             # cut site b off the other brokers
+sh scripts/cluster.sh cut b                 # cut node b off its broker
+sh scripts/cluster.sh heal b
+sh scripts/cluster.sh down                  # keep volumes; reset also removes them
+```
+
+`up` provisions the control stream with three replicas through
+`jlite provision-control --config FILE --node NAME`, which switchover, promotion and
+transactions need. Nodes serve with `--failover-after 10s` (`FAILOVER_AFTER`),
+so a nominated standby takes over a crashed or isolated owner.
+
 ## Namespaces and recovery
 
 Supply a JSON file with `serve --config cluster.json --node a` for multiple

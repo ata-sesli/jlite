@@ -103,6 +103,31 @@ func (r *Runtime) controlBroker(ctx context.Context) (jetstream.JetStream, error
 	return m.js, nil
 }
 
+// controlConfig is the control stream of the cluster seed; replicas 0 takes
+// the broker's default.
+func controlConfig(seed string, replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{Name: controlName, Description: seed, Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage,
+		Replicas: replicas, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true, RePublish: republish(placementSubject("*"))}
+}
+
+// ProvisionControl creates the control stream of cfg's managed cluster with
+// three replicas, which switchover, promotion and transactions require. Run
+// it once against a JetStream cluster of at least three servers before the
+// first node starts; otherwise that node creates a single-replica stream.
+// Repeating it with the same configuration succeeds.
+func ProvisionControl(ctx context.Context, cfg jlite.Config, broker jlite.ConnectionOptions) error {
+	if cfg.ClusterID == "" {
+		return fmt.Errorf("%w: only a managed cluster has a control stream", jlite.ErrInvalidConfig)
+	}
+	nc, js, err := connectBroker(broker, "_JLITE_REPLY.control")
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	_, err = js.CreateStream(ctx, controlConfig(clusterSeed(cfg.Normalized()), 3))
+	return err
+}
+
 func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, error) {
 	js, err := r.controlBroker(ctx)
 	if err != nil {
@@ -111,8 +136,7 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 	s, err := js.Stream(ctx, controlName)
 	seed := clusterSeed(r.cfg)
 	if errors.Is(err, jetstream.ErrStreamNotFound) && initial && r.controller.streamCreated == "" {
-		s, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: controlName, Description: seed, Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true,
-			RePublish: republish(placementSubject("*"))})
+		s, err = js.CreateStream(ctx, controlConfig(seed, 0))
 	}
 	if err != nil {
 		return nil, err

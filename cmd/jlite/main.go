@@ -437,7 +437,7 @@ func requestSocket(path string, c command) (response, error) {
 	return r, err
 }
 
-const usage = "usage: jlite serve|ctl"
+const usage = "usage: jlite serve|ctl|provision-control"
 
 const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file"
 
@@ -475,8 +475,29 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return ctl(s.socket, c)
+	case "provision-control":
+		if s.config == "" {
+			return errors.New("usage: jlite provision-control --config file --node name")
+		}
+		cfg, err := loadConfig(s.config, s.node)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return cluster.ProvisionControl(ctx, cfg, brokerOptions())
 	}
 	return errors.New(usage)
+}
+
+// brokerOptions connects to the broker that JLITE_NATS_URL,
+// JLITE_NATS_USER and JLITE_NATS_PASSWORD name.
+func brokerOptions() jlite.ConnectionOptions {
+	o := cluster.DefaultNodeOptions().Broker
+	o.URL = os.Getenv("JLITE_NATS_URL")
+	o.Username = os.Getenv("JLITE_NATS_USER")
+	o.Password = os.Getenv("JLITE_NATS_PASSWORD")
+	return o
 }
 
 func serve(ctx context.Context, s serveOptions) error {
@@ -484,9 +505,7 @@ func serve(ctx context.Context, s serveOptions) error {
 		return err
 	}
 	o := cluster.DefaultNodeOptions()
-	o.Broker.URL = os.Getenv("JLITE_NATS_URL")
-	o.Broker.Username = os.Getenv("JLITE_NATS_USER")
-	o.Broker.Password = os.Getenv("JLITE_NATS_PASSWORD")
+	o.Broker = brokerOptions()
 	o.FailoverAfter = s.failoverAfter
 	cfg, err := loadConfig(s.config, s.node)
 	if err != nil {

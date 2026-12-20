@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,8 +126,8 @@ func TestChangeSubscription(t *testing.T) {
 	if _, err := owner.Subscribe(ctx, records); !errors.Is(err, ErrChangesUnavailable) {
 		t.Fatalf("before provisioning: %v", err)
 	}
-	if _, err := owner.Subscribe(ctx, SubscribeOptions{Namespace: ns, Table: "missing", Name: "x"}); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("undeclared table: %v", err)
+	if _, err := owner.Subscribe(ctx, SubscribeOptions{Namespace: ns, Table: "Bad-Name", Name: "x"}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("invalid table: %v", err)
 	}
 	awaitTracking(t, ctx, owner, func(p []TrackingProgress) bool {
 		return len(p) == 2 && p[0].LastError == ErrChangesUnavailable.Error()
@@ -169,6 +171,19 @@ func TestChangeSubscription(t *testing.T) {
 	if r := u.rows["2"]; string(r["email"]) != `"bo@x"` {
 		t.Fatalf("added column: %v", r)
 	}
+	// Dropping a column rebuilds the table: its history restarts, and
+	// subscribers reset and read it again.
+	tables[0].Columns = slices.DeleteFunc(tables[0].Columns, func(c ColumnSpec) bool { return c.Name == "avatar" })
+	_, err = owner.ChangeSchema(ctx, ns, tables)
+	checkNative(t, err)
+	u.until(ctx, func() bool { return u.resets == 2 })
+	_, err = owner.Write(ctx, WriteRequest{RequestID: "cy", Namespace: ns, Mutations: []Mutation{{Operation: Insert, Table: "users",
+		Row: row(map[string]string{"id": "3", "name": `"Cy"`})}}})
+	checkNative(t, err)
+	u.until(ctx, func() bool { return u.rows["3"] != nil })
+	if r := u.rows["3"]; string(r["name"]) != `"Cy"` || r["avatar"] != nil {
+		t.Fatalf("rebuilt table row: %v", r)
+	}
 
 	// The subscription is durable: a reopened one resumes without a reset.
 	sub, err = owner.Subscribe(ctx, records)
@@ -206,6 +221,15 @@ func TestChangeSubscription(t *testing.T) {
 	if _, err = s.Consumer(ctx, subscriptionName(SubscribeOptions{Namespace: ns, Name: "late"})); !errors.Is(err, jetstream.ErrConsumerNotFound) {
 		t.Fatalf("unsubscribed: %v", err)
 	}
+
+	// Tracking names tables: a renamed table leaves it until the
+	// configuration names the new name.
+	tables[0].Name, tables[0].From = "people", "users"
+	_, err = owner.ChangeSchema(ctx, ns, tables)
+	checkNative(t, err)
+	awaitTracking(t, ctx, owner, func(p []TrackingProgress) bool {
+		return len(p) == 2 && p[0].LastError == "" && strings.Contains(p[1].LastError, "not in the namespace's schema")
+	})
 }
 
 // A stalled publisher whose history passes the key budget resets its

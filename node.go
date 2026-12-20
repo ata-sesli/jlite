@@ -88,8 +88,10 @@ type Node struct {
 	closeOnce sync.Once
 	closeErr  error
 	authEnd   error
-	// tracked is set once the change publisher reconciled native tracking.
-	tracked bool
+	// tracked is set once the change publisher reconciled native tracking,
+	// at the writer's trackedRevision.
+	tracked         bool
+	trackedRevision uint64
 	// A standby's schema, parsed from schemaRaw, its replica's state.
 	schema    namespaceSchema
 	schemaRaw string

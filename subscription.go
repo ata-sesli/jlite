@@ -50,14 +50,12 @@ func (r *Runtime) checkSubscription(o SubscribeOptions) error {
 	if o.Name == "" || o.Inactive < 0 {
 		return fmt.Errorf("%w: subscription name is required", ErrInvalidRequest)
 	}
-	a, err := r.cfg.normalized().assignment(o.Namespace)
-	if err != nil {
+	if _, err := r.cfg.normalized().assignment(o.Namespace); err != nil {
 		return err
 	}
-	if o.Table != "" {
-		if _, ok := a.schema().table(o.Table); !ok {
-			return fmt.Errorf("%w: undeclared table %q", ErrInvalidRequest, o.Table)
-		}
+	// The table can come and go with schema changes; batches name it.
+	if o.Table != "" && !validIdentifier(o.Table, 63) {
+		return fmt.Errorf("%w: invalid table %q", ErrInvalidRequest, o.Table)
 	}
 	return nil
 }

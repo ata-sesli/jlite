@@ -219,11 +219,31 @@ func TestIndexSwitchover(t *testing.T) {
 	checkNative(t, err)
 	p, err = a.NominateStandby(ctx, ns, "replica", p.Revision)
 	checkNative(t, err)
-	// A schema change survives the switchover.
+	// An unfinished build blocks reshaping its table.
+	moved := indexConfig("owner").Namespaces[0].Tables
+	moved[0].Name, moved[0].From = "people", "users"
+	if _, err = a.ChangeSchema(ctx, ns, moved); !errors.Is(err, ErrSchemaConflict) {
+		t.Fatalf("reshaping a table with an unfinished build: %v", err)
+	}
+	// Schema changes survive the switchover.
 	tables := indexConfig("owner").Namespaces[0].Tables
 	tables[0].Columns = append(tables[0].Columns, ColumnSpec{Name: "email", Type: "text"})
+	tables = append(tables, TableSpec{Name: "tags", PrimaryKey: []string{"id"}, Columns: []ColumnSpec{{Name: "id", Type: "integer"}, {Name: "label", Type: "text"}}})
 	_, err = a.ChangeSchema(ctx, ns, tables)
 	checkNative(t, err)
+	sendWrite(t, ctx, a, WriteRequest{RequestID: "tag", Namespace: ns, Mutations: []Mutation{{Operation: Insert, Table: "tags", Row: row(map[string]string{"id": "1", "label": `"x"`})}}})
+	// The standby reads a renamed table and column by their new names.
+	tables[1].Name, tables[1].From = "labels", "tags"
+	tables[1].Columns[1].Name, tables[1].Columns[1].From = "title", "label"
+	renamed, err := a.ChangeSchema(ctx, ns, tables)
+	checkNative(t, err)
+	covered(renamed.CommitToken)
+	standby, err := b.node(ns)
+	checkNative(t, err)
+	got, err := standby.Get(ReadRequest{Namespace: ns, Table: "labels", PrimaryKey: row(map[string]string{"id": "1"})})
+	if err != nil || string(got.Row["title"]) != `"x"` {
+		t.Fatalf("standby read of a renamed table: %+v %v", got, err)
+	}
 	checkNative(t, a.Drain(ctx))
 	if err = a.BuildIndex(ctx, ns, byScore); !errors.Is(err, ErrDraining) {
 		t.Fatalf("build on a drained owner: %v", err)
@@ -239,11 +259,24 @@ func TestIndexSwitchover(t *testing.T) {
 	}
 	checkNative(t, err)
 	sendWrite(t, ctx, b, userRows("after", 500, 510))
-	if s, err := b.Schema(ns); err != nil || s.Version != 1 || len(s.Tables[0].Columns) != len(tables[0].Columns) {
-		t.Fatalf("successor schema: %+v %v", s, err)
+	final, err := b.Schema(ns)
+	if err != nil || final.Version != 2 || len(final.Tables) != 2 || final.Tables[1].Name != "labels" || len(final.Tables[0].Columns) != len(tables[0].Columns) {
+		t.Fatalf("successor schema: %+v %v", final, err)
 	}
 	checkNative(t, b.BuildIndex(ctx, ns, byScore))
 	if states := indexStates(t, b); !maps(states, "users_by_name", "users_by_score") {
 		t.Fatalf("successor indexes %v", states)
+	}
+	// Dropping a column rebuilds the table; indexes on kept columns follow.
+	final.Tables[0].Name, final.Tables[0].From = "people", "users"
+	final.Tables[0].Columns = slices.DeleteFunc(final.Tables[0].Columns, func(c ColumnSpec) bool { return c.Name == "avatar" })
+	_, err = b.ChangeSchema(ctx, ns, final.Tables)
+	checkNative(t, err)
+	if states := indexStates(t, b); !maps(states, "users_by_name", "users_by_score") {
+		t.Fatalf("rebuilt table's indexes %v", states)
+	}
+	got, err = b.Get(ReadRequest{Namespace: ns, Table: "people", PrimaryKey: row(map[string]string{"id": "505"})})
+	if err != nil || !got.Found || string(got.Row["name"]) != `"n1"` {
+		t.Fatalf("rebuilt table row: %+v %v", got, err)
 	}
 }

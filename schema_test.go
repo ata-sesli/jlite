@@ -56,6 +56,7 @@ func TestSchemaValidation(t *testing.T) {
 		"key column":     func(a *Assignment) { a.Tables[0].PrimaryKey = []string{"missing"} },
 		"no key":         func(a *Assignment) { a.Tables[0].PrimaryKey = nil },
 		"duplicate col":  func(a *Assignment) { a.Tables[0].Columns[1].Name = "id" },
+		"former name":    func(a *Assignment) { a.Tables[0].Columns[1].From = "nick" },
 	} {
 		c := schemaConfig()
 		change(&c.Namespaces[0])
@@ -304,76 +305,137 @@ func TestChangeSchema(t *testing.T) {
 	if err != nil || same.Version != 0 || changed {
 		t.Fatalf("unchanged = %+v %v", same, err)
 	}
-	if _, err = w.Write(t.Context(), rowWrite("ada", Mutation{Operation: Insert, Table: "users", Row: row(map[string]string{"id": "1", "name": `"Ada"`})})); err != nil {
+	if _, err = w.Write(t.Context(), rowWrite("ada", Mutation{Operation: Insert, Table: "users", Row: row(map[string]string{"id": "1", "name": `"Ada"`, "score": "1.5"})})); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = w.Write(t.Context(), rowWrite("bo", Mutation{Operation: Insert, Table: "users", Row: row(map[string]string{"id": "2", "name": `"Bo"`, "score": "1.5"})})); err != nil {
+		t.Fatal(err)
+	}
+	checkNative(t, w.db.Exec(`CREATE INDEX "users_name" ON "users" ("name")`))
+	checkNative(t, w.db.Exec(`CREATE INDEX "users_avatar" ON "users" ("avatar")`))
 
-	extend := func(change func([]TableSpec) []TableSpec) []TableSpec {
-		ts := []TableSpec{initial[0]}
-		ts[0].Columns = slices.Clone(initial[0].Columns)
-		return change(ts)
+	users := func(change func(*TableSpec)) []TableSpec {
+		u := initial[0]
+		u.Columns = slices.Clone(u.Columns)
+		u.PrimaryKey = slices.Clone(u.PrimaryKey)
+		change(&u)
+		return []TableSpec{u}
 	}
 	for name, c := range map[string]struct {
 		tables []TableSpec
 		want   error
 	}{
-		"drop table":  {nil, ErrSchemaConflict},
-		"drop column": {extend(func(ts []TableSpec) []TableSpec { ts[0].Columns = ts[0].Columns[:3]; return ts }), ErrSchemaConflict},
-		"change type": {extend(func(ts []TableSpec) []TableSpec { ts[0].Columns[2].Type = "text"; return ts }), ErrSchemaConflict},
-		"not null added": {extend(func(ts []TableSpec) []TableSpec {
-			ts[0].Columns = append(ts[0].Columns, ColumnSpec{Name: "x", Type: "text", NotNull: true})
-			return ts
+		"not null added to rows": {users(func(u *TableSpec) { u.Columns = append(u.Columns, ColumnSpec{Name: "x", Type: "text", NotNull: true}) }), ErrSchemaConflict},
+		"lossy retype":           {users(func(u *TableSpec) { u.Columns[1].Type = "integer" }), ErrSchemaConflict},
+		"duplicate key":          {users(func(u *TableSpec) { u.PrimaryKey = []string{"score"} }), ErrSchemaConflict},
+		"new key column": {users(func(u *TableSpec) {
+			u.Columns = append(u.Columns, ColumnSpec{Name: "k", Type: "integer"})
+			u.PrimaryKey = []string{"id", "k"}
 		}), ErrSchemaConflict},
-		"reorder": {extend(func(ts []TableSpec) []TableSpec {
-			ts[0].Columns[2], ts[0].Columns[3] = ts[0].Columns[3], ts[0].Columns[2]
-			return ts
-		}), ErrSchemaConflict},
-		"invalid": {extend(func(ts []TableSpec) []TableSpec {
-			ts[0].Columns = append(ts[0].Columns, ColumnSpec{Name: "x", Type: "json"})
-			return ts
-		}), ErrInvalidRequest},
+		"rename of nothing": {users(func(u *TableSpec) { u.Name, u.From = "people", "nobody" }), ErrSchemaConflict},
+		"column of nothing": {users(func(u *TableSpec) { u.Columns[1].From = "nobody" }), ErrSchemaConflict},
+		"two successors":    {append(users(func(*TableSpec) {}), users(func(u *TableSpec) { u.Name, u.From = "people", "users" })...), ErrSchemaConflict},
+		"invalid":           {users(func(u *TableSpec) { u.Columns = append(u.Columns, ColumnSpec{Name: "x", Type: "json"}) }), ErrInvalidRequest},
 	} {
 		if _, _, err := w.changeSchema(c.tables); !errors.Is(err, c.want) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	if w.schema.Version != 0 || readUser(t, w, "1").Row["avatar"] == nil {
+		t.Fatalf("a failed change changed the schema: %+v", w.schema)
+	}
 
-	added := extend(func(ts []TableSpec) []TableSpec {
-		ts[0].Columns = append(ts[0].Columns, ColumnSpec{Name: "email", Type: "text"})
-		return append(ts, TableSpec{Name: "teams", PrimaryKey: []string{"id"}, Columns: []ColumnSpec{{Name: "id", Type: "integer"}, {Name: "title", Type: "text", NotNull: true}}})
-	})
-	res, changed, err := w.changeSchema(added)
+	// Rename the table and a column, retype a column, drop another and add
+	// a table: the rows are copied, and indexes on kept columns follow.
+	v1 := []TableSpec{{Name: "people", From: "users", PrimaryKey: []string{"id"}, Columns: []ColumnSpec{
+		{Name: "id", Type: "integer"}, {Name: "full_name", From: "name", Type: "text", NotNull: true}, {Name: "score", Type: "text"},
+	}}, {Name: "teams", PrimaryKey: []string{"id"}, Columns: []ColumnSpec{{Name: "id", Type: "integer"}, {Name: "title", Type: "text"}}}}
+	res, changed, err := w.changeSchema(v1)
 	if err != nil || res.Version != 1 || !changed {
 		t.Fatalf("change = %+v %v", res, err)
 	}
-	if again, changed, err := w.changeSchema(added); err != nil || again.Version != 1 || changed {
+	if _, ok := w.schema.table("people"); !ok || w.schema.Tables[0].From != "" || w.schema.Tables[0].Columns[1].From != "" {
+		t.Fatalf("stored schema = %+v", w.schema)
+	}
+	if again, changed, err := w.changeSchema(w.schema.Tables); err != nil || again.Version != 1 || changed {
 		t.Fatalf("repeat = %+v %v", again, err)
 	}
-	if got := readUser(t, w, "1"); !got.Found || string(got.Row["email"]) != "null" {
-		t.Fatalf("existing row = %+v", got)
+	people := func(id string) ReadResult {
+		t.Helper()
+		got, err := w.Get(ReadRequest{Namespace: "project:alpha", Table: "people", PrimaryKey: row(map[string]string{"id": id})})
+		checkNative(t, err)
+		return got
 	}
-	if _, err = w.Write(t.Context(), rowWrite("bo", Mutation{Operation: Insert, Table: "users", Row: row(map[string]string{"id": "2", "name": `"Bo"`, "email": `"bo@x"`})},
-		Mutation{Operation: Insert, Table: "teams", Row: row(map[string]string{"id": "1", "title": `"core"`})})); err != nil {
+	if got := people("1"); !got.Found || string(got.Row["full_name"]) != `"Ada"` || string(got.Row["score"]) != `"1.5"` || got.Row["avatar"] != nil {
+		t.Fatalf("copied row = %+v", got)
+	}
+	if _, err = w.Get(ReadRequest{Namespace: "project:alpha", Table: "users", PrimaryKey: row(map[string]string{"id": "1"})}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("old name: %v", err)
+	}
+	indexes, err := tableIndexes(w.db, "people")
+	checkNative(t, err)
+	if len(indexes) != 1 || indexes[0].Name != "users_name" || !slices.Equal(indexes[0].Columns, []string{"full_name"}) {
+		t.Fatalf("indexes = %+v", indexes)
+	}
+
+	// Renames alone, here a swap of two column names, change in place.
+	v2 := slices.Clone(w.schema.Tables)
+	v2[1].Columns = []ColumnSpec{{Name: "title", From: "id", Type: "integer"}, {Name: "id", From: "title", Type: "text"}}
+	v2[1].PrimaryKey = []string{"title"}
+	plan, err := namespaceSchema{Stores: w.schema.Stores, Tables: v2}.transition(w.schema)
+	checkNative(t, err)
+	if c := plan.keep[1]; c.rebuild || !c.columnsRenamed() {
+		t.Fatalf("plan = %+v", c)
+	}
+	if _, err = w.Write(t.Context(), rowWrite("core", Mutation{Operation: Insert, Table: "teams", Row: row(map[string]string{"id": "7", "title": `"core"`})})); err != nil {
 		t.Fatal(err)
+	}
+	if res, _, err = w.changeSchema(v2); err != nil || res.Version != 2 {
+		t.Fatalf("swap = %+v %v", res, err)
+	}
+	got, err := w.Get(ReadRequest{Namespace: "project:alpha", Table: "teams", PrimaryKey: row(map[string]string{"title": "7"})})
+	if err != nil || string(got.Row["id"]) != `"core"` {
+		t.Fatalf("swapped columns = %+v %v", got, err)
+	}
+
+	// Two tables swap names, then one is dropped.
+	v3 := slices.Clone(w.schema.Tables)
+	v3[0].Name, v3[0].From, v3[1].Name, v3[1].From = "teams", "people", "people", "teams"
+	if res, _, err = w.changeSchema(v3); err != nil || res.Version != 3 {
+		t.Fatalf("table swap = %+v %v", res, err)
+	}
+	got, err = w.Get(ReadRequest{Namespace: "project:alpha", Table: "teams", PrimaryKey: row(map[string]string{"id": "2"})})
+	if err != nil || string(got.Row["full_name"]) != `"Bo"` {
+		t.Fatalf("swapped tables = %+v %v", got, err)
+	}
+	if res, _, err = w.changeSchema(w.schema.Tables[:1]); err != nil || res.Version != 4 {
+		t.Fatalf("drop = %+v %v", res, err)
+	}
+	if _, err = w.Get(ReadRequest{Namespace: "project:alpha", Table: "people", PrimaryKey: row(map[string]string{"title": "7"})}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("dropped table: %v", err)
+	}
+	// A write admitted for a dropped table is rejected, not applied.
+	if _, err = w.Write(t.Context(), rowWrite("late", Mutation{Operation: Insert, Table: "people", Row: row(map[string]string{"title": "8"})})); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("write to a dropped table: %v", err)
 	}
 	checkNative(t, w.Close())
 
-	// The namespace reopens at the version it holds; the configuration
-	// still declares version 0.
+	// The namespace reopens at the version it holds, whatever tables the
+	// configuration declares; its stores must still match.
 	w, err = OpenWriter(path, "project:alpha", cfg, DefaultWriterOptions())
 	checkNative(t, err)
-	if w.schema.Version != 1 || string(readUser(t, w, "2").Row["email"]) != `"bo@x"` {
-		t.Fatalf("reopened at %d", w.schema.Version)
+	if w.schema.Version != 4 || len(w.schema.Tables) != 1 {
+		t.Fatalf("reopened at %+v", w.schema)
 	}
-	got, err := w.Get(ReadRequest{Namespace: "project:alpha", Table: "teams", PrimaryKey: row(map[string]string{"id": "1"})})
-	if err != nil || string(got.Row["title"]) != `"core"` {
-		t.Fatalf("new table = %+v %v", got, err)
+	got, err = w.Get(ReadRequest{Namespace: "project:alpha", Table: "teams", PrimaryKey: row(map[string]string{"id": "1"})})
+	if err != nil || string(got.Row["full_name"]) != `"Ada"` {
+		t.Fatalf("reopened row = %+v %v", got, err)
 	}
 	checkNative(t, w.Close())
 	other := schemaConfig()
-	other.Namespaces[0].Tables[0].Columns[2].Type = "text"
+	other.Namespaces[0].Stores = other.Namespaces[0].Stores[:1]
 	if _, err = OpenWriter(path, "project:alpha", other, DefaultWriterOptions()); !errors.Is(err, ErrIdentityMismatch) {
-		t.Fatalf("diverging configuration: %v", err)
+		t.Fatalf("diverging stores: %v", err)
 	}
 }
 

@@ -58,7 +58,9 @@ type Assignment struct {
 }
 
 // TrackingSpec publishes the net changes of one table. An empty Table means
-// the keyed records. Past MaxKeys changed keys or MaxBytes of retained
+// the keyed records. Table names a table of the namespace's current schema,
+// which ChangeSchema can change; while the schema has no such table, the
+// table's tracking status reports it. Past MaxKeys changed keys or MaxBytes of retained
 // history, the oldest unpublished changes are dropped and subscribers must
 // reinitialize; past twice either budget, writes to the table are refused.
 // Zero budgets select 100000 keys and 64 MiB.
@@ -181,10 +183,17 @@ func (c Config) Validate() error {
 		if err := a.schema().validate(); err != nil {
 			return err
 		}
+		for _, t := range a.Tables {
+			if t.From != "" || slices.ContainsFunc(t.Columns, func(c ColumnSpec) bool { return c.From != "" }) {
+				return fmt.Errorf("%w: table %q of %q names a former name", ErrInvalidConfig, t.Name, a.Namespace)
+			}
+		}
+		// A tracked table is looked up in the namespace's current schema,
+		// which can differ from the configured tables.
 		tracked := make(map[string]bool, len(a.Tracking))
 		for _, t := range a.Tracking {
-			if _, ok := a.schema().table(t.Table); t.Table != "" && !ok || tracked[t.Table] {
-				return fmt.Errorf("%w: tracked table %q is undeclared or repeated", ErrInvalidConfig, t.Table)
+			if t.Table != "" && !validIdentifier(t.Table, 63) || tracked[t.Table] {
+				return fmt.Errorf("%w: tracked table %q is invalid or repeated", ErrInvalidConfig, t.Table)
 			}
 			tracked[t.Table] = true
 		}

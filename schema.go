@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -35,11 +36,14 @@ type StoreSpec struct {
 
 // TableSpec declares one relational table in the namespace's main member.
 // The configuration declares the tables a namespace is created with;
-// Runtime.ChangeSchema adds tables and columns later.
+// Runtime.ChangeSchema changes them later.
 type TableSpec struct {
 	Name       string       `json:"name"`
 	Columns    []ColumnSpec `json:"columns"`
 	PrimaryKey []string     `json:"primary_key"`
+	// From names the table this one had before a ChangeSchema call that
+	// renames it. Only ChangeSchema reads it; the schema never stores it.
+	From string `json:"from,omitempty"`
 }
 
 // ColumnSpec declares a column. Type is integer, real, text or blob.
@@ -48,6 +52,9 @@ type ColumnSpec struct {
 	Name    string `json:"name"`
 	Type    string `json:"type"`
 	NotNull bool   `json:"not_null,omitempty"`
+	// From names the column this one had before a ChangeSchema call that
+	// renames it. Only ChangeSchema reads it; the schema never stores it.
+	From string `json:"from,omitempty"`
 }
 
 var storeRoles = map[string]zova.StoreRole{"object": zova.StoreRoleObject, "vector": zova.StoreRoleVector, "graph": zova.StoreRoleGraph}
@@ -59,6 +66,8 @@ type namespaceSchema struct {
 	Stores  []StoreSpec `json:"stores,omitempty"`
 	Tables  []TableSpec `json:"tables,omitempty"`
 	Version uint64      `json:"version,omitempty"`
+	// raw is the stored form the schema was read from or written as.
+	raw string
 }
 
 func (a Assignment) schema() namespaceSchema {
@@ -108,9 +117,13 @@ func (s namespaceSchema) validate() error {
 			return fmt.Errorf("%w: invalid table %q", ErrInvalidConfig, t.Name)
 		}
 		tables[t.Name] = true
+		if t.From != "" && !validIdentifier(t.From, 63) {
+			return fmt.Errorf("%w: invalid former name of %q", ErrInvalidConfig, t.Name)
+		}
 		columns := make(map[string]bool)
 		for _, c := range t.Columns {
-			if !validIdentifier(c.Name, 63) || columns[c.Name] || c.Type != "integer" && c.Type != "real" && c.Type != "text" && c.Type != "blob" {
+			if !validIdentifier(c.Name, 63) || columns[c.Name] || c.Type != "integer" && c.Type != "real" && c.Type != "text" && c.Type != "blob" ||
+				c.From != "" && !validIdentifier(c.From, 63) {
 				return fmt.Errorf("%w: invalid column %q.%q", ErrInvalidConfig, t.Name, c.Name)
 			}
 			columns[c.Name] = true
@@ -144,6 +157,23 @@ func (t TableSpec) column(name string) (ColumnSpec, bool) {
 	return ColumnSpec{}, false
 }
 
+// notNull reports whether the column is declared NOT NULL.
+func (t TableSpec) notNull(c ColumnSpec) bool { return c.NotNull || t.inKey(c.Name) }
+
+// renamed reports whether the table or any of its columns names a former
+// name, and stored returns the table without those names.
+func (t TableSpec) renamed() bool {
+	return t.From != "" && t.From != t.Name || slices.ContainsFunc(t.Columns, func(c ColumnSpec) bool { return c.From != "" && c.From != c.Name })
+}
+
+func (t TableSpec) stored() TableSpec {
+	t.From, t.Columns = "", slices.Clone(t.Columns)
+	for i := range t.Columns {
+		t.Columns[i].From = ""
+	}
+	return t
+}
+
 func (t TableSpec) inKey(name string) bool {
 	for _, c := range t.PrimaryKey {
 		if c == name {
@@ -160,7 +190,7 @@ func (t TableSpec) ddl() string {
 	b.WriteString("CREATE TABLE " + quoted(t.Name) + " (")
 	for _, c := range t.Columns {
 		b.WriteString(quoted(c.Name) + " " + strings.ToUpper(c.Type))
-		if c.NotNull || t.inKey(c.Name) {
+		if t.notNull(c) {
 			b.WriteString(" NOT NULL")
 		}
 		b.WriteString(", ")

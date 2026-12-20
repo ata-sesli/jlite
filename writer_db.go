@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"golang.org/x/sys/unix"
@@ -149,7 +150,8 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*
 			live, err = parseSchema(s.schema)
 		}
 		if err == nil {
-			if _, e := live.transition(schema); e != nil || live.Version == 0 && live.canonical() != schema.canonical() {
+			// Past version 0 the namespace's own schema rules; stores never change.
+			if e := live.validate(); e != nil || !slices.Equal(live.Stores, schema.Stores) || live.Version == 0 && live.canonical() != schema.canonical() {
 				err = errors.Join(ErrIdentityMismatch, e)
 			}
 		}

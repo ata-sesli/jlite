@@ -151,9 +151,13 @@ item when its code and tests are on `main`.
   owner, standbys, change subscriptions and transaction participants read
   the live schema. `TestChangeSchema`, `TestRuntimeReplicatesStoresAndRows`,
   `TestIndexSwitchover`, `TestChangeSubscription`, `TestTransactionAPI`.
-- [ ] Non-additive schema changes: dropping, renaming or retyping tables and
-  columns, and adding stores (Zova forbids binding stores while replication
-  is enabled). No CLI command changes a schema.
+- [x] Non-additive schema changes: drop, rename and retype tables and
+  columns, change keys and `not_null`; reshaped tables are rebuilt with
+  their indexes, tracked ones are untracked and reset, and table reads take
+  the schema from their snapshot. `TestChangeSchema`, `TestIndexSwitchover`,
+  `TestChangeSubscription`.
+- [ ] Add stores to a namespace (Zova forbids binding stores while
+  replication is enabled). No CLI command changes a schema.
 
 ## Phase 12 — Observability and qualification
 

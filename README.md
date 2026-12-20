@@ -132,9 +132,10 @@ After correcting a failed open, retry it with
 
 A namespace can declare bound stores and relational tables. Stores are fixed
 when the namespace is created. The declared tables are the namespace's first
-schema (version 0); `Runtime.ChangeSchema` adds tables and columns later (see
-Online maintenance). Reopening with a declaration that the namespace's
-schema does not extend fails with `ErrIdentityMismatch`.
+schema (version 0); `Runtime.ChangeSchema` changes them later (see Online
+maintenance). At version 0, reopening with different tables fails with
+`ErrIdentityMismatch`; after a change, the namespace's own schema applies
+whatever tables the declaration lists. Different stores always fail.
 
 ```json
 {"namespace": "project:alpha", "owner": "a",
@@ -634,21 +635,48 @@ their request ledgers, so the result lists no stores. The copy has no
 replication history; restoring it into a cluster is not supported yet.
 
 `Runtime.ChangeSchema(ctx, namespace, tables)` moves a namespace on its owner
-to `tables`, the complete table list after the change. Only additive changes
-pass: new tables, and nullable columns appended to a table. Dropping or
-renaming a table or column, reordering or retyping columns, changing a key
-or adding a `not_null` column fails with `ErrSchemaConflict`; stores never
-change. The DDL and the next schema version commit in one transaction on
-main and reach standbys through replication, so the owner, standbys, table
-reads, change subscriptions and transaction participants all use the
-namespace's current schema. Existing rows read `null` in an added column. It
-returns like a write, after confirmation and the acknowledgement policy; the
-current tables return the current version and change nothing. A pending
-distributed transaction on the namespace delays the change until it
+to `tables`, the complete table list after the change. A table or column
+keeps the data of the one with its name, or of the one its `from` names;
+tables and columns the list leaves out are dropped with their data and
+indexes.
+
+```json
+[{"name": "people", "from": "users", "primary_key": ["id"], "columns": [
+  {"name": "id", "type": "integer"},
+  {"name": "full_name", "from": "name", "type": "text", "not_null": true},
+  {"name": "score", "type": "text"}]}]
+```
+
+Renames and nullable columns appended to a table change it in place. Any
+other change to a table copies its rows into a table of the new shape and
+recreates its indexes on the columns that remain. That covers dropping,
+reordering or retyping columns, changing `not_null`, and changing the
+primary key. A retyped value converts with SQLite's `CAST` and must convert
+back unchanged, so `"12"` becomes `12` but `"Ada"` cannot. The change fails
+with `ErrSchemaConflict`, and nothing changes, when:
+
+- rows do not fit, for example a `null` in a new `not_null` column, a
+  duplicate key, or a new key column on a table that has rows;
+- a rename is ambiguous, or names a table or column that does not exist;
+- an index build on a table to be dropped or reshaped is unfinished;
+- the stores change.
+
+The DDL and the next schema version commit in one transaction on main and
+reach standbys through replication. The owner, standbys, table reads, change
+subscriptions and transaction participants all use the namespace's current
+schema; a table read takes the schema from its own snapshot. A tracked table
+that is dropped, renamed or reshaped loses its change history, and its
+subscribers get a reset when it is tracked again (see Change subscriptions).
+A write queued for a dropped table or column is rejected.
+
+The call returns like a write, after confirmation and the acknowledgement
+policy; the current tables return the current version and change nothing. A
+pending distributed transaction on the namespace delays the change until it
 resolves. `Runtime.Schema(namespace)` returns the current schema on the
 owner or a standby, and `NodeStatus.SchemaVersion` its version. The
 configuration keeps the tables the namespace was created with. A
-transaction whose rows do not fit a participant's schema aborts.
+transaction whose rows do not fit a participant's schema aborts. No CLI
+command changes a schema yet.
 
 ## Phase 7 transaction qualification
 
@@ -838,6 +866,12 @@ it. A subscription's first batch is a reset. Later resets come from the
 publisher when its history expired past a budget, and from the subscription
 itself when the batch before the delivered one was discarded from the stream.
 `Unsubscribe` (CLI `unsubscribe`) removes the subscription.
+
+Tracking names tables of the namespace's current schema. A tracked table
+that `ChangeSchema` drops, renames or reshapes loses its history. The
+publisher tracks a reshaped table again and resets its subscribers. A
+renamed table is tracked again only once the configuration names its new
+name; until then `NodeStatus.Tracking` reports the old name as missing.
 
 A switchover or promotion carries the tracking state in the database. The
 successor continues from the last published batch without a reset. A

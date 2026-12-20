@@ -1,6 +1,7 @@
 package jlite
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,8 +13,10 @@ import (
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
-// ErrSchemaConflict rejects a schema change that is not additive.
-var ErrSchemaConflict = errors.New("schema change is not additive")
+// ErrSchemaConflict rejects a schema change the namespace cannot take: a
+// change of stores, an ambiguous rename, an unfinished index build on a
+// changed table, or rows that do not fit the new tables.
+var ErrSchemaConflict = errors.New("schema change conflicts with the namespace")
 
 // Schema is a namespace's current relational schema and its bound stores.
 // Version counts the changes since the namespace was created with the
@@ -38,44 +41,167 @@ func parseSchema(raw string) (s namespaceSchema, err error) {
 	if err = json.Unmarshal([]byte(raw), &s); err != nil {
 		return s, fmt.Errorf("%w: stored schema: %v", ErrIdentityMismatch, err)
 	}
+	s.raw = raw
 	return s, nil
 }
 
-// transition returns the statements that turn from into s. Only additive
-// changes pass: new tables, and nullable columns appended to a table.
-// Stores, keys and existing columns never change.
-func (s namespaceSchema) transition(from namespaceSchema) ([]string, error) {
-	if err := s.validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+// tableChange turns one existing table into its successor.
+type tableChange struct {
+	from, to TableSpec
+	// sources names, for each column of to, the column of from it keeps,
+	// or "" for a new column.
+	sources []string
+	// rebuild copies the rows into a new table; otherwise columns are
+	// renamed and appended in place.
+	rebuild bool
+}
+
+// columnsRenamed reports whether a kept column changes its name.
+func (c tableChange) columnsRenamed() bool {
+	for i, src := range c.sources {
+		if src != "" && src != c.to.Columns[i].Name {
+			return true
+		}
+	}
+	return false
+}
+
+// reshaped reports whether the table's name or the shape of its rows
+// changes, beyond nullable columns appended in place.
+func (c tableChange) reshaped() bool {
+	return c.rebuild || c.from.Name != c.to.Name || c.columnsRenamed()
+}
+
+// schemaPlan is a schema change: tables dropped, kept and created.
+type schemaPlan struct {
+	drop   []string
+	keep   []tableChange
+	create []TableSpec
+}
+
+// transition plans the change from from to s. A table or column continues
+// the one of its name, or the one its From names; every other table and
+// column of from is dropped. Stores never change.
+func (s namespaceSchema) transition(from namespaceSchema) (plan schemaPlan, err error) {
+	if err = s.validate(); err != nil {
+		return plan, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	if !slices.Equal(s.Stores, from.Stores) {
-		return nil, fmt.Errorf("%w: stores cannot change", ErrSchemaConflict)
+		return plan, fmt.Errorf("%w: stores cannot change", ErrSchemaConflict)
 	}
-	var ddl []string
-	for _, old := range from.Tables {
-		t, ok := s.table(old.Name)
-		if !ok {
-			return nil, fmt.Errorf("%w: table %q cannot be dropped", ErrSchemaConflict, old.Name)
-		}
-		if !slices.Equal(t.PrimaryKey, old.PrimaryKey) {
-			return nil, fmt.Errorf("%w: the primary key of %q cannot change", ErrSchemaConflict, old.Name)
-		}
-		if len(t.Columns) < len(old.Columns) || !slices.Equal(t.Columns[:len(old.Columns)], old.Columns) {
-			return nil, fmt.Errorf("%w: columns of %q can only be appended", ErrSchemaConflict, old.Name)
-		}
-		for _, c := range t.Columns[len(old.Columns):] {
-			if c.NotNull {
-				return nil, fmt.Errorf("%w: added column %q.%q must be nullable", ErrSchemaConflict, t.Name, c.Name)
-			}
-			ddl = append(ddl, "ALTER TABLE "+quoted(t.Name)+" ADD COLUMN "+quoted(c.Name)+" "+strings.ToUpper(c.Type))
-		}
-	}
+	claimed := make(map[string]bool, len(from.Tables))
 	for _, t := range s.Tables {
-		if _, ok := from.table(t.Name); !ok {
-			ddl = append(ddl, t.ddl())
+		source := cmp.Or(t.From, t.Name)
+		old, ok := from.table(source)
+		switch {
+		case !ok && t.From != "":
+			return plan, fmt.Errorf("%w: %q renames %q, which does not exist", ErrSchemaConflict, t.Name, t.From)
+		case !ok:
+			plan.create = append(plan.create, t.stored())
+			continue
+		case claimed[source]:
+			return plan, fmt.Errorf("%w: two tables continue %q", ErrSchemaConflict, source)
+		}
+		claimed[source] = true
+		c, err := t.changeFrom(old)
+		if err != nil {
+			return plan, err
+		}
+		plan.keep = append(plan.keep, c)
+	}
+	for _, old := range from.Tables {
+		if !claimed[old.Name] {
+			plan.drop = append(plan.drop, old.Name)
 		}
 	}
-	return ddl, nil
+	return plan, nil
+}
+
+// changeFrom plans how old becomes t. Columns appended to old, nullable,
+// with old's columns, types and key unchanged up to renames, change in
+// place; anything else rebuilds the table.
+func (t TableSpec) changeFrom(old TableSpec) (tableChange, error) {
+	c := tableChange{from: old, to: t.stored(), sources: make([]string, len(t.Columns))}
+	used := make(map[string]bool, len(old.Columns))
+	for i, col := range t.Columns {
+		source := cmp.Or(col.From, col.Name)
+		if _, ok := old.column(source); !ok {
+			if col.From != "" {
+				return c, fmt.Errorf("%w: %q.%q renames %q, which does not exist", ErrSchemaConflict, t.Name, col.Name, col.From)
+			}
+			continue
+		}
+		if used[source] {
+			return c, fmt.Errorf("%w: two columns of %q continue %q", ErrSchemaConflict, t.Name, source)
+		}
+		used[source], c.sources[i] = true, source
+	}
+	c.rebuild = len(t.Columns) < len(old.Columns) || len(t.PrimaryKey) != len(old.PrimaryKey)
+	for i, col := range t.Columns {
+		if c.rebuild {
+			break
+		}
+		if i >= len(old.Columns) {
+			c.rebuild = t.notNull(col)
+			continue
+		}
+		o := old.Columns[i]
+		c.rebuild = c.sources[i] != o.Name || col.Type != o.Type || t.notNull(col) != old.notNull(o)
+	}
+	for i, key := range t.PrimaryKey {
+		if c.rebuild {
+			break
+		}
+		at := slices.IndexFunc(t.Columns, func(col ColumnSpec) bool { return col.Name == key })
+		c.rebuild = c.sources[at] != old.PrimaryKey[i]
+	}
+	return c, nil
+}
+
+// untracked lists the old names of the tracked tables the plan drops or
+// reshapes: their native history would be orphaned or describe rows of
+// another shape. The change publisher tracks them again, by their new
+// names, with a reset.
+func (p schemaPlan) untracked(db *zova.DB) ([]string, error) {
+	names := slices.Clone(p.drop)
+	for _, c := range p.keep {
+		if c.reshaped() {
+			names = append(names, c.from.Name)
+		}
+	}
+	var tracked []string
+	for _, name := range names {
+		_, err := db.TrackingStatus(name, false)
+		switch zovaStatus(err) {
+		case zova.StatusOK:
+			if err != nil {
+				return nil, err
+			}
+			tracked = append(tracked, name)
+		case zova.StatusTrackingNotTracked:
+		default:
+			return nil, err
+		}
+	}
+	return tracked, nil
+}
+
+// checkBuilds refuses to reshape or drop a table with an unfinished index
+// build: the build names the table and its columns.
+func (p schemaPlan) checkBuilds(db *zova.DB) error {
+	builds, err := db.IndexBuilds()
+	if err != nil {
+		return err
+	}
+	for _, b := range builds {
+		affected := slices.Contains(p.drop, b.Table) || slices.ContainsFunc(p.keep, func(c tableChange) bool {
+			return c.from.Name == b.Table && c.reshaped()
+		})
+		if affected {
+			return fmt.Errorf("%w: index build %q on %q is unfinished; finish or cancel it first", ErrSchemaConflict, b.Name, b.Table)
+		}
+	}
+	return nil
 }
 
 // liveSchema returns the writer's schema without waiting for a batch.
@@ -86,14 +212,25 @@ func (w *Writer) liveSchema() namespaceSchema {
 }
 
 // ChangeSchema moves a namespace this runtime owns to tables, the complete
-// list of its tables after the change. Only additive changes pass: new
-// tables, and nullable columns appended to existing tables; anything else
-// fails with ErrSchemaConflict. The change commits on main with the next
-// schema version and reaches standbys through replication. It returns, like
-// a write, after confirmation and the namespace's acknowledgement policy.
-// The current tables return the current version and change nothing. A
-// pending distributed transaction on the namespace delays the change until
-// it resolves or ctx ends.
+// list of its tables after the change. A table or column keeps the data of
+// the one with its name, or of the one its From names; tables and columns
+// the list leaves out are dropped with their data and indexes. Appending
+// nullable columns and renaming change a table in place; other changes,
+// such as dropping or retyping a column, changing NOT NULL or the primary
+// key, or reordering columns, copy its rows into a new table and keep its
+// indexes on surviving columns. A retyped value converts with SQLite's CAST
+// and must convert back unchanged. Rows that do not fit, an ambiguous
+// rename, an unfinished index build on a reshaped or dropped table, or a
+// change of stores fail with ErrSchemaConflict and change nothing.
+//
+// The change commits on main with the next schema version and reaches
+// standbys through replication. It returns, like a write, after
+// confirmation and the namespace's acknowledgement policy. A dropped or
+// reshaped table that was tracked loses its change history; its
+// subscribers receive a reset once it is tracked again. The current tables
+// return the current version and change nothing. A pending distributed
+// transaction on the namespace delays the change until it resolves or ctx
+// ends.
 func (r *Runtime) ChangeSchema(ctx context.Context, namespace string, tables []TableSpec) (SchemaResult, error) {
 	n, w, err := r.maintained(namespace)
 	if err != nil {
@@ -130,7 +267,12 @@ func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed 
 	}
 	current := w.schema
 	result.Version = current.Version
-	if (namespaceSchema{Tables: tables}).canonical() == (namespaceSchema{Tables: current.Tables}).canonical() {
+	stored := make([]TableSpec, len(tables))
+	renamed := false
+	for i, t := range tables {
+		stored[i], renamed = t.stored(), renamed || t.renamed()
+	}
+	if !renamed && (namespaceSchema{Tables: stored}).canonical() == (namespaceSchema{Tables: current.Tables}).canonical() {
 		return result, false, nil
 	}
 	if w.draining {
@@ -139,14 +281,30 @@ func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed 
 	if w.txHeld {
 		return result, false, errTxHeld
 	}
-	target := namespaceSchema{Stores: current.Stores, Tables: tables, Version: current.Version + 1}
-	ddl, err := target.transition(current)
+	plan, err := namespaceSchema{Stores: current.Stores, Tables: tables}.transition(current)
 	if err != nil {
 		return result, false, err
 	}
+	target := namespaceSchema{Stores: current.Stores, Tables: stored, Version: current.Version + 1}
+	target.raw = target.canonical()
+	if err = plan.checkBuilds(w.db); err != nil {
+		return result, false, err
+	}
+	untrack, err := plan.untracked(w.db)
+	if err != nil {
+		return result, false, err
+	}
+	// Tracking calls commit on their own, so a table leaves tracking before
+	// the change. Should the change fail, the publisher tracks it again.
+	for _, name := range untrack {
+		w.trackingRevision.Add(1)
+		if err = w.db.UntrackTable(name); err != nil {
+			return result, false, fmt.Errorf("untrack %s: %w", name, err)
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		var clean bool
-		if clean, err = w.applySchema(target, ddl); err == nil {
+		if clean, err = w.applySchema(target, plan); err == nil {
 			break
 		}
 		if !clean {
@@ -160,6 +318,7 @@ func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed 
 	w.schemaMu.Lock()
 	w.schema = target
 	w.schemaMu.Unlock()
+	w.trackingRevision.Add(1)
 	w.signal()
 	result.Version = target.Version
 	if w.managed {
@@ -170,9 +329,9 @@ func (w *Writer) changeSchema(tables []TableSpec) (result SchemaResult, changed 
 	return result, true, err
 }
 
-// applySchema commits the statements and the new version in one transaction
-// on main. clean reports that no transaction remains open on the handle.
-func (w *Writer) applySchema(target namespaceSchema, ddl []string) (clean bool, err error) {
+// applySchema commits the plan and the new version in one transaction on
+// main. clean reports that no transaction remains open on the handle.
+func (w *Writer) applySchema(target namespaceSchema, plan schemaPlan) (clean bool, err error) {
 	for _, t := range target.Tables {
 		if _, ok := w.schema.table(t.Name); ok {
 			continue
@@ -189,13 +348,8 @@ func (w *Writer) applySchema(target namespaceSchema, ddl []string) (clean bool, 
 	if err = w.db.BeginPreparable(w.scope); err != nil {
 		return true, err
 	}
-	for _, statement := range ddl {
-		if err = w.db.Exec(statement); err != nil {
-			break
-		}
-	}
-	if err == nil {
-		err = executeSQL(w.db, "UPDATE jlite_state SET schema=? WHERE singleton=1", target.canonical())
+	if err = applyPlan(w.db, plan); err == nil {
+		err = executeSQL(w.db, "UPDATE jlite_state SET schema=? WHERE singleton=1", target.raw)
 	}
 	if err == nil {
 		err = w.db.Commit()
@@ -205,6 +359,237 @@ func (w *Writer) applySchema(target namespaceSchema, ddl []string) (clean bool, 
 	}
 	rollback := w.db.Rollback()
 	return rollback == nil, errors.Join(err, rollback)
+}
+
+// applyPlan runs the plan's statements in the caller's transaction. Renames
+// pass through temporary names, so names can swap.
+func applyPlan(db *zova.DB, plan schemaPlan) error {
+	var ddl []string
+	for _, name := range plan.drop {
+		ddl = append(ddl, "DROP TABLE "+quoted(name))
+	}
+	var moved []int
+	for i, c := range plan.keep {
+		if c.from.Name != c.to.Name {
+			moved = append(moved, i)
+			ddl = append(ddl, "ALTER TABLE "+quoted(c.from.Name)+" RENAME TO "+quoted(fmt.Sprintf("jlite_table_%d", i)))
+		}
+	}
+	for _, i := range moved {
+		ddl = append(ddl, "ALTER TABLE "+quoted(fmt.Sprintf("jlite_table_%d", i))+" RENAME TO "+quoted(plan.keep[i].to.Name))
+	}
+	for _, statement := range ddl {
+		if err := db.Exec(statement); err != nil {
+			return err
+		}
+	}
+	for _, c := range plan.keep {
+		var err error
+		if c.rebuild {
+			err = rebuildTable(db, c)
+		} else {
+			err = alterTable(db, c)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for _, t := range plan.create {
+		if err := db.Exec(t.ddl()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// alterTable renames columns and appends new ones in place.
+func alterTable(db *zova.DB, c tableChange) error {
+	table := quoted(c.to.Name)
+	var ddl []string
+	if c.columnsRenamed() {
+		for i, src := range c.sources {
+			if src != "" {
+				ddl = append(ddl, "ALTER TABLE "+table+" RENAME COLUMN "+quoted(src)+" TO "+quoted(fmt.Sprintf("jlite_column_%d", i)))
+			}
+		}
+		for i, src := range c.sources {
+			if src != "" {
+				ddl = append(ddl, "ALTER TABLE "+table+" RENAME COLUMN "+quoted(fmt.Sprintf("jlite_column_%d", i))+" TO "+quoted(c.to.Columns[i].Name))
+			}
+		}
+	}
+	for i, col := range c.to.Columns {
+		if c.sources[i] == "" {
+			ddl = append(ddl, "ALTER TABLE "+table+" ADD COLUMN "+quoted(col.Name)+" "+strings.ToUpper(col.Type))
+		}
+	}
+	for _, statement := range ddl {
+		if err := db.Exec(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rebuildTable copies the table, already under its new name, into a table
+// of the new shape, replaces it, and recreates its indexes whose columns
+// all remain.
+func rebuildTable(db *zova.DB, c tableChange) error {
+	indexes, err := tableIndexes(db, c.to.Name)
+	if err != nil {
+		return err
+	}
+	// A new key column has no value for the rows the table holds.
+	for _, key := range c.to.PrimaryKey {
+		if c.sources[slices.IndexFunc(c.to.Columns, func(col ColumnSpec) bool { return col.Name == key })] != "" {
+			continue
+		}
+		var rows bool
+		if rows, err = exists(db, "SELECT 1 FROM "+quoted(c.to.Name)+" LIMIT 1"); err != nil {
+			return err
+		}
+		if rows {
+			return fmt.Errorf("%w: new key column %q.%q has no value for existing rows", ErrSchemaConflict, c.to.Name, key)
+		}
+		break
+	}
+	var columns, values []string
+	for i, col := range c.to.Columns {
+		src := c.sources[i]
+		if src == "" {
+			continue
+		}
+		old, _ := c.from.column(src)
+		value := quoted(src)
+		if old.Type != col.Type {
+			// A value must survive the conversion and the way back.
+			kind := strings.ToUpper(col.Type)
+			var lost bool
+			lost, err = exists(db, "SELECT 1 FROM "+quoted(c.to.Name)+" WHERE "+value+" IS NOT NULL AND CAST(CAST("+value+" AS "+kind+") AS "+strings.ToUpper(old.Type)+") IS NOT "+value+" LIMIT 1")
+			if err != nil {
+				return err
+			}
+			if lost {
+				return fmt.Errorf("%w: values of %q.%q do not convert to %s", ErrSchemaConflict, c.to.Name, col.Name, col.Type)
+			}
+			value = "CAST(" + value + " AS " + kind + ")"
+		}
+		columns, values = append(columns, quoted(col.Name)), append(values, value)
+	}
+	next := c.to
+	next.Name = "jlite_rebuild"
+	if err = db.Exec(next.ddl()); err != nil {
+		return err
+	}
+	// With no column kept, no key column is either, so the table is empty.
+	if len(columns) != 0 {
+		err = db.Exec("INSERT INTO jlite_rebuild (" + strings.Join(columns, ",") + ") SELECT " + strings.Join(values, ",") + " FROM " + quoted(c.to.Name))
+	}
+	if zovaStatus(err) == zova.StatusConstraint {
+		return fmt.Errorf("%w: rows of %q do not fit its new columns or key: %w", ErrSchemaConflict, c.to.Name, err)
+	}
+	if err != nil {
+		return err
+	}
+	if err = db.Exec("DROP TABLE " + quoted(c.to.Name)); err == nil {
+		err = db.Exec("ALTER TABLE jlite_rebuild RENAME TO " + quoted(c.to.Name))
+	}
+	if err != nil {
+		return err
+	}
+	target := namespaceSchema{Tables: []TableSpec{c.to}}
+	for _, x := range indexes {
+		kept := true
+		for i, col := range x.Columns {
+			at := slices.Index(c.sources, col)
+			if kept = at >= 0; !kept {
+				break
+			}
+			x.Columns[i] = c.to.Columns[at].Name
+		}
+		if !kept {
+			continue
+		}
+		x.Table = c.to.Name
+		statement, err := x.sql(target)
+		if err == nil {
+			err = db.Exec(statement)
+		}
+		if zovaStatus(err) == zova.StatusConstraint {
+			return fmt.Errorf("%w: rows of %q break unique index %q: %w", ErrSchemaConflict, c.to.Name, x.Name, err)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tableIndexes lists a table's declared indexes and their columns.
+func tableIndexes(db *zova.DB, table string) (out []IndexSpec, err error) {
+	s, err := prepareSQL(db, "SELECT name, sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL ORDER BY name", table)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	for {
+		step, err := s.Step()
+		if err != nil {
+			return nil, err
+		}
+		if step != zova.StepRow {
+			break
+		}
+		var x IndexSpec
+		var statement string
+		if x.Name, _, err = s.ColumnText(0); err == nil {
+			statement, _, err = s.ColumnText(1)
+		}
+		if err != nil {
+			return nil, err
+		}
+		x.Unique = strings.HasPrefix(statement, "CREATE UNIQUE INDEX")
+		out = append(out, x)
+	}
+	for i := range out {
+		if out[i].Columns, err = indexColumns(db, out[i].Name); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func indexColumns(db *zova.DB, index string) (columns []string, err error) {
+	s, err := prepareSQL(db, "SELECT name FROM pragma_index_info(?) ORDER BY seqno", index)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	for {
+		step, err := s.Step()
+		if err != nil {
+			return nil, err
+		}
+		if step != zova.StepRow {
+			return columns, nil
+		}
+		name, _, err := s.ColumnText(0)
+		if err != nil {
+			return nil, err
+		}
+		columns = append(columns, name)
+	}
+}
+
+// exists reports whether the query returns a row.
+func exists(db *zova.DB, query string, args ...any) (found bool, err error) {
+	s, err := prepareSQL(db, query, args...)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	step, err := s.Step()
+	return step == zova.StepRow, err
 }
 
 // Schema returns a namespace's current schema, on the owner or a standby.

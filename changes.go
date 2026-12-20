@@ -192,21 +192,26 @@ func (r *Runtime) publishNode(ctx context.Context, name string, n *Node) {
 	if err != nil {
 		return
 	}
-	if !n.tracked {
+	// A schema change can drop, rename or untrack tables: reconcile again.
+	if revision := n.writer.trackingRevision.Load(); !n.tracked || n.trackedRevision != revision {
 		if err = n.writer.reconcileTracking(a); err != nil {
 			n.noteTracking(TrackingProgress{LastError: "reconcile: " + err.Error()})
 			return
 		}
-		n.tracked = true
+		n.tracked, n.trackedRevision = true, revision
 	}
 	if len(a.Tracking) == 0 {
 		return
 	}
 	progress := make([]TrackingProgress, 0, len(a.Tracking))
 	js, s, streamErr := r.changes(ctx)
+	schema := n.writer.liveSchema()
 	for _, spec := range a.Tracking {
 		var p TrackingProgress
 		err := streamErr
+		if _, ok := schema.table(spec.Table); spec.Table != "" && !ok {
+			err = fmt.Errorf("table %q is not in the namespace's schema", spec.Table)
+		}
 		if err == nil {
 			p, err = r.publishTable(ctx, js, s, n, a, spec.Table)
 		}
@@ -452,15 +457,16 @@ func writerToken(db *zova.DB) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(t[:]), nil
 }
 
-// reconcileTracking applies the local configuration: track, adjust budgets
-// and untrack. A newly tracked table publishes a reset first.
+// reconcileTracking applies the local configuration to the tables of the
+// namespace's current schema: track, adjust budgets and untrack. A newly
+// tracked table publishes a reset first.
 func (w *Writer) reconcileTracking(a Assignment) error {
 	want := make(map[string]TrackingSpec, len(a.Tracking))
 	for _, t := range a.Tracking {
 		want[nativeTable(t.Table)] = t
 	}
 	candidates := []string{recordsTable}
-	for _, t := range a.Tables {
+	for _, t := range w.liveSchema().Tables {
 		candidates = append(candidates, t.Name)
 	}
 	for _, native := range candidates {

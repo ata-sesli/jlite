@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
@@ -48,20 +49,23 @@ type Writer struct {
 	path    string
 	cfg     Config
 	// schema is written under mu and schemaMu, and read under either.
-	schema       namespaceSchema
-	schemaMu     sync.RWMutex
-	scope        zova.PreparableScope
-	namespace    string
-	options      WriterOptions
-	queue        chan *queuedWrite
-	stop         chan struct{}
-	done         chan struct{}
-	closing      bool
-	draining     bool
-	failed       error
-	closeErr     error
-	pendingCount int
-	pendingBytes int
+	schema   namespaceSchema
+	schemaMu sync.RWMutex
+	// trackingRevision counts schema changes and the native tracking they
+	// dropped; the change publisher reconciles tracking when it moves.
+	trackingRevision atomic.Uint64
+	scope            zova.PreparableScope
+	namespace        string
+	options          WriterOptions
+	queue            chan *queuedWrite
+	stop             chan struct{}
+	done             chan struct{}
+	closing          bool
+	draining         bool
+	failed           error
+	closeErr         error
+	pendingCount     int
+	pendingBytes     int
 
 	changeMu sync.Mutex
 	changed  chan struct{}
@@ -596,8 +600,9 @@ func (w *Writer) read(fn func(*zova.DB) error) error {
 	return errors.Join(fn(db), db.Close())
 }
 
-// readLocal serves a read that ValidateRead admitted.
-func readLocal(db *zova.DB, s namespaceSchema, r ReadRequest, l Limits) (ReadResult, error) {
+// readLocal serves a read that ValidateRead admitted. known is the schema
+// the caller last saw; a table read uses the one its snapshot holds.
+func readLocal(db *zova.DB, known namespaceSchema, r ReadRequest, l Limits) (ReadResult, error) {
 	switch {
 	case r.Object != "":
 		return readObject(db, r, l)
@@ -608,9 +613,29 @@ func readLocal(db *zova.DB, s namespaceSchema, r ReadRequest, l Limits) (ReadRes
 	case r.Table == "":
 		return readRecord(db, r)
 	}
+	return readTable(db, known, r, l)
+}
+
+// readTable reads rows and the schema that names them in one read
+// transaction, so a schema change committing meanwhile cannot split them.
+func readTable(db *zova.DB, known namespaceSchema, r ReadRequest, l Limits) (result ReadResult, err error) {
+	if err = db.Begin(); err != nil {
+		return result, err
+	}
+	defer func() { err = errors.Join(err, db.Rollback()) }()
+	state, err := readWriterState(db)
+	if err != nil {
+		return result, err
+	}
+	s := known
+	if state.schema != known.raw {
+		if s, err = parseSchema(state.schema); err != nil {
+			return result, err
+		}
+	}
 	t, ok := s.table(r.Table)
 	if !ok {
-		return ReadResult{}, fmt.Errorf("%w: unknown table %q", ErrInvalidRequest, r.Table)
+		return result, fmt.Errorf("%w: unknown table %q", ErrInvalidRequest, r.Table)
 	}
 	if r.Limit != 0 {
 		return queryRows(db, t, r, l)

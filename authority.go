@@ -3,7 +3,6 @@ package jlite
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -200,19 +199,17 @@ func (a *authority) confirm(ctx context.Context, w *Writer, k uint64) error {
 			return nil
 		}
 		if a.pending == nil {
-			w.mu.Lock()
-			t, err := w.db.CommitToken()
+			var token string
 			var state WriterState
-			if err == nil {
-				state, err = readWriterState(w.db)
-			} else {
-				err = tokenError(err)
-			}
-			w.mu.Unlock()
+			err := w.locked(func(db *zova.DB) (err error) {
+				if token, err = writerToken(db); err == nil {
+					state, err = readWriterState(db)
+				}
+				return err
+			})
 			if err != nil {
 				return err
 			}
-			token := base64.RawURLEncoding.EncodeToString(t[:])
 			pos, err := decodeToken(token)
 			if err != nil {
 				return err
@@ -375,14 +372,10 @@ func (n *Node) confirmLocal(ctx context.Context) error {
 		return nil
 	}
 	w := n.writer
-	w.mu.Lock()
-	t, err := w.db.CommitToken()
-	w.mu.Unlock()
+	token, err := w.token()
 	var pos zova.ReplicationPosition
 	if err == nil {
-		pos, err = decodeToken(base64.RawURLEncoding.EncodeToString(t[:]))
-	} else {
-		err = tokenError(err)
+		pos, err = decodeToken(token)
 	}
 	if err == nil && pos.K != 0 {
 		err = a.confirm(ctx, w, pos.K)

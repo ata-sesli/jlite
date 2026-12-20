@@ -2,7 +2,6 @@ package jlite
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -328,7 +327,7 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 		return err
 	}
 	if found || l.base.grant != nil {
-		status, err := w.db.ReplicationStatus()
+		status, err := wStatus(w)
 		if err != nil {
 			return err
 		}
@@ -339,7 +338,10 @@ func (l *replicationLink) openSource(ctx context.Context, w *Writer, path string
 			return ErrIdentityMismatch
 		}
 	}
-	l.producer, err = startNativeProducer(w.db, path)
+	err = w.locked(func(db *zova.DB) (err error) {
+		l.producer, err = startNativeProducer(db, path)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -408,8 +410,12 @@ func (l *replicationLink) exportCut(ctx context.Context, w *Writer, path string,
 			_ = os.RemoveAll(tmp)
 		}
 	}()
+	var cut zova.ReplicationPosition
 	l.exports.Lock()
-	cut, err := w.db.ExportBootstrap(filepath.Join(tmp, "data"), "jlite-bootstrap")
+	err = w.locked(func(db *zova.DB) (err error) {
+		cut, err = db.ExportBootstrap(filepath.Join(tmp, "data"), "jlite-bootstrap")
+		return err
+	})
 	l.exports.Unlock()
 	if err != nil {
 		return err
@@ -425,7 +431,7 @@ func (l *replicationLink) exportCut(ctx context.Context, w *Writer, path string,
 	if stream.CachedInfo().State.LastSeq != 0 {
 		return ErrStreamIdentity
 	}
-	l.binding = replicationBinding{Namespace: w.namespace, Owner: w.cfg.NodeID, Database: state.DatabaseID, History: cut.HistoryID, Cut: cut.K, SkippedThrough: cut.K, Created: stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)}
+	l.binding = replicationBinding{Namespace: w.name(), Owner: l.cfg.NodeID, Database: state.DatabaseID, History: cut.HistoryID, Cut: cut.K, SkippedThrough: cut.K, Created: stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)}
 	if err = syncDir(tmp); err != nil {
 		return err
 	}
@@ -797,14 +803,11 @@ func (n *Node) pass(ctx context.Context, caughtUp func()) (more bool, err error)
 // unpublished reports a commit whose envelope is not yet published. The
 // producer may not have cut it yet.
 func (n *Node) unpublished() bool {
-	w := n.writer
-	w.mu.Lock()
-	t, err := w.db.CommitToken()
-	w.mu.Unlock()
+	token, err := n.writer.token()
 	if err != nil {
 		return false
 	}
-	committed, err := decodeToken(base64.RawURLEncoding.EncodeToString(t[:]))
+	committed, err := decodeToken(token)
 	return err == nil && committed.HistoryID == n.link.base.history && committed.K > n.link.number
 }
 
@@ -830,16 +833,18 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 	}
 	w := n.writer
 	id := l.envelopes()
-	w.mu.Lock()
-	pos, err := w.db.HistoryPosition()
+	var pos zova.ReplicationPosition
 	var data []byte
-	if err == nil && (pos.HistoryID != id.history || pos.K < l.number) {
-		err = ErrIdentityMismatch
-	}
-	if err == nil && pos.K >= id.number {
-		data, err = w.db.ReadEnvelope(id.history, id.number)
-	}
-	w.mu.Unlock()
+	err := w.locked(func(db *zova.DB) (err error) {
+		pos, err = db.HistoryPosition()
+		if err == nil && (pos.HistoryID != id.history || pos.K < l.number) {
+			err = ErrIdentityMismatch
+		}
+		if err == nil && pos.K >= id.number {
+			data, err = db.ReadEnvelope(id.history, id.number)
+		}
+		return err
+	})
 	if err != nil || pos.K < id.number {
 		return false, err
 	}

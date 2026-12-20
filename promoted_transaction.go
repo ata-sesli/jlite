@@ -34,9 +34,11 @@ func (r *Runtime) pinPrepared(ctx context.Context, n *Node, fence *Placement, h 
 	if d.Parts[i].Resolved || d.Complete {
 		return errTxHeld
 	}
-	n.writer.mu.Lock()
-	defer n.writer.mu.Unlock()
-	status, err := n.writer.db.PreparedOutcome(d.ID)
+	var status zova.PreparedOutcome
+	err = n.writer.locked(func(db *zova.DB) (err error) {
+		status, err = db.PreparedOutcome(d.ID)
+		return err
+	})
 	if err != nil {
 		return txNativeError(err)
 	}
@@ -175,9 +177,11 @@ func (r *Runtime) confirmPromoted(ctx context.Context, p Placement) error {
 	if d.Decision == txCommit {
 		want = zova.PreparedOutcomeCommitted
 	}
-	w.mu.Lock()
-	outcome, err := w.db.PreparedOutcome(d.ID)
-	w.mu.Unlock()
+	var outcome zova.PreparedOutcome
+	err = w.locked(func(db *zova.DB) (err error) {
+		outcome, err = db.PreparedOutcome(d.ID)
+		return err
+	})
 	if err != nil {
 		return txNativeError(err)
 	}

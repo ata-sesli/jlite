@@ -109,9 +109,9 @@ func (l *replicationLink) acceptAck(w *Writer, node string, a standbyAck) error 
 			return err
 		}
 	}
-	w.mu.Lock()
-	err := w.db.Acknowledge(registration(node), zova.ReplicationPosition{HistoryID: a.History, K: a.Received}, zova.ReplicationPosition{HistoryID: a.History, K: a.Applied})
-	w.mu.Unlock()
+	err := w.locked(func(db *zova.DB) error {
+		return db.Acknowledge(registration(node), zova.ReplicationPosition{HistoryID: a.History, K: a.Received}, zova.ReplicationPosition{HistoryID: a.History, K: a.Applied})
+	})
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (l *replicationLink) retireRemoved(w *Writer) (err error) {
 		}
 	}
 	for _, node := range removed {
-		if err = w.db.ForgetStandby(registration(node)); err != nil {
+		if err = w.locked(func(db *zova.DB) error { return db.ForgetStandby(registration(node)) }); err != nil {
 			return err
 		}
 		if err = executeSQL(l.ctl.db, "DELETE FROM standby_progress WHERE namespace=? AND node=?", l.base.namespace, node); err != nil {

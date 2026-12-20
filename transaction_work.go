@@ -57,22 +57,22 @@ func (n *Node) checkPrepared(h txHold) error {
 		return err
 	}
 	w := n.writer
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.txHeld && h.Key == "" || h.Key != "" && (h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != status.AssignmentRevision) {
-		return errTxInvariant
-	}
-	prepared, err := w.db.PreparedTransactions()
-	if err != nil {
-		return txNativeError(err)
-	}
-	for _, p := range prepared {
-		if !p.Installed || hex.EncodeToString(p.XID[:]) != h.Key {
+	return w.locked(func(db *zova.DB) error {
+		if w.txHeldLocked() && h.Key == "" || h.Key != "" && (h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != status.AssignmentRevision) {
 			return errTxInvariant
 		}
-	}
-	w.txHeld = h.Key != ""
-	return nil
+		prepared, err := db.PreparedTransactions()
+		if err != nil {
+			return txNativeError(err)
+		}
+		for _, p := range prepared {
+			if !p.Installed || hex.EncodeToString(p.XID[:]) != h.Key {
+				return errTxInvariant
+			}
+		}
+		w.setTxHeldLocked(h.Key != "")
+		return nil
+	})
 }
 
 func (c *controller) requireFree(name string) error {

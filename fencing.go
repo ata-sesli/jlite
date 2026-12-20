@@ -2,7 +2,6 @@ package jlite
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -61,18 +60,12 @@ func (p Placement) validEpoch(registration uint64) bool {
 	return err == nil
 }
 
-func (n *Node) ownerCut() (string, error) {
-	w := n.writer
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.available(); err != nil {
-		return "", err
-	}
-	t, err := w.db.CommitToken()
-	if err != nil {
-		return "", tokenError(err)
-	}
-	return base64.RawURLEncoding.EncodeToString(t[:]), nil
+func (n *Node) ownerCut() (token string, err error) {
+	err = n.writer.serving(func(db *zova.DB, _ namespaceSchema) (err error) {
+		token, err = writerToken(db)
+		return err
+	})
+	return token, err
 }
 
 // FenceOwner permanently retires a cooperative managed owner. It cannot

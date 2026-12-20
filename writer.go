@@ -2,6 +2,7 @@ package jlite
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,19 +55,19 @@ type Writer struct {
 	schemaMu sync.RWMutex
 	// trackingRevision counts schema changes and the native tracking they
 	// dropped; the change publisher reconciles tracking when it moves.
-	trackingRevision atomic.Uint64
-	scope            zova.PreparableScope
-	namespace        string
-	options          WriterOptions
-	queue            chan *queuedWrite
-	stop             chan struct{}
-	done             chan struct{}
-	closing          bool
-	draining         bool
-	failed           error
-	closeErr         error
-	pendingCount     int
-	pendingBytes     int
+	trackingRevisions atomic.Uint64
+	scope             zova.PreparableScope
+	namespace         string
+	options           WriterOptions
+	queue             chan *queuedWrite
+	stop              chan struct{}
+	done              chan struct{}
+	closing           bool
+	draining          bool
+	failed            error
+	closeErr          error
+	pendingCount      int
+	pendingBytes      int
 
 	// changed fires on each commit of main or a store.
 	changed broadcast
@@ -235,6 +236,110 @@ func (w *Writer) available() error {
 	}
 	return nil
 }
+
+// locked runs fn on the handle while holding the writer lock, which
+// excludes commits.
+func (w *Writer) locked(fn func(db *zova.DB) error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return fn(w.db)
+}
+
+// serving runs fn like locked, with the schema, if the writer is available.
+func (w *Writer) serving(fn func(db *zova.DB, schema namespaceSchema) error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.available(); err != nil {
+		return err
+	}
+	return fn(w.db, w.schema)
+}
+
+// token returns the token of the writer's last commit.
+func (w *Writer) token() (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return writerToken(w.db)
+}
+
+// txHeldLocked reports whether a prepared distributed transaction holds
+// main. The caller holds the writer lock through locked or serving.
+func (w *Writer) txHeldLocked() bool { return w.txHeld }
+
+// setTxHeldLocked records whether a prepared transaction holds main. The
+// caller holds the writer lock.
+func (w *Writer) setTxHeldLocked(held bool) { w.txHeld = held }
+
+// setTxHeld records under the lock that a prepared transaction holds main.
+func (w *Writer) setTxHeld(held bool) {
+	w.mu.Lock()
+	w.txHeld = held
+	w.mu.Unlock()
+}
+
+// busyLocked reports a draining writer or one with queued writes. The
+// caller holds the writer lock.
+func (w *Writer) busyLocked() bool { return w.draining || w.pendingCount != 0 }
+
+// drain refuses new writes to main and its stores; queued writes still run.
+func (w *Writer) drain() {
+	w.mu.Lock()
+	w.setDraining()
+	w.mu.Unlock()
+}
+
+// writerStatus is the writer's part of a node's status.
+type writerStatus struct {
+	State             WriterState
+	Replication       zova.ReplicationStatus
+	Stores            []StoreProgress
+	SchemaVersion     uint64
+	Draining          bool
+	PendingOperations int
+	PendingBytes      int
+	// Failed joins the failures of main and its stores.
+	Failed error
+}
+
+// status samples the writer under its lock; replication adds Zova's
+// replication status. Fields are filled even when err is set.
+func (w *Writer) status(replication bool) (s writerStatus, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	s.State, err = readWriterState(w.db)
+	if replication && err == nil {
+		s.Replication, err = w.db.ReplicationStatus()
+	}
+	if err == nil {
+		s.Stores, err = storeProgress(w.db, w.schema)
+	}
+	s.SchemaVersion, s.Draining = w.schema.Version, w.draining
+	s.PendingOperations, s.PendingBytes, s.Failed = w.pendingCount, w.pendingBytes, w.failed
+	for _, c := range w.storeWriters() {
+		c.mu.Lock()
+		s.PendingOperations += c.pendingCount
+		s.PendingBytes += c.pendingBytes
+		s.Failed = errors.Join(s.Failed, c.failed)
+		c.mu.Unlock()
+	}
+	return s, err
+}
+
+// stopped is closed once the writer stops admitting writes.
+func (w *Writer) stopped() <-chan struct{} { return w.stop }
+
+// quiesce stops admission and waits for accepted work to finish; Close
+// still releases the handle.
+func (w *Writer) quiesce() {
+	w.stopAdmission()
+	<-w.done
+}
+
+// dataPath is the absolute path of the main member.
+func (w *Writer) dataPath() string { return w.path }
+
+// name is the writer's namespace.
+func (w *Writer) name() string { return w.namespace }
 
 func (w *Writer) stopAdmission() {
 	w.mu.Lock()
@@ -702,4 +807,53 @@ func (w *Writer) State() (WriterState, error) {
 	s, err := readWriterState(w.db)
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
 	return s, err
+}
+
+// Finish outside the transaction, still under the writer lock. A retry may
+// get a later covering cut. It never reapplies a retained request.
+func (w *Writer) finishCommit(out []writeOutcome) {
+	var encoded string
+	var err error
+	if w.managed {
+		var token zova.CommitToken
+		token, err = w.db.CommitToken()
+		if err == nil {
+			encoded = base64.RawURLEncoding.EncodeToString(token[:])
+		} else {
+			err = errors.Join(ErrTokenUnavailable, tokenError(err))
+		}
+	}
+	for i := range out {
+		if out[i].err != nil {
+			continue
+		}
+		out[i].result.Acknowledged = "local"
+		out[i].result.CommitToken = encoded
+		out[i].err = err
+	}
+}
+
+func (w *Writer) waitIdle(ctx context.Context) error {
+	for {
+		w.mu.Lock()
+		pending, changed, err := w.pendingCount, w.changes(), w.available()
+		w.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if pending == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+	for _, c := range w.storeWriters() {
+		if err := c.waitIdle(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }

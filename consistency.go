@@ -41,30 +41,6 @@ func tokenError(err error) error {
 	return err
 }
 
-// Finish outside the transaction, still under the writer lock. A retry may
-// get a later covering cut. It never reapplies a retained request.
-func (w *Writer) finishCommit(out []writeOutcome) {
-	var encoded string
-	var err error
-	if w.managed {
-		var token zova.CommitToken
-		token, err = w.db.CommitToken()
-		if err == nil {
-			encoded = base64.RawURLEncoding.EncodeToString(token[:])
-		} else {
-			err = errors.Join(ErrTokenUnavailable, tokenError(err))
-		}
-	}
-	for i := range out {
-		if out[i].err != nil {
-			continue
-		}
-		out[i].result.Acknowledged = "local"
-		out[i].result.CommitToken = encoded
-		out[i].err = err
-	}
-}
-
 func parseToken(s string) (zova.CommitToken, error) {
 	if len(s) != base64.RawURLEncoding.EncodedLen(zova.CommitTokenLen) {
 		return zova.CommitToken{}, ErrInvalidRequest
@@ -155,7 +131,7 @@ func (n *Node) waitDurability(ctx context.Context, p NamespacePolicy, token stri
 		}
 		select {
 		case <-changed:
-		case <-n.writer.stop:
+		case <-n.writer.stopped():
 			return ErrNodeClosed
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.Canceled) {

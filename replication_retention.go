@@ -31,10 +31,12 @@ func (b replicationBinding) pin() string {
 	return "jlite-bootstrap"
 }
 
-func wStatus(w *Writer) (zova.ReplicationStatus, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.db.ReplicationStatus()
+func wStatus(w *Writer) (status zova.ReplicationStatus, err error) {
+	err = w.locked(func(db *zova.DB) (err error) {
+		status, err = db.ReplicationStatus()
+		return err
+	})
+	return status, err
 }
 
 func (l *replicationLink) loadRefresh() (err error) {
@@ -344,19 +346,19 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 func (l *replicationLink) releasePins(w *Writer, next replicationBinding) error {
 	old := next
 	old.Alternate = !next.Alternate
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, node := range l.replicas {
-		if a, ok := l.acks[node]; ok && a.Received >= next.Cut {
-			continue
+	return w.locked(func(db *zova.DB) error {
+		for _, node := range l.replicas {
+			if a, ok := l.acks[node]; ok && a.Received >= next.Cut {
+				continue
+			}
+			// The replacement bootstrap now covers the expired registration.
+			if err := db.ForgetStandby(registration(node)); err != nil {
+				return err
+			}
+			delete(l.acks, node)
 		}
-		// The replacement bootstrap now covers the expired registration.
-		if err := w.db.ForgetStandby(registration(node)); err != nil {
-			return err
-		}
-		delete(l.acks, node)
-	}
-	return w.db.ForgetStandby(old.pin())
+		return db.ForgetStandby(old.pin())
+	})
 }
 
 // Persist a changed recovery plan before touching either transport stream.

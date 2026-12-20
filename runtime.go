@@ -173,9 +173,7 @@ func (r *Runtime) open(p Placement) error {
 			return errors.Join(e, n.Close())
 		}
 		if p.Grant != nil && p.Prepared != nil {
-			n.writer.mu.Lock()
-			n.writer.txHeld = true
-			n.writer.mu.Unlock()
+			n.writer.setTxHeld(true)
 		}
 	}
 	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {
@@ -191,9 +189,7 @@ func (r *Runtime) open(p Placement) error {
 	} else {
 		delete(r.failed, a.Namespace)
 		if n.writer != nil && (r.drained != nil || r.drains[a.Namespace] != nil) {
-			n.writer.mu.Lock()
-			n.writer.setDraining()
-			n.writer.mu.Unlock()
+			n.writer.drain()
 		}
 		r.nodes[a.Namespace] = n
 	}

@@ -29,9 +29,7 @@ func (r *Runtime) Drain(ctx context.Context) error {
 	r.mu.Unlock()
 	for _, n := range r.nodes {
 		if w := n.writer; w != nil {
-			w.mu.Lock()
-			w.setDraining()
-			w.mu.Unlock()
+			w.drain()
 		}
 	}
 	select {
@@ -90,9 +88,7 @@ func (r *Runtime) DrainNamespace(ctx context.Context, name string) error {
 		}
 	}
 	r.mu.Unlock()
-	w.mu.Lock()
-	w.setDraining()
-	w.mu.Unlock()
+	w.drain()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -128,31 +124,6 @@ func (r *Runtime) admitWrite(name string) error {
 		r.inflight = map[string]int{}
 	}
 	r.inflight[name]++
-	return nil
-}
-
-func (w *Writer) waitIdle(ctx context.Context) error {
-	for {
-		w.mu.Lock()
-		pending, changed, err := w.pendingCount, w.changes(), w.available()
-		w.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		if pending == 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
-		}
-	}
-	for _, c := range w.storeWriters() {
-		if err := c.waitIdle(ctx); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 

@@ -174,7 +174,7 @@ func (r *Runtime) BuildIndex(ctx context.Context, namespace string, spec IndexSp
 		return err
 	}
 	defer r.endIndex(namespace, spec.Name, run)
-	db, err := maintenanceDB(w.path, false)
+	db, err := maintenanceDB(w.dataPath(), false)
 	if err != nil {
 		return err
 	}
@@ -241,7 +241,7 @@ func (r *Runtime) CancelIndexBuild(ctx context.Context, namespace, name string) 
 		return err
 	}
 	defer r.endIndex(namespace, name, run)
-	db, err := maintenanceDB(w.path, false)
+	db, err := maintenanceDB(w.dataPath(), false)
 	if err != nil {
 		return err
 	}
@@ -344,7 +344,7 @@ func (r *Runtime) maintenanceOpen(ctx context.Context, n *Node) error {
 	default:
 	}
 	r.mu.RLock()
-	draining := r.drained != nil || r.drains[n.writer.namespace] != nil
+	draining := r.drained != nil || r.drains[n.writer.name()] != nil
 	r.mu.RUnlock()
 	if draining {
 		return ErrDraining
@@ -479,12 +479,7 @@ func listIndexes(db *zova.DB, schema namespaceSchema) (out []IndexStatus, err er
 // withDB runs fn on the owner's writer handle or the standby's reader.
 func (n *Node) withDB(fn func(*zova.DB, namespaceSchema) error) error {
 	if w := n.writer; w != nil {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		if err := w.available(); err != nil {
-			return err
-		}
-		return fn(w.db, w.schema)
+		return w.serving(fn)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -508,7 +503,7 @@ func (n *Node) withDB(fn func(*zova.DB, namespaceSchema) error) error {
 // holds n.mu when the node is a standby.
 func (n *Node) pathLocked() string {
 	if n.writer != nil {
-		return n.writer.path
+		return n.writer.dataPath()
 	}
 	return filepath.Join(filepath.Dir(n.link.path), n.link.set, filepath.Base(n.link.path))
 }

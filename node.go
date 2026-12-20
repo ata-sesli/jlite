@@ -238,7 +238,7 @@ func (n *Node) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
 	for {
 		var changed, stop <-chan struct{}
 		if n.writer != nil {
-			changed, stop = n.writer.changes(), n.writer.stop
+			changed, stop = n.writer.changes(), n.writer.stopped()
 		} else {
 			n.mu.Lock()
 			changed, stop = n.link.changed.wait(), n.link.done
@@ -322,38 +322,24 @@ func (n *Node) snapshotLocked() (NodeStatus, error) {
 		n.status.Ready = !n.status.Closing && err == nil
 		return n.status, err
 	}
-	w := n.writer
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	state, err := readWriterState(w.db)
+	ws, err := n.writer.status(n.link != nil)
 	s := &n.status
-	if n.link != nil && err == nil {
-		var st zova.ReplicationStatus
-		st, err = w.db.ReplicationStatus()
-		s.RetainedBytes, s.CopyLagBytes, s.HistoryHead = st.RetainedBytes, st.CopyLagBytes, st.LastK
-	}
 	if err == nil {
-		s.Stores, err = storeProgress(w.db, w.schema)
-	}
-	if err == nil {
+		if n.link != nil {
+			st := ws.Replication
+			s.RetainedBytes, s.CopyLagBytes, s.HistoryHead = st.RetainedBytes, st.CopyLagBytes, st.LastK
+		}
+		s.Stores = ws.Stores
 		err = n.storageLocked()
 	}
-	s.RequestEpoch = state.Sequence / RequestWindow
-	s.DatabaseID, s.LocalSequence = state.DatabaseID, state.Sequence
-	s.Draining = w.draining
-	s.SchemaVersion = w.schema.Version
-	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
-	failed := w.failed
-	for _, c := range w.storeWriters() {
-		c.mu.Lock()
-		s.PendingOperations += c.pendingCount
-		s.PendingBytes += c.pendingBytes
-		failed = errors.Join(failed, c.failed)
-		c.mu.Unlock()
-	}
-	s.Ready = !s.Closing && failed == nil && err == nil
-	if failed != nil {
-		s.Blocked = failed.Error()
+	s.RequestEpoch = ws.State.Sequence / RequestWindow
+	s.DatabaseID, s.LocalSequence = ws.State.DatabaseID, ws.State.Sequence
+	s.Draining = ws.Draining
+	s.SchemaVersion = ws.SchemaVersion
+	s.PendingOperations, s.PendingBytes = ws.PendingOperations, ws.PendingBytes
+	s.Ready = !s.Closing && ws.Failed == nil && err == nil
+	if ws.Failed != nil {
+		s.Blocked = ws.Failed.Error()
 	}
 	return *s, err
 }
@@ -371,8 +357,7 @@ func (n *Node) storageLocked() (err error) {
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
 		if n.writer != nil {
-			n.writer.stopAdmission()
-			<-n.writer.done
+			n.writer.quiesce()
 		}
 		if n.link != nil {
 			n.link.cancel()

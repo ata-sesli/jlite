@@ -56,6 +56,10 @@ func (r *Runtime) startManaged() error {
 	}
 	r.retries.Add(1)
 	go r.runChanges()
+	if r.options.FailoverAfter > 0 {
+		r.retries.Add(1)
+		go r.runFailover()
+	}
 	r.retries.Add(1)
 	go func() {
 		defer r.retries.Done()

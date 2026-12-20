@@ -3,6 +3,7 @@ package jlite
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"time"
 )
@@ -47,6 +48,8 @@ func (l Limits) validate() error {
 // The owner is already a host and must not also appear in Replicas. Stores
 // and Tables are fixed when the namespace is created. Tracking is read from
 // the owner's local configuration each time it opens the namespace.
+// Restore, also local, is a backup the owner copies in when it creates the
+// namespace; it is ignored once the namespace exists.
 type Assignment struct {
 	Namespace string          `json:"namespace"`
 	Owner     string          `json:"owner"`
@@ -55,6 +58,7 @@ type Assignment struct {
 	Stores    []StoreSpec     `json:"stores,omitempty"`
 	Tables    []TableSpec     `json:"tables,omitempty"`
 	Tracking  []TrackingSpec  `json:"tracking,omitempty"`
+	Restore   string          `json:"restore,omitempty"`
 }
 
 // TrackingSpec publishes the net changes of one table. An empty Table means
@@ -196,6 +200,9 @@ func (c Config) Validate() error {
 				return fmt.Errorf("%w: tracked table %q is invalid or repeated", ErrInvalidConfig, t.Table)
 			}
 			tracked[t.Table] = true
+		}
+		if a.Restore != "" && (!filepath.IsAbs(a.Restore) || filepath.Ext(a.Restore) != ".zova") {
+			return fmt.Errorf("%w: restore source of %q must be an absolute .zova path", ErrInvalidConfig, a.Namespace)
 		}
 		// Two of Zova's 32 registrations protect overlapping exports.
 		if len(a.Replicas) > 30 {

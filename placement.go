@@ -88,9 +88,9 @@ func (r *Runtime) fetchPlacement(ctx context.Context, s jetstream.Stream, name s
 	return p, nil
 }
 
-// Tracking stays local to each owner's configuration.
+// Tracking and Restore stay local to each owner's configuration.
 func (r *Runtime) initialPlacement(a Assignment) Placement {
-	a.Tracking = nil
+	a.Tracking, a.Restore = nil, ""
 	return Placement{Assignment: a, OwnerIdentity: r.controller.identity, OwnershipEpoch: r.controller.registrationEpoch}
 }
 

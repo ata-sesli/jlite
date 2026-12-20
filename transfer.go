@@ -17,6 +17,24 @@ import (
 // Only the transport sees fragments. Standbys require a complete verified envelope.
 const transferChunk = 256 << 10
 
+// transferRead bounds one chunk read. JetStream can leave an API request
+// unanswered, for example while a new stream elects its leader, so a read
+// that gets no reply is sent again instead of waiting out the caller's
+// whole deadline.
+const transferRead = 5 * time.Second
+
+func getChunk(ctx context.Context, stream jetstream.Stream, seq uint64) (*jetstream.RawStreamMsg, error) {
+	for {
+		try, cancel := context.WithTimeout(ctx, transferRead)
+		msg, err := stream.GetMsg(try, seq)
+		expired := try.Err() != nil
+		cancel()
+		if err == nil || !expired || ctx.Err() != nil {
+			return msg, err
+		}
+	}
+}
+
 var errTransfer = errors.New("invalid or incomplete transfer")
 
 // errBootstrapInvalid marks a downloaded copy that failed verification.
@@ -208,7 +226,7 @@ func (id transferID) publish(ctx context.Context, js jetstream.JetStream, stream
 			return ErrSequenceGap
 		}
 		if cursor < info.State.LastSeq {
-			msg, err := stream.GetMsg(ctx, cursor+1)
+			msg, err := getChunk(ctx, stream, cursor+1)
 			if err != nil {
 				return err
 			}
@@ -241,7 +259,7 @@ func (id transferID) fetch(ctx context.Context, stream jetstream.Stream, previou
 			return nil, ErrSequenceGap
 		}
 		cursor++
-		msg, err := stream.GetMsg(ctx, cursor)
+		msg, err := getChunk(ctx, stream, cursor)
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
 			return nil, ErrSequenceGap
 		}

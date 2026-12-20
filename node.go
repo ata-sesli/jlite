@@ -21,6 +21,11 @@ type NodeOptions struct {
 	RefreshBytes uint64
 	Writer       WriterOptions
 	Broker       ConnectionOptions
+	// FailoverAfter enables automatic failover on a managed node: after the
+	// owner has had no broker presence this long, a nominated candidate
+	// holding its confirmed cut revokes it and promotes itself. Zero
+	// disables it.
+	FailoverAfter time.Duration
 }
 
 func DefaultNodeOptions() NodeOptions {

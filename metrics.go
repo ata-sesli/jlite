@@ -64,8 +64,9 @@ type TransactionMetrics struct {
 type OwnershipMetrics struct {
 	// Switchovers, Fences and Revocations count successful calls on this
 	// node; Promotions count namespaces this node took over as successor,
-	// and Rejoins the retired namespaces it rejoined as a standby.
-	Switchovers, Fences, Revocations, Promotions, Rejoins uint64
+	// Rejoins the retired namespaces it rejoined as a standby, and
+	// Failovers the namespaces it took over through automatic failover.
+	Switchovers, Fences, Revocations, Promotions, Rejoins, Failovers uint64
 	// Promotion is the successor's time to take over a namespace.
 	Promotion Duration
 }
@@ -144,7 +145,7 @@ type metrics struct {
 	succeeded, failed, replayed, forwarded, conflicts, conflictRetries atomic.Uint64
 	bootstraps, rebootstraps, verifyFailures, bootstrapBytes           atomic.Uint64
 	committed, aborted, undecided                                      atomic.Uint64
-	switchovers, fences, revocations, promotions, rejoins              atomic.Uint64
+	switchovers, fences, revocations, promotions, rejoins, failovers   atomic.Uint64
 	write, bootstrap, decision, prepare, promotion, catchUp            duration
 }
 
@@ -185,7 +186,7 @@ func (r *Runtime) Metrics() (Metrics, error) {
 		Transactions: TransactionMetrics{Committed: m.committed.Load(), Aborted: m.aborted.Load(), Undecided: m.undecided.Load(),
 			Decision: m.decision.get(), Prepare: m.prepare.get()},
 		Ownership: OwnershipMetrics{Switchovers: m.switchovers.Load(), Fences: m.fences.Load(), Revocations: m.revocations.Load(),
-			Promotions: m.promotions.Load(), Rejoins: m.rejoins.Load(), Promotion: m.promotion.get()},
+			Promotions: m.promotions.Load(), Rejoins: m.rejoins.Load(), Failovers: m.failovers.Load(), Promotion: m.promotion.get()},
 		CatchUp: m.catchUp.get(),
 	}
 	held, err := r.controller.holds()
@@ -260,8 +261,8 @@ func (m Metrics) WritePrometheus(w io.Writer) error {
 	p.gauge("jlite_transaction_unresolved_participants", "Namespaces on this node holding a prepared transaction.", float64(m.Transactions.Unresolved))
 
 	p.counters("jlite_ownership_changes_total", "Ownership changes this node made, by kind.", "kind",
-		[]string{"switchover", "fence", "revocation", "promotion", "rejoin"},
-		[]uint64{m.Ownership.Switchovers, m.Ownership.Fences, m.Ownership.Revocations, m.Ownership.Promotions, m.Ownership.Rejoins})
+		[]string{"switchover", "fence", "revocation", "promotion", "rejoin", "failover"},
+		[]uint64{m.Ownership.Switchovers, m.Ownership.Fences, m.Ownership.Revocations, m.Ownership.Promotions, m.Ownership.Rejoins, m.Ownership.Failovers})
 	p.summary("jlite_promotion_seconds", "Successor time to take over a namespace.", m.Ownership.Promotion)
 	p.summary("jlite_standby_catch_up_seconds", "Standby time from start to its first pass with nothing left to apply.", m.CatchUp)
 

@@ -55,11 +55,18 @@ type command struct {
 	// Subscription and Table name a change subscription.
 	Subscription string `json:"subscription,omitempty"`
 	Table        string `json:"table,omitempty"`
+	// Write is set by "write", Read by "read", Searches and Limit by
+	// "search", and Tables by "change-schema".
+	Write    *jlite.WriteRequest `json:"write,omitempty"`
+	Read     *jlite.ReadRequest  `json:"read,omitempty"`
+	Searches []jlite.ReadRequest `json:"searches,omitempty"`
+	Limit    int                 `json:"limit,omitempty"`
+	Tables   []jlite.TableSpec   `json:"tables,omitempty"`
 }
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "write", "change-schema":
 		return true
 	}
 	return false
@@ -79,6 +86,11 @@ type response struct {
 	Namespaces []jlite.NodeStatus `json:"namespaces,omitempty"`
 	// Metrics is set only by the "metrics" operation.
 	Metrics *jlite.Metrics `json:"metrics,omitempty"`
+	// Matches is set by "search".
+	Matches []jlite.VectorMatch `json:"matches,omitempty"`
+	// Schema is set by "schema", SchemaChange by "change-schema".
+	Schema       *jlite.Schema       `json:"schema,omitempty"`
+	SchemaChange *jlite.SchemaResult `json:"schema_change,omitempty"`
 }
 
 // readWait bounds a get with a minimum sequence; it stays inside the socket deadline.
@@ -155,6 +167,16 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 			r.Error = err.Error()
 		}
 		return r
+	case "search":
+		// Each search names its namespace.
+		wait, cancel := context.WithTimeout(ctx, readWait)
+		defer cancel()
+		m, err := n.SearchVectors(wait, c.Searches, c.Limit)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		r.Matches = m
+		return r
 	}
 	// A node hosting one namespace needs no namespace argument.
 	if hosted := n.Namespaces(); c.Namespace == "" && len(hosted) == 1 {
@@ -225,6 +247,42 @@ func applyCommand(ctx context.Context, n *jlite.Runtime, c command) response {
 		if s.Sequence > 0 {
 			r.Write = &s
 		}
+	case "write":
+		if c.Write == nil {
+			return response{Error: "write request required"}
+		}
+		w := *c.Write
+		if w.Namespace == "" {
+			w.Namespace = c.Namespace
+		}
+		var s jlite.WriteResult
+		s, err = n.Write(ctx, w)
+		if s.Sequence > 0 {
+			r.Write = &s
+		}
+	case "read":
+		if c.Read == nil {
+			return response{Error: "read request required"}
+		}
+		q := *c.Read
+		if q.Namespace == "" {
+			q.Namespace = c.Namespace
+		}
+		var s jlite.ReadResult
+		wait, cancel := context.WithTimeout(ctx, readWait)
+		s, err = n.Read(wait, q)
+		cancel()
+		r.Read = &s
+	case "schema":
+		var s jlite.Schema
+		s, err = n.Schema(c.Namespace)
+		r.Schema = &s
+	case "change-schema":
+		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		var s jlite.SchemaResult
+		s, err = n.ChangeSchema(wait, c.Namespace, c.Tables)
+		r.SchemaChange = &s
 	case "changes":
 		// Deliver and acknowledge one batch.
 		o := jlite.SubscribeOptions{Namespace: c.Namespace, Table: c.Table, Name: c.Subscription}
@@ -325,24 +383,33 @@ func serveSocket(ctx context.Context, path string, n *jlite.Runtime) error {
 // A missing ID is generated; the result reports it for retries.
 func readTransaction(path string) (jlite.TransactionRequest, error) {
 	var t jlite.TransactionRequest
+	if err := readJSON(path, "transaction", &t); err != nil {
+		return t, err
+	}
+	if t.ID == "" {
+		t.ID = jlite.NewTransactionID()
+	}
+	return t, nil
+}
+
+// readJSON decodes one JSON value of the named kind from a file, or "-" for
+// stdin.
+func readJSON(path, kind string, v any) error {
 	in := os.Stdin
 	if path != "-" {
 		f, err := os.Open(path)
 		if err != nil {
-			return t, err
+			return err
 		}
 		defer f.Close()
 		in = f
 	}
 	decoder := json.NewDecoder(io.LimitReader(in, 2<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&t); err != nil {
-		return t, fmt.Errorf("invalid transaction JSON: %w", err)
+	if err := decoder.Decode(v); err != nil {
+		return fmt.Errorf("invalid %s JSON: %w", kind, err)
 	}
-	if t.ID == "" {
-		t.ID = jlite.NewTransactionID()
-	}
-	return t, nil
+	return nil
 }
 
 func requestSocket(path string, c command) (response, error) {
@@ -377,6 +444,7 @@ func run(ctx context.Context, args []string) error {
 	node := f.String("node", "", "local node identity (demo: owner)")
 	config := f.String("config", "", "cluster configuration file; the built-in demo when empty")
 	metricsAddr := f.String("metrics-addr", "", "serve: address for a Prometheus /metrics endpoint; none when empty")
+	failoverAfter := f.Duration("failover-after", 0, "serve: take over a namespace whose owner has been unreachable this long, when nominated; off when zero")
 	namespace := f.String("namespace", "", "ctl: target namespace; optional when the node hosts one")
 	token := f.String("token", "", "ctl: minimum native commit token for get")
 	grant := f.Uint64("ownership-epoch", 0, "ctl: expected ownership epoch for get, put or delete")
@@ -393,6 +461,7 @@ func run(ctx context.Context, args []string) error {
 		o.Broker.URL = os.Getenv("JLITE_NATS_URL")
 		o.Broker.Username = os.Getenv("JLITE_NATS_USER")
 		o.Broker.Password = os.Getenv("JLITE_NATS_PASSWORD")
+		o.FailoverAfter = *failoverAfter
 		cfg, err := loadConfig(*config, *node)
 		if err != nil {
 			return err
@@ -418,7 +487,7 @@ func run(ctx context.Context, args []string) error {
 	case "ctl":
 		a := f.Args()
 		if len(a) == 0 {
-			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]")
+			return errors.New("usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file")
 		}
 		if *grant != 0 && a[0] != "get" && a[0] != "put" && a[0] != "delete" {
 			return errors.New("--ownership-epoch requires get, put or delete")
@@ -445,6 +514,30 @@ func run(ctx context.Context, args []string) error {
 			c.Transaction = &t
 		case a[0] == "transaction" && len(a) == 2:
 			c.TransactionID = a[1]
+		case a[0] == "write" && len(a) == 2:
+			c.Write = new(jlite.WriteRequest)
+			if err := readJSON(a[1], "write", c.Write); err != nil {
+				return err
+			}
+		case a[0] == "read" && len(a) == 2:
+			c.Read = new(jlite.ReadRequest)
+			if err := readJSON(a[1], "read", c.Read); err != nil {
+				return err
+			}
+		case a[0] == "search" && len(a) == 3:
+			limit, err := strconv.Atoi(a[1])
+			if err != nil || limit <= 0 {
+				return errors.New("invalid search limit")
+			}
+			c.Limit = limit
+			if err := readJSON(a[2], "search", &c.Searches); err != nil {
+				return err
+			}
+		case a[0] == "change-schema" && len(a) == 2:
+			if err := readJSON(a[1], "schema", &c.Tables); err != nil {
+				return err
+			}
+		case a[0] == "schema" && len(a) == 1:
 		case (a[0] == "fence-owner" || a[0] == "revoke-owner" || a[0] == "promote") && len(a) == 2:
 			rev, err := strconv.ParseUint(a[1], 10, 64)
 			if err != nil || rev == 0 {

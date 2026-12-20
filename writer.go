@@ -128,7 +128,7 @@ func openWriter(path, namespace string, cfg Config, options WriterOptions, manag
 		return nil, ErrReplicationUnavailable
 	}
 	cfg = cfg.normalized()
-	db, lock, absolute, schema, err := openWriterDB(path, namespace, cfg, a.schema())
+	db, lock, absolute, schema, err := openWriterDB(path, namespace, cfg, a.schema(), a.Restore)
 	if err != nil {
 		return nil, err
 	}

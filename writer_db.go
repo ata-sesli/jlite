@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"golang.org/x/sys/unix"
@@ -74,7 +75,7 @@ func checkZovaABI() error {
 // it, and returns the schema in force: the configured one, or a later
 // version that extends it. Stores are bound before replication can be
 // enabled, which forbids it.
-func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*zova.DB, *os.File, string, namespaceSchema, error) {
+func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema, restore string) (*zova.DB, *os.File, string, namespaceSchema, error) {
 	if err := checkZovaABI(); err != nil {
 		return nil, nil, "", schema, err
 	}
@@ -82,12 +83,25 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*
 	if err != nil {
 		return nil, nil, "", schema, err
 	}
+	// A marker beside main records a restore until the set is checked; an
+	// interrupted one starts over.
+	restoring := absolute + ".restoring"
+	if _, e := os.Lstat(restoring); e == nil {
+		err = clearSet(absolute)
+	} else if !errors.Is(e, os.ErrNotExist) {
+		err = e
+	}
 	var db *zova.DB
 	_, statErr := os.Stat(absolute)
 	created := errors.Is(statErr, os.ErrNotExist)
-	if statErr != nil && !created {
+	restored := created && restore != ""
+	switch {
+	case err != nil:
+	case statErr != nil && !created:
 		err = statErr
-	} else if created {
+	case restored:
+		db, err = restoreSet(restore, absolute, restoring)
+	case created:
 		db, err = zova.Create(absolute)
 		for _, st := range schema.Stores {
 			file := storePath(absolute, st)
@@ -98,7 +112,7 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*
 				err = db.BindNamedStore(storeRoles[st.Role], st.Name, file)
 			}
 		}
-	} else {
+	default:
 		db, err = zova.Open(absolute)
 	}
 	if err == nil {
@@ -111,7 +125,10 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*
 			err = fmt.Errorf("%w: namespace requires CWAL", ErrUnsupportedVersion)
 		}
 	}
-	if err == nil && created {
+	if err == nil && restored {
+		err = adoptRestored(db, namespace, cfg, schema)
+	}
+	if err == nil && created && !restored {
 		var id [16]byte
 		if _, err = rand.Read(id[:]); err == nil {
 			err = db.BeginImmediate()
@@ -157,6 +174,11 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*
 		}
 		schema = live
 	}
+	if err == nil && restored {
+		if err = os.Remove(restoring); err == nil {
+			err = syncDir(filepath.Dir(absolute))
+		}
+	}
 	if err != nil {
 		if db != nil {
 			_ = db.Close()
@@ -165,6 +187,94 @@ func openWriterDB(path, namespace string, cfg Config, schema namespaceSchema) (*
 		return nil, nil, "", schema, err
 	}
 	return db, lock, absolute, schema, nil
+}
+
+// restoreSet copies the backup at source into a new set at main, CWAL like
+// every namespace's. The marker at restoring stays until the caller has
+// checked the restored set.
+func restoreSet(source, main, restoring string) (*zova.DB, error) {
+	marker, err := os.OpenFile(restoring, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = errors.Join(marker.Sync(), marker.Close()); err != nil {
+		return nil, err
+	}
+	if err = syncDir(filepath.Dir(main)); err != nil {
+		return nil, err
+	}
+	if err = zova.RestoreBackup(source, main); err != nil {
+		return nil, fmt.Errorf("restore %s: %w", source, err)
+	}
+	db, err := zova.Open(main)
+	if err != nil {
+		return nil, err
+	}
+	if err = db.SetCommitProtocol(zova.CommitProtocolCWAL); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return db, nil
+}
+
+// adoptRestored makes a restored set this namespace's: it must hold the
+// namespace's stores as bound stores, and it takes the namespace's name,
+// this node as owner and a new database identity. Its records, rows,
+// schema, request results and sequence stay.
+func adoptRestored(db *zova.DB, namespace string, cfg Config, schema namespaceSchema) error {
+	if _, err := readWriterState(db); err != nil {
+		return fmt.Errorf("%w: the backup is not a jlite namespace", err)
+	}
+	bound, err := db.ListStores()
+	if err != nil {
+		return err
+	}
+	var got []StoreSpec
+	for _, b := range bound {
+		for role, r := range storeRoles {
+			if r == b.Role {
+				got = append(got, StoreSpec{Role: role, Name: b.Name})
+			}
+		}
+	}
+	key := func(s StoreSpec) string { return s.Role + "/" + s.Name }
+	sorted := func(s []StoreSpec) []string {
+		out := make([]string, len(s))
+		for i, st := range s {
+			out[i] = key(st)
+		}
+		slices.Sort(out)
+		return out
+	}
+	if want := sorted(schema.Stores); !slices.Equal(sorted(got), want) {
+		// Zova copies stores all named default into main without their ledgers.
+		return fmt.Errorf("%w: the backup binds stores %v, the namespace declares %v", ErrIdentityMismatch, sorted(got), want)
+	}
+	var id [16]byte
+	if _, err = rand.Read(id[:]); err != nil {
+		return err
+	}
+	return executeSQL(db, "UPDATE jlite_state SET namespace=?,node=?,owner=?,database_id=? WHERE singleton=1", namespace, cfg.NodeID, cfg.NodeID, hex.EncodeToString(id[:]))
+}
+
+// clearSet removes what an interrupted restore left of the set at main,
+// keeping its lock and marker.
+func clearSet(main string) error {
+	dir, base := filepath.Dir(main), filepath.Base(main)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base)) + "."
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, stem) || name == base+".lock" || name == base+".restoring" {
+			continue
+		}
+		if err = os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return syncDir(dir)
 }
 
 // applyMutation applies one mutation inside the caller's transaction.

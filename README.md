@@ -8,10 +8,10 @@ strategy is owner–standby. See the [implementation plan](IMPLEMENTATION_PLAN.m
 and replicate asynchronously to read-only standbys through JetStream.
 Writes default to local commit. Each namespace can require publication, standby
 receipt or standby application. Standby reads can lag unless given a token.
-Managed owners support cooperative retirement, planned switchover and
-operator-triggered promotion after revocation. Both are experimental.
-Automatic failover is disabled. Distributed transactions under fixed
-ownership are experimental and not production-ready.
+Managed owners support cooperative retirement, planned switchover, and
+promotion after revocation, either operator-triggered or automatic. All are
+experimental. Automatic failover is off unless a node enables it. Distributed
+transactions under fixed ownership are experimental and not production-ready.
 
 Use a fresh data directory. The controller rejects older protocol versions,
 and the writer rejects incompatible namespace schemas. Keep existing data
@@ -235,6 +235,25 @@ missing graph, node or edge, succeed.
 (`out` or `in`) and `Limit` it returns the node's neighbours; with `Depth` (up
 to 32) and `Limit` it walks from the node, each step with its `Depth` and the
 node it came `From`. `EdgeType` restricts either to one edge type.
+
+### From the command line
+
+`ctl write FILE` sends a `WriteRequest`, `ctl read FILE` a `ReadRequest`, and
+`ctl search LIMIT FILE` a federated vector search: a JSON array of
+`ReadRequest`s, one per namespace. `ctl schema` prints the namespace's current
+schema and `ctl change-schema FILE` applies a table list (see Online
+maintenance). `-` reads the file from stdin. A write or read without a
+namespace uses `--namespace`, or the node's only namespace. Write requests and
+table lists use the snake_case fields shown above; read requests use the Go
+field names, as `ReadResult` prints them. Values and blob cells are base64.
+
+```sh
+echo '{"request_id":"u1","mutations":[{"operation":"insert","table":"users","row":{"id":1,"name":"Ada"}}]}' |
+  jlite ctl --namespace project:alpha write -
+echo '{"Table":"users","Where":{"name":"Ada"},"Limit":10}' | jlite ctl --namespace project:alpha read -
+echo '[{"Namespace":"project:alpha","Store":"default","Collection":"docs","Vector":[1,0],"Limit":5}]' |
+  jlite ctl search 5 -
+```
 
 ## Experimental owner and standby
 
@@ -632,7 +651,29 @@ own handle. It never overwrites a file. The result names the request sequence
 the copy holds, and each store's. A namespace whose stores are all named
 `default` is copied into a single file: Zova inlines those stores without
 their request ledgers, so the result lists no stores. The copy has no
-replication history; restoring it into a cluster is not supported yet.
+replication history.
+
+To restore a backup, declare a namespace the cluster has not used, with the
+backup's stores, and set `restore` in its owner's configuration to the
+backup's absolute path on that node:
+
+```json
+{"namespace": "project:alpha-restored", "owner": "a", "replicas": ["b"],
+ "stores": [{"role": "object", "name": "media"}], "tables": [...],
+ "restore": "/backups/alpha.zova"}
+```
+
+When the owner creates the namespace, it copies the backup in instead of
+starting empty. The namespace keeps the backup's records, rows, objects,
+schema, request results and sequence, and takes its new name and a new
+database identity. Replication then starts as for any new namespace, and
+standbys bootstrap from the owner. The backup must bind the namespace's
+stores as separate stores, so a backup whose stores were all named `default`
+cannot be restored. The tables follow the same rule as reopening: at schema
+version 0 they must match the backup's. A mismatch leaves the namespace
+offline; an interrupted restore starts over on the next open. Once the
+namespace exists, `restore` is ignored. Like `tracking`, it is read only from
+the owner's own configuration.
 
 `Runtime.ChangeSchema(ctx, namespace, tables)` moves a namespace on its owner
 to `tables`, the complete table list after the change. A table or column
@@ -672,11 +713,11 @@ A write queued for a dropped table or column is rejected.
 The call returns like a write, after confirmation and the acknowledgement
 policy; the current tables return the current version and change nothing. A
 pending distributed transaction on the namespace delays the change until it
-resolves. `Runtime.Schema(namespace)` returns the current schema on the
-owner or a standby, and `NodeStatus.SchemaVersion` its version. The
+resolves. `Runtime.Schema(namespace)` (CLI `schema`) returns the current
+schema on the owner or a standby, and `NodeStatus.SchemaVersion` its
+version. `ctl change-schema FILE` takes the table list as JSON. The
 configuration keeps the tables the namespace was created with. A
-transaction whose rows do not fit a participant's schema aborts. No CLI
-command changes a schema yet.
+transaction whose rows do not fit a participant's schema aborts.
 
 ## Phase 7 transaction qualification
 
@@ -799,6 +840,23 @@ it was never acknowledged, published or counted as a vote. The successor
 forks a new history at the cut, and the old lineage's envelopes and epoch are
 rejected. The stale commits stay only in the revoked owner's local file.
 
+**Automatic failover.** A node started with `NodeOptions.FailoverAfter` (CLI:
+`serve --failover-after 10s`) revokes and replaces an owner on its own. Each
+nominated candidate pings the owner over the broker. When the broker reports
+no node serving the owner's subject for `FailoverAfter`, a candidate that has
+received and applied the owner's last confirmed commit calls `RevokeOwner`
+and then `Promote`. A candidate short of that commit waits, because it could
+not promote and another candidate may hold it. The conditional placement
+updates admit one successor when several candidates act at once; the others
+follow it as standbys. A revoked namespace without a successor, for example
+after a restart between the two steps or an operator's `revoke-owner`, is
+promoted the same way. A ping timeout or the candidate's own lost broker
+connection never counts as an absent owner. An owner that lost its broker
+connection but keeps running is replaced like a stopped one; its later local
+commits stay outside the successor's history. Prepared transactions block
+failover as they block revocation. `jlite_ownership_changes_total` counts
+takeovers with `kind="failover"`.
+
 **Retired owners.** A node whose grant was fenced or revoked never serves
 that lineage again, even after restart. Once a successor exists, it detaches
 and forwards requests. Requests carrying an older ownership epoch fail with
@@ -829,8 +887,8 @@ nominees, a partitioned successor, interrupted promotions, an abrupt exit
 after promotion, and simultaneous loss and restart of three broker processes.
 They run on one Fedora host. They do not establish multi-host durability,
 power-loss survival or physical fencing of an unreachable owner. Automatic
-failover is disabled. Production use waits for qualification and stable Zova
-2.0.
+failover is off by default and qualified only by `TestAutomaticFailover`.
+Production use waits for qualification and stable Zova 2.0.
 
 ## Change subscriptions
 
@@ -895,7 +953,7 @@ error.
   bounded number of times; otherwise retry the same request.
 - A minimum sequence on a read waits for local progress. Status reports local
   readiness only. Managed revocation fences acknowledgements, not storage.
-  Promotion is operator-triggered; there is no automatic failover.
+  Automatic failover detects an owner only by its absence from the broker.
 
 ## Transport development
 

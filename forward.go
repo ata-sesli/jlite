@@ -32,6 +32,8 @@ type rpcCall struct {
 	Write     *WriteRequest `json:"write,omitempty"`
 	Read      *ReadRequest  `json:"read,omitempty"`
 	Wait      bool          `json:"wait,omitempty"`
+	// Ping asks only whether the node is present.
+	Ping bool `json:"ping,omitempty"`
 }
 
 type rpcReply struct {
@@ -292,6 +294,9 @@ func (r *Runtime) serveRPC(data []byte) []byte {
 	}
 	if call.Version != ProtocolVersion {
 		return encodeReply(rpcReply{}, ErrUnsupportedVersion)
+	}
+	if call.Ping {
+		return encodeReply(rpcReply{}, nil)
 	}
 	if call.TimeoutMS <= 0 || (call.Write == nil) == (call.Read == nil) {
 		return encodeReply(rpcReply{}, fmt.Errorf("%w: forwarded request shape", ErrInvalidRequest))

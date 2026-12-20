@@ -75,8 +75,11 @@ item when its code and tests are on `main`.
   from the revoked `fence_token` cut. Experimental. `TestPromotionLineage`
   shows that commits an isolated, revoked owner makes past the cut stay out of
   the successor's history and that retired owners do not rejoin.
-- [ ] Automatic failover: detect, choose, revoke, promote and publish the
-  grant.
+- [x] Automatic failover (`NodeOptions.FailoverAfter`, `serve
+  --failover-after`): a nominated candidate that holds the confirmed cut
+  revokes an owner absent from the broker and promotes itself. Experimental,
+  off by default. `TestAutomaticFailover` covers a present owner, one
+  candidate, and two competing candidates.
 - [ ] Multi-host qualification of switchover and promotion, and validation
   against stable Zova 2.0.
 
@@ -119,8 +122,9 @@ item when its code and tests are on `main`.
 - [x] Relational: controlled table queries (equality filters, key order,
   paging, bounded pages) and cross-namespace row mutations through
   `Transact`. `TestTableQuery`, `TestTransactionAPI`.
-- [ ] CLI commands for store writes, store reads, queries and federated
-  search.
+- [x] CLI commands for store writes, store reads, queries and federated
+  search: `ctl write`, `ctl read`, `ctl search`, plus `ctl schema` and
+  `ctl change-schema`. `TestControlRowsStoresSearchAndSchema`.
 - [x] One batching writer and request ledger per store; writes to different
   stores commit concurrently. `TestStoreWriterCommitsBesideMain`.
 - [ ] Multi-host qualification of store writers and object replication.
@@ -134,9 +138,13 @@ item when its code and tests are on `main`.
   builds. `TestIndexBuild`, `TestIndexSwitchover`.
 - [x] Coordinate database backups on the owner or a standby. `Backup`.
   `TestIndexBuild`, `TestIndexSwitchover`.
+- [x] Restore a backup into a cluster as a new namespace: `restore` in the
+  owner's configuration seeds the namespace when it is created; standbys
+  bootstrap from it. `TestRestoreCreatesNamespace`,
+  `TestRestoreRejectsMismatchedBackups`, `TestRestoreIntoCluster`.
 - [ ] Backups keep store request ledgers when every store is named `default`
-  (Zova inlines such stores without their member tables), and restore a
-  backup into a cluster.
+  (Zova inlines such stores without their member tables), so such backups
+  can be restored.
 - [x] Move namespaces between nodes without draining the whole runtime:
   `DrainNamespace` (`ctl --namespace NS drain`) satisfies `Switchover` and
   `FenceOwner`; the runtime's other namespaces keep serving.
@@ -157,7 +165,7 @@ item when its code and tests are on `main`.
   the schema from their snapshot. `TestChangeSchema`, `TestIndexSwitchover`,
   `TestChangeSubscription`.
 - [ ] Add stores to a namespace (Zova forbids binding stores while
-  replication is enabled). No CLI command changes a schema.
+  replication is enabled).
 
 ## Phase 12 — Observability and qualification
 

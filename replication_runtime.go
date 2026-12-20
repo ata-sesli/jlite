@@ -177,6 +177,10 @@ func (r *Runtime) openReplicated(path string, p Placement) (*Node, error) {
 	cfg := r.cfg
 	if revision != 0 {
 		cfg.Namespaces = []Assignment{a}
+		// The placement omits the owner's local restore source.
+		if local, err := r.cfg.assignment(a.Namespace); err == nil {
+			cfg.Namespaces[0].Restore = local.Restore
+		}
 	}
 	l := &replicationLink{
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),

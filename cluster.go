@@ -20,10 +20,10 @@ import (
 // immutable seed (including the owners), regardless of who connects first.
 func clusterSeed(cfg Config) string {
 	cfg.NodeID = ""
-	// Tracking is local to each owner and may change between opens.
+	// Tracking and Restore are local to each owner and may change between opens.
 	cfg.Namespaces = slices.Clone(cfg.Namespaces)
 	for i := range cfg.Namespaces {
-		cfg.Namespaces[i].Tracking = nil
+		cfg.Namespaces[i].Tracking, cfg.Namespaces[i].Restore = nil, ""
 	}
 	data, _ := json.Marshal(cfg)
 	return fmt.Sprintf("%s:%x", cfg.ClusterID, sha256.Sum256(data))

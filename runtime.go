@@ -56,6 +56,9 @@ func openRuntime(dir string, cfg Config, o NodeOptions, manualTx bool) (*Runtime
 		return nil, err
 	}
 	cfg = cfg.normalized()
+	if o.FailoverAfter < 0 || o.FailoverAfter > 0 && cfg.ClusterID == "" {
+		return nil, fmt.Errorf("%w: failover needs a managed cluster and a positive delay", ErrInvalidConfig)
+	}
 	if cfg.ClusterID != "" {
 		if err := validateConnectionOptions(o.Broker); err != nil {
 			return nil, err

@@ -178,11 +178,15 @@ func applyNodeCommand(ctx context.Context, n *cluster.Runtime, c command) (respo
 // applyNamespaceCommand applies a command to one namespace; a node hosting
 // one namespace needs no namespace argument.
 func applyNamespaceCommand(ctx context.Context, n *cluster.Runtime, c command) response {
-	if hosted := n.Namespaces(); c.Namespace == "" && len(hosted) == 1 {
-		c.Namespace = hosted[0]
-	}
-	if c.Namespace == "" {
-		return response{Error: "namespace required: this node hosts several"}
+	if hosted := n.Namespaces(); c.Namespace == "" {
+		switch len(hosted) {
+		case 0:
+			return response{Error: "this node hosts no namespace"}
+		case 1:
+			c.Namespace = hosted[0]
+		default:
+			return response{Error: "namespace required: this node hosts several"}
+		}
 	}
 	r := response{}
 	var p jlite.Placement

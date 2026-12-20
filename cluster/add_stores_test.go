@@ -159,6 +159,19 @@ func TestAddStoresReplicated(t *testing.T) {
 		t.Fatalf("standby schema %+v %v", s, err)
 	}
 
+	// The initial history and its acknowledgements keep as many copies as
+	// the control stream.
+	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.test")
+	testkit.Check(t, err)
+	defer nc.Close()
+	streams := js.ListStreams(ctx)
+	for info := range streams.Info() {
+		if info.Config.Replicas != 3 {
+			t.Errorf("stream %s has %d replicas", info.Config.Name, info.Config.Replicas)
+		}
+	}
+	testkit.Check(t, streams.Err())
+
 	// The successor holds the stores and continues their ledgers.
 	p, err := a.Placement(ctx, ns)
 	testkit.Check(t, err)

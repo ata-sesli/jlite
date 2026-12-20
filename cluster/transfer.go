@@ -47,13 +47,16 @@ type transferID struct {
 	namespace, owner, history string
 	epoch, number             uint64
 	bootstrap                 bool
+	// replicas of an initial history: the control stream's in a managed
+	// cluster, otherwise 0 for the broker's default.
+	replicas int
 }
 
 func (id transferID) streamReplicas() int {
 	if id.grant != nil {
 		return 3
 	}
-	return 0 // Preserve the configured broker default for existing histories.
+	return id.replicas
 }
 
 func (id transferID) subject() string {

@@ -250,6 +250,14 @@ func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	if r.cluster != nil {
+		// An initial history keeps as many copies as the control stream.
+		s, err := r.control(ctx, false)
+		if err != nil {
+			return nil, errors.Join(err, l.close())
+		}
+		l.base.replicas = s.CachedInfo().Config.Replicas
+	}
 	if a.Owner == r.cfg.NodeID {
 		n.status.Role = "owner"
 		if r.cluster != nil {

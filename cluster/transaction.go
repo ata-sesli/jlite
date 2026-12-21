@@ -122,37 +122,8 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 	if t.adopt && !mine && !d.Complete && d.Coordinator == r.cfg.NodeID {
 		return t.adoptLocked(ctx, d)
 	}
-	all := true
-	rejected := false
-	for i := range d.Parts {
-		p := &d.Parts[i]
-		rejected = rejected || p.Rejected
-		if d.Decision == "" && p.PrepareToken == "" || d.Decision != "" && !p.Resolved {
-			all = false
-		}
-	}
 	if mine && !d.Complete {
-		if d.Decision == "" && !rejected {
-			// A superseded participant can never vote commit, and a revoked
-			// holder cannot reject. Abort instead of waiting forever.
-			if rejected, err = t.superseded(ctx, d); err != nil {
-				return err
-			}
-		}
-		if d.Decision == "" && (all || rejected) {
-			choice := txCommit
-			if rejected {
-				choice = txAbort
-			}
-			_, err = t.decide(ctx, d, choice)
-			return err
-		}
-		if d.Decision != "" && all {
-			d.Complete = true
-			for i := range d.Parts {
-				d.Parts[i].Mutations = nil
-			}
-			_, err = t.append(ctx, d)
+		if wrote, err := t.coordinateLocked(ctx, d); wrote || err != nil {
 			return err
 		}
 	}
@@ -167,75 +138,125 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 		if !d.Complete && !p.Resolved && d.Decision == "" && (p.Rejected || p.PrepareToken != "") {
 			continue
 		}
-		// A recorded resolution already covers C5 for this participant:
-		// the owner resolved it and every pinned candidate received it.
-		done := d.Complete || p.Resolved
-		name := p.Placement.Namespace
-		h, err := r.controller.hold(name)
-		if err != nil {
+		if stop, err := t.participateLocked(ctx, d, p, key); stop || err != nil {
 			return err
 		}
-		if done && h.Key != key {
-			continue
-		}
-		current, err := r.Placement(ctx, name)
-		if err != nil {
-			return err
-		}
-		if current.FenceToken != "" && current.Prepared != nil && current.Prepared.Key == key {
-			// The retired copy remains quarantined, including after C5.
-			continue
-		}
-		if current.Revoked != 0 && h.Key == key {
-			// A revoked holder keeps its hold and native prepare offline.
-			continue
-		}
-		if !reflect.DeepEqual(current, p.Placement) {
-			// Only a participant that never started may reject a stale assignment.
-			if h.Key == key || p.PrepareToken != "" || d.Decision == txCommit {
-				return jlite.ErrPlacementConflict
-			}
-			if d.Decision == txAbort {
-				p.Resolved = true
-			} else {
-				p.Rejected = true
-			}
-			_, err = t.append(ctx, d)
-			return err
-		}
-		n, err := r.node(name)
-		if err != nil {
-			return err
-		}
-		if n.writer == nil || n.epoch != current.OwnershipEpoch || n.link.revision != current.Revision {
-			return jlite.ErrPlacementConflict
-		}
-		status, err := n.Status()
-		if err != nil {
-			return err
-		}
-		start := time.Now()
-		if err = t.local(d, p, n, status); err != nil {
-			return err
-		}
-		if done {
-			continue
-		}
-		err = replicatedProof(*p, status)
-		if errors.Is(err, errTxPending) {
-			if status, err = awaitConfirmed(ctx, n, *p, r.options.Broker.RequestTimeout); err == nil {
-				err = replicatedProof(*p, status)
-			}
-		}
-		if err != nil {
-			return err
-		}
-		if _, err = t.append(ctx, d); err == nil {
-			r.metrics.prepare.since(start)
-		}
-		return err
 	}
 	return nil
+}
+
+// coordinateLocked advances a transaction this session coordinates. It
+// decides once every participant voted or one rejected, and completes the
+// record once every participant resolved the decision. It reports whether
+// it wrote the record.
+func (t *txSite) coordinateLocked(ctx context.Context, d txRecord) (bool, error) {
+	all, rejected := true, false
+	for _, p := range d.Parts {
+		rejected = rejected || p.Rejected
+		if d.Decision == "" && p.PrepareToken == "" || d.Decision != "" && !p.Resolved {
+			all = false
+		}
+	}
+	if d.Decision == "" && !rejected {
+		// A superseded participant can never vote commit, and a revoked
+		// holder cannot reject. Abort instead of waiting forever.
+		var err error
+		if rejected, err = t.superseded(ctx, d); err != nil {
+			return true, err
+		}
+	}
+	if d.Decision == "" && (all || rejected) {
+		choice := txCommit
+		if rejected {
+			choice = txAbort
+		}
+		_, err := t.decide(ctx, d, choice)
+		return true, err
+	}
+	if d.Decision != "" && all {
+		d.Complete = true
+		for i := range d.Parts {
+			d.Parts[i].Mutations = nil
+		}
+		_, err := t.append(ctx, d)
+		return true, err
+	}
+	return false, nil
+}
+
+// participateLocked advances this node's part p of d: it rejects or resolves
+// a stale placement, or prepares or resolves the local namespace and records
+// its vote. It reports whether the step ends here; a part it leaves alone
+// lets the step continue with the next one.
+func (t *txSite) participateLocked(ctx context.Context, d txRecord, p *txPart, key string) (stop bool, err error) {
+	r := t.r
+	// A recorded resolution already covers C5 for this participant:
+	// the owner resolved it and every pinned candidate received it.
+	done := d.Complete || p.Resolved
+	name := p.Placement.Namespace
+	h, err := r.controller.hold(name)
+	if err != nil {
+		return true, err
+	}
+	if done && h.Key != key {
+		return false, nil
+	}
+	current, err := r.Placement(ctx, name)
+	if err != nil {
+		return true, err
+	}
+	if current.FenceToken != "" && current.Prepared != nil && current.Prepared.Key == key {
+		// The retired copy remains quarantined, including after C5.
+		return false, nil
+	}
+	if current.Revoked != 0 && h.Key == key {
+		// A revoked holder keeps its hold and native prepare offline.
+		return false, nil
+	}
+	if !reflect.DeepEqual(current, p.Placement) {
+		// Only a participant that never started may reject a stale assignment.
+		if h.Key == key || p.PrepareToken != "" || d.Decision == txCommit {
+			return true, jlite.ErrPlacementConflict
+		}
+		if d.Decision == txAbort {
+			p.Resolved = true
+		} else {
+			p.Rejected = true
+		}
+		_, err = t.append(ctx, d)
+		return true, err
+	}
+	n, err := r.node(name)
+	if err != nil {
+		return true, err
+	}
+	if n.writer == nil || n.epoch != current.OwnershipEpoch || n.link.revision != current.Revision {
+		return true, jlite.ErrPlacementConflict
+	}
+	status, err := n.Status()
+	if err != nil {
+		return true, err
+	}
+	start := time.Now()
+	if err = t.local(d, p, n, status); err != nil {
+		return true, err
+	}
+	if done {
+		return false, nil
+	}
+	err = replicatedProof(*p, status)
+	if errors.Is(err, errTxPending) {
+		if status, err = awaitConfirmed(ctx, n, *p, r.options.Broker.RequestTimeout); err == nil {
+			err = replicatedProof(*p, status)
+		}
+	}
+	if err != nil {
+		return true, err
+	}
+	if _, err = t.append(ctx, d); err == nil {
+		r.metrics.prepare.since(start)
+	}
+	return true, err
 }
 
 // Placement revisions only grow, so a pinned placement behind the current

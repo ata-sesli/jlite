@@ -233,15 +233,7 @@ func newXID() zova.PreparedXID { return zova.PreparedXID(jlite.RandomTransaction
 func (t *txSite) transition(ctx context.Context, d txRecord) error {
 	mine := d.Coordinator == t.r.cfg.NodeID && d.Session == t.session
 	if d.revision == 0 {
-		if !mine || d.Complete || d.Decision != "" {
-			return engine.ErrTxInvariant
-		}
-		for _, p := range d.Parts {
-			if p.Rejected || p.Resolved || p.PrepareToken != "" || p.ResolutionToken != "" || p.Database != "" || p.History != "" {
-				return engine.ErrTxInvariant
-			}
-		}
-		return nil
+		return checkNewRecord(d, mine)
 	}
 	old, err := t.read(ctx, d.key())
 	if err != nil {
@@ -285,31 +277,56 @@ func (t *txSite) transition(ctx context.Context, d txRecord) error {
 			continue
 		}
 		changes++
-		owner, identity := a.Placement.Owner, a.Placement.OwnerIdentity
-		if g := b.ResolutionGrant; g != nil {
-			active, e := t.r.Placement(ctx, a.Placement.Namespace)
-			if e != nil {
-				return e
-			}
-			if active.Prepared == nil || active.Prepared.Key != d.key() || active.Prepared.Stream != t.created || active.Grant == nil || *active.Grant != *g {
-				return engine.ErrTxInvariant
-			}
-			owner, identity = g.Node, g.Identity
-		}
-		if owner != t.r.cfg.NodeID || identity != t.r.controller.identity || a.Resolved ||
-			!reflect.DeepEqual(a.Placement, b.Placement) || !reflect.DeepEqual(a.Mutations, b.Mutations) ||
-			a.Database != "" && (a.Database != b.Database || a.History != b.History) {
-			return engine.ErrTxInvariant
-		}
-		if d.Decision == "" {
-			if a.Rejected || a.PrepareToken != "" || !b.Rejected && b.PrepareToken == "" {
-				return engine.ErrTxInvariant
-			}
-		} else if !b.Resolved || b.Rejected != a.Rejected || a.PrepareToken != b.PrepareToken {
-			return engine.ErrTxInvariant
+		if err := t.checkPartChange(ctx, d, a, b); err != nil {
+			return err
 		}
 	}
 	if changes != 1 {
+		return engine.ErrTxInvariant
+	}
+	return nil
+}
+
+// checkNewRecord admits a first record only from its coordinator, undecided
+// and with no participant progress.
+func checkNewRecord(d txRecord, mine bool) error {
+	if !mine || d.Complete || d.Decision != "" {
+		return engine.ErrTxInvariant
+	}
+	for _, p := range d.Parts {
+		if p.Rejected || p.Resolved || p.PrepareToken != "" || p.ResolutionToken != "" || p.Database != "" || p.History != "" {
+			return engine.ErrTxInvariant
+		}
+	}
+	return nil
+}
+
+// checkPartChange admits the change of one participant from a to b in d: its
+// vote before the decision, or its resolution after it. Only the part's owner
+// may record it, or the holder of its resolution grant, and nothing else of
+// the part may change.
+func (t *txSite) checkPartChange(ctx context.Context, d txRecord, a, b txPart) error {
+	owner, identity := a.Placement.Owner, a.Placement.OwnerIdentity
+	if g := b.ResolutionGrant; g != nil {
+		active, err := t.r.Placement(ctx, a.Placement.Namespace)
+		if err != nil {
+			return err
+		}
+		if active.Prepared == nil || active.Prepared.Key != d.key() || active.Prepared.Stream != t.created || active.Grant == nil || *active.Grant != *g {
+			return engine.ErrTxInvariant
+		}
+		owner, identity = g.Node, g.Identity
+	}
+	if owner != t.r.cfg.NodeID || identity != t.r.controller.identity || a.Resolved ||
+		!reflect.DeepEqual(a.Placement, b.Placement) || !reflect.DeepEqual(a.Mutations, b.Mutations) ||
+		a.Database != "" && (a.Database != b.Database || a.History != b.History) {
+		return engine.ErrTxInvariant
+	}
+	if d.Decision == "" {
+		if a.Rejected || a.PrepareToken != "" || !b.Rejected && b.PrepareToken == "" {
+			return engine.ErrTxInvariant
+		}
+	} else if !b.Resolved || b.Rejected != a.Rejected || a.PrepareToken != b.PrepareToken {
 		return engine.ErrTxInvariant
 	}
 	return nil

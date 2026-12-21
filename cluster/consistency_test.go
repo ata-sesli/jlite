@@ -150,6 +150,13 @@ func TestConsistencyReceiptBeforeApply(t *testing.T) {
 	replica := open("replica")
 	n, err := replica.node(a.Namespace)
 	testkit.Check(t, err)
+	// The bootstrap may precede the owner's last opening commit. Catch up, so
+	// the write below is the only envelope left to receive.
+	first := testkit.Write()
+	first.RequestID, first.Mutations[0].Key = "first", "first"
+	caught, err := owner.Write(t.Context(), first)
+	testkit.Check(t, err)
+	testkit.Check(t, replica.WaitApplied(t.Context(), a.Namespace, caught.CommitToken))
 	// Pause automated delivery and take one real native envelope to receipt.
 	l := n.link
 	l.cancel()

@@ -84,18 +84,6 @@ put() {
   echo "$out" | jq -r '.write.CommitToken'
 }
 
-# first_put is put on a successor, retried while it finishes opening the
-# namespace as owner.
-first_put() {
-  i=0
-  until out=$(put "$@" 2>&1); do
-    i=$((i + 1))
-    [ "$i" -lt "$deadline" ] || fail "first write on $1: $out"
-    sleep 1
-  done
-  echo "$out"
-}
-
 # expect checks that node $1 reads key $2 as $3, or as missing when $3 is
 # empty.
 expect() {
@@ -147,7 +135,7 @@ crash() {
   next=$(successor a)
   step "$next took over"
   expect "$next" k1 v1
-  token=$(first_put "$next" k2 v2)
+  token=$(put "$next" k2 v2) || fail "first write on the successor $next failed"
   step "restart a and rejoin it as a standby"
   $cluster start a >/dev/null
   rejoin "$next" "$token"
@@ -163,7 +151,7 @@ partition() {
   fi
   next=$(successor a)
   step "$next took over; a acknowledged nothing"
-  token=$(first_put "$next" k2 v2)
+  token=$(put "$next" k2 v2) || fail "first write on the successor $next failed"
   expect "$next" stale ""
   step "heal and rejoin a as a standby"
   $cluster heal a
@@ -219,7 +207,7 @@ stall() {
   stuck=$!
   next=$(successor a)
   step "$next took over from the stalled owner"
-  token=$(first_put "$next" k2 v2)
+  token=$(put "$next" k2 v2) || fail "first write on the successor $next failed"
   podman update --device-write-bps "$device:10gb" --device-write-iops "$device:1000000" jlite-a >/dev/null
   if wait "$stuck"; then
     fail "stalled owner acknowledged a write after its replacement"

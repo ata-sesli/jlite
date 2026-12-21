@@ -43,6 +43,7 @@ type Runtime struct {
 	txSub          *nats.Subscription
 	txChanged      engine.Broadcast // fires when the decision stream stores a record
 	placed         engine.Broadcast // fires when the control stream stores a placement
+	opened         engine.Broadcast // fires when a namespace's node is installed or fails to open
 	closeOnce      sync.Once
 	closeErr       error
 	cfg            jlite.Config
@@ -190,6 +191,7 @@ func (r *Runtime) open(p jlite.Placement) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	defer r.opened.Fire()
 	if failure != nil {
 		r.failed[a.Namespace] = failure
 	} else {

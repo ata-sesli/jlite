@@ -472,6 +472,9 @@ never counts as an absent owner. Waiting for the writer lock, during an
 export for example, never counts as a stall. Automatic failover is off by
 default.
 
+A node that has just been promoted holds requests until it has opened the
+namespace as owner, up to the request's deadline, rather than refusing them.
+
 A retired owner never serves its old lineage again. `add-standby` brings it
 back as a standby: it moves its old copy to `DIR/retired/` and bootstraps
 from the current owner.

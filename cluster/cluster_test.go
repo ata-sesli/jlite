@@ -132,6 +132,43 @@ func TestManagedReconcile(t *testing.T) {
 	}
 }
 
+// A node that placement names owner but that is still opening the namespace,
+// as right after a promotion, holds requests until the node is installed
+// instead of refusing them as not assigned.
+func TestOwnerOpening(t *testing.T) {
+	o, _ := recoveryCluster(t)
+	cfg := managedConfig("owner")
+	cfg.Namespaces[0].Replicas = nil
+	r := managedOpen(t, t.TempDir(), cfg, o)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ns := testkit.Write().Namespace
+	_, err := r.Write(ctx, testkit.Write())
+	testkit.Check(t, err)
+
+	r.mu.Lock()
+	n := r.nodes[ns]
+	delete(r.nodes, ns)
+	r.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		req := testkit.Write()
+		req.RequestID, req.Mutations[0].Key = "opening", "opening"
+		_, err := r.Write(ctx, req)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("write during the open returned %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	r.mu.Lock()
+	r.nodes[ns] = n
+	r.mu.Unlock()
+	r.opened.Fire()
+	testkit.Check(t, <-done)
+}
+
 func TestManagedStandbyChanges(t *testing.T) {
 	o, _ := recoveryCluster(t)
 	o.RefreshBytes = 0

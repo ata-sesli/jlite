@@ -144,8 +144,13 @@ func (r *Runtime) forward(ctx context.Context, cause error, call rpcCall) (rpcRe
 	} else {
 		namespace, epoch = call.Read.Namespace, &call.Read.OwnershipEpoch
 	}
-	owner, current, err := r.currentOwner(ctx, namespace)
-	if err != nil {
+	var owner string
+	var current uint64
+	var err error
+	var refused notHosted
+	if errors.As(cause, &refused) {
+		owner, current = refused.owner, refused.epoch
+	} else if owner, current, err = r.currentOwner(ctx, namespace); err != nil {
 		return rpcReply{}, err
 	}
 	if owner == r.cfg.NodeID {

@@ -265,6 +265,7 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 			r.mu.Lock()
 			r.failed[name] = jlite.ErrOwnerFenced
 			r.mu.Unlock()
+			r.opened.Fire()
 		}
 		return engine.ExecuteSQL(c.db, `INSERT INTO placements VALUES(?,?,?,'removed')
  ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,assignment=excluded.assignment,state='removed'`, name, int64(p.Revision), string(data))
@@ -304,22 +305,31 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 }
 
 // An offline standby cannot rely on its old local assignment after removal.
+// A node that placement names owner but that is still opening the namespace,
+// as right after a promotion, waits for it rather than refusing the request.
+// Any other node without the namespace refuses with the owner it read, so
+// forwarding does not read the placement again.
 func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) {
 	n, err := r.node(name)
-	if err != nil || r.cluster == nil {
+	if r.cluster == nil || err != nil && !errors.Is(err, jlite.ErrNotAssigned) {
 		return n, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
+	read, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
 	defer cancel()
-	p, err := r.Placement(ctx, name)
+	p, err := r.Placement(read, name)
 	if err != nil {
 		return nil, err
 	}
 	if fenced(p) {
 		return nil, jlite.ErrOwnerFenced
 	}
-	if !p.Hosts(r.cfg.NodeID) {
-		return nil, jlite.ErrNotAssigned
+	if n == nil && p.Owner == r.cfg.NodeID {
+		if n, err = r.awaitNode(ctx, name); err != nil {
+			return nil, err
+		}
+	}
+	if n == nil || !p.Hosts(r.cfg.NodeID) {
+		return nil, notHosted{owner: p.Owner, epoch: p.OwnershipEpoch}
 	}
 	if n.epoch != p.OwnershipEpoch {
 		return nil, jlite.ErrOwnershipEpoch
@@ -328,4 +338,39 @@ func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) 
 		return nil, jlite.ErrPlacementConflict
 	}
 	return n, nil
+}
+
+// notHosted refuses a request for a namespace this node holds no copy of,
+// naming the owner and epoch the placement gave.
+type notHosted struct {
+	owner string
+	epoch uint64
+}
+
+func (notHosted) Error() string { return jlite.ErrNotAssigned.Error() }
+func (notHosted) Unwrap() error { return jlite.ErrNotAssigned }
+
+// awaitNode waits until reconciliation installs this node's copy of a
+// namespace, or fails to open it. A context without a deadline waits at most
+// the broker request timeout.
+func (r *Runtime) awaitNode(ctx context.Context, name string) (*Node, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
+		defer cancel()
+	}
+	for {
+		opened := r.opened.Wait()
+		n, err := r.node(name)
+		if !errors.Is(err, jlite.ErrNotAssigned) {
+			return n, err
+		}
+		select {
+		case <-opened:
+		case <-r.stop:
+			return nil, jlite.ErrNodeClosed
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: the namespace is still opening: %w", jlite.ErrNotAssigned, ctx.Err())
+		}
+	}
 }

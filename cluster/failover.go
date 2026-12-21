@@ -54,7 +54,7 @@ func (r *Runtime) failover(name string, absent map[string]time.Time) error {
 	}
 	self := r.cfg.NodeID
 	nominated := slices.ContainsFunc(p.Candidates, func(m jlite.PromotionCandidate) bool { return m.Node == self })
-	if !nominated || p.Owner == self || p.Prepared != nil || p.Successor != "" {
+	if !nominated || p.Owner == self || len(p.Prepared) != 0 || p.Successor != "" {
 		delete(absent, name)
 		return nil
 	}

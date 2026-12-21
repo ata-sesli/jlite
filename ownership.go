@@ -38,9 +38,9 @@ type SuccessorGrant struct {
 }
 
 // PreparedTransfer hands a prepared transaction across an ownership
-// transfer. It carries a lookup key and the exact pre-fence assignment
-// revision, and deliberately no commit/abort instruction. Store names the
-// store the transaction holds; nil means main.
+// transfer, one per held member. It carries a lookup key and the exact
+// pre-fence assignment revision, and deliberately no commit/abort
+// instruction. Store names the store the transaction holds; nil means main.
 type PreparedTransfer struct {
 	Key, Stream string
 	Revision    uint64

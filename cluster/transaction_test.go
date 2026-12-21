@@ -286,8 +286,8 @@ func TestTransactionParticipantReclaim(t *testing.T) {
 		t.Fatalf("decision stream holds %d revisions", n)
 	}
 	testkit.Check(t, left.step(ctx, d.key()))
-	if h, err := a.controller.hold("alpha"); err != nil || h.Key != "" {
-		t.Fatalf("alpha hold after its resolution: %+v %v", h, err)
+	if h := onlyHold(t, a, "alpha"); h.Key != "" {
+		t.Fatalf("alpha hold after its resolution: %+v", h)
 	}
 	n, err := a.node("alpha")
 	testkit.Check(t, err)

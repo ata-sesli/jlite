@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"reflect"
 	"slices"
@@ -11,7 +12,9 @@ import (
 	"jlite/internal/engine"
 )
 
-func (r *Runtime) pinPrepared(ctx context.Context, n *Node, fence *jlite.Placement, h txHold) error {
+// pinPrepared hands every held member's prepared transaction to the
+// successor named by the fence.
+func (r *Runtime) pinPrepared(ctx context.Context, n *Node, fence *jlite.Placement, hs []txHold) error {
 	stream, err := r.controller.txValue("stream")
 	if err != nil {
 		return err
@@ -21,30 +24,44 @@ func (r *Runtime) pinPrepared(ctx context.Context, n *Node, fence *jlite.Placeme
 	if stream == "" || fence.Policy.Write == "published" || len(fence.Candidates) != 1 || fence.Candidates[0].Node != fence.Successor {
 		return engine.ErrTxHeld
 	}
-	fence.Prepared = &jlite.PreparedTransfer{Key: h.Key, Stream: stream, Revision: h.Revision, Store: h.Store}
-	d, i, err := r.transferDecision(ctx, *fence, h.Database)
-	if err != nil {
-		return err
+	fence.Prepared = nil
+	for _, h := range hs {
+		fence.Prepared = append(fence.Prepared, jlite.PreparedTransfer{Key: h.Key, Stream: stream, Revision: h.Revision, Store: h.Store})
 	}
-	if d.Parts[i].Resolved || d.Complete {
-		return engine.ErrTxHeld
-	}
-	var status zova.PreparedOutcome
-	err = n.writer.Locked(func(db *zova.DB) (err error) {
-		status, err = db.PreparedOutcome(d.ID)
-		return err
-	})
-	if err != nil {
-		return engine.TxNativeError(err)
-	}
-	if status != zova.PreparedOutcomePrepared {
-		return engine.ErrTxInvariant
+	for i, h := range hs {
+		d, j, err := r.transferDecision(ctx, *fence, fence.Prepared[i], h.Database)
+		if err != nil {
+			return err
+		}
+		if d.Parts[j].Resolved || d.Complete {
+			return engine.ErrTxHeld
+		}
+		var status zova.PreparedOutcome
+		err = n.writer.Locked(func(db *zova.DB) (err error) {
+			status, err = db.PreparedOutcome(d.ID)
+			return err
+		})
+		if err != nil {
+			return engine.TxNativeError(err)
+		}
+		if status != zova.PreparedOutcomePrepared {
+			return engine.ErrTxInvariant
+		}
 	}
 	return nil
 }
 
-func (r *Runtime) transferDecision(ctx context.Context, p jlite.Placement, database string) (txRecord, int, error) {
-	ref := p.Prepared
+// transferOf returns the placement's transfer of transaction key, or nil.
+func transferOf(p jlite.Placement, key string) *jlite.PreparedTransfer {
+	for i := range p.Prepared {
+		if p.Prepared[i].Key == key {
+			return &p.Prepared[i]
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) transferDecision(ctx context.Context, p jlite.Placement, ref jlite.PreparedTransfer, database string) (txRecord, int, error) {
 	site := txSite{r: r, created: ref.Stream}
 	d, err := site.read(ctx, ref.Key)
 	if err != nil {
@@ -75,27 +92,45 @@ func (r *Runtime) transferDecision(ctx context.Context, p jlite.Placement, datab
 }
 
 // Zova cannot enable a new history while a prepared member is held.
-// Resolve on the promoted set before changing jlite_state. Main's request
-// sequence advances only if a prepared batch of main committed; a store's
-// batch advances the store's own ledger.
+// Resolve every transfer on the promoted set before changing jlite_state.
+// Main's request sequence advances only if a prepared batch of main
+// committed; a store's batch advances the store's own ledger.
 func (r *Runtime) resolvePromoted(ctx context.Context, db *zova.DB, p jlite.Placement, w *promotionWork) error {
-	d, _, err := r.transferDecision(ctx, p, w.database)
-	if err != nil {
-		return err
-	}
-	decision, want := zova.PreparedAbort, zova.PreparedOutcomeAborted
-	if d.Decision == txCommit {
-		decision, want = zova.PreparedCommit, zova.PreparedOutcomeCommitted
-		if p.Prepared.Store == nil {
-			w.sequence++
-		}
-	}
 	state, err := engine.ReadState(db)
 	if err != nil {
 		return err
 	}
 	if state.DatabaseID != w.database || state.Namespace != p.Namespace || state.Owner != state.NodeID || state.Owner != p.Owner && state.Owner != p.Successor {
 		return jlite.ErrIdentityMismatch
+	}
+	list, err := db.PreparedTransactions()
+	if err != nil {
+		return engine.TxNativeError(err)
+	}
+	for _, x := range list {
+		if !x.Installed || transferOf(p, hex.EncodeToString(x.XID[:])) == nil {
+			return engine.ErrTxInvariant
+		}
+	}
+	for _, ref := range p.Prepared {
+		if err = r.resolveTransfer(ctx, db, p, ref, state.Owner, w); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) resolveTransfer(ctx context.Context, db *zova.DB, p jlite.Placement, ref jlite.PreparedTransfer, owner string, w *promotionWork) error {
+	d, _, err := r.transferDecision(ctx, p, ref, w.database)
+	if err != nil {
+		return err
+	}
+	decision, want := zova.PreparedAbort, zova.PreparedOutcomeAborted
+	if d.Decision == txCommit {
+		decision, want = zova.PreparedCommit, zova.PreparedOutcomeCommitted
+		if ref.Store == nil {
+			w.sequence++
+		}
 	}
 	outcome, err := db.PreparedOutcome(d.ID)
 	if err != nil {
@@ -104,14 +139,7 @@ func (r *Runtime) resolvePromoted(ctx context.Context, db *zova.DB, p jlite.Plac
 	if outcome == want {
 		return nil
 	}
-	if outcome != zova.PreparedOutcomePrepared || state.Owner != p.Owner {
-		return engine.ErrTxInvariant
-	}
-	list, err := db.PreparedTransactions()
-	if err != nil {
-		return engine.TxNativeError(err)
-	}
-	if len(list) != 1 || list[0].XID != d.ID || !list[0].Installed {
+	if outcome != zova.PreparedOutcomePrepared || owner != p.Owner {
 		return engine.ErrTxInvariant
 	}
 	resolved, err := db.ResolvePrepared(d.ID, decision)
@@ -126,8 +154,8 @@ func (r *Runtime) resolvePromoted(ctx context.Context, db *zova.DB, p jlite.Plac
 
 // carriedDecision finds the vote a successor carries in its own placement.
 // The grant binds it to the predecessor's database, owner and cut.
-func (r *Runtime) carriedDecision(ctx context.Context, p jlite.Placement) (txRecord, int, error) {
-	ref, g := p.Prepared, p.Grant
+func (r *Runtime) carriedDecision(ctx context.Context, p jlite.Placement, ref jlite.PreparedTransfer) (txRecord, int, error) {
+	g := p.Grant
 	site := txSite{r: r, created: ref.Stream}
 	d, err := site.read(ctx, ref.Key)
 	if err != nil {
@@ -153,7 +181,7 @@ func (r *Runtime) carriedDecision(ctx context.Context, p jlite.Placement) (txRec
 // The original vote stays bound to its original history. Record a separate
 // current-lineage resolution only after the replacement topology catches up.
 // Keep both native outcomes and the decision log for later reclamation. Once
-// the transaction completes, drop the reference from the placement.
+// a transaction completes, drop its reference from the placement.
 func (r *Runtime) confirmPromoted(ctx context.Context, p jlite.Placement) error {
 	n, err := r.node(p.Namespace)
 	if err != nil {
@@ -165,10 +193,52 @@ func (r *Runtime) confirmPromoted(ctx context.Context, p jlite.Placement) error 
 	if p.Revision != n.link.revision {
 		return jlite.ErrPlacementConflict
 	}
-	w := n.writer
-	d, i, err := r.carriedDecision(ctx, p)
+	// Sample the cut once, and only if a transaction still needs it.
+	var (
+		remaining []jlite.PreparedTransfer
+		token     string
+		ready     bool
+	)
+	cut := func() (string, bool, error) {
+		if token == "" {
+			var e error
+			if token, ready, e = n.promotedCut(p); e != nil {
+				return "", false, e
+			}
+		}
+		return token, ready, nil
+	}
+	for i, ref := range p.Prepared {
+		complete, err := r.confirmTransfer(ctx, n, p, ref, cut)
+		if err != nil {
+			return err
+		}
+		if !complete {
+			remaining = append(remaining, p.Prepared[i])
+		}
+	}
+	if len(remaining) == len(p.Prepared) {
+		return nil
+	}
+	s, err := r.control(ctx, false)
 	if err != nil {
 		return err
+	}
+	next := p
+	next.Prepared = remaining
+	if next, err = r.storePlacement(ctx, s, next); err != nil {
+		return err
+	}
+	return r.applyPlacement(next)
+}
+
+// confirmTransfer records the current-lineage resolution of one carried
+// transaction once cut reports the replacement topology caught up, and
+// reports whether the transaction completed.
+func (r *Runtime) confirmTransfer(ctx context.Context, n *Node, p jlite.Placement, ref jlite.PreparedTransfer, cut func() (string, bool, error)) (bool, error) {
+	d, i, err := r.carriedDecision(ctx, p, ref)
+	if err != nil {
+		return false, err
 	}
 	part := &d.Parts[i]
 	want := zova.PreparedOutcomeAborted
@@ -176,65 +246,63 @@ func (r *Runtime) confirmPromoted(ctx context.Context, p jlite.Placement) error 
 		want = zova.PreparedOutcomeCommitted
 	}
 	var outcome zova.PreparedOutcome
-	err = w.Locked(func(db *zova.DB) (err error) {
+	err = n.writer.Locked(func(db *zova.DB) (err error) {
 		outcome, err = db.PreparedOutcome(d.ID)
 		return err
 	})
 	if err != nil {
-		return engine.TxNativeError(err)
+		return false, engine.TxNativeError(err)
 	}
 	if outcome != want {
-		return engine.ErrTxInvariant
+		return false, engine.ErrTxInvariant
 	}
 	if part.Resolved {
 		if part.ResolutionGrant == nil || *part.ResolutionGrant != *p.Grant {
-			return engine.ErrTxInvariant
+			return false, engine.ErrTxInvariant
 		}
-		if !d.Complete {
-			return nil
-		}
-		s, err := r.control(ctx, false)
-		if err != nil {
-			return err
-		}
-		next := p
-		next.Prepared = nil
-		if next, err = r.storePlacement(ctx, s, next); err != nil {
-			return err
-		}
-		return r.applyPlacement(next)
+		return d.Complete, nil
 	}
-	token, err := n.ownerCut()
-	if err != nil {
-		return err
-	}
-	pos, err := engine.DecodeToken(token)
-	if err != nil {
-		return err
-	}
-	status, err := n.Status()
-	if err != nil {
-		return err
-	}
-	if status.DatabaseID != p.Grant.Database || pos.HistoryID != p.Grant.History {
-		return engine.ErrTxInvariant
-	}
-	if err = confirmCandidates(status, p, pos); errors.Is(err, errTxPending) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	for _, node := range p.Replicas {
-		if !slices.ContainsFunc(status.Standbys, func(a jlite.StandbyProgress) bool { return a.NodeID == node && a.Received >= pos.K }) {
-			return nil
-		}
+	token, ready, err := cut()
+	if err != nil || !ready {
+		return false, err
 	}
 	grant := *p.Grant
 	part.Resolved, part.ResolutionToken, part.ResolutionGrant = true, token, &grant
-	site := txSite{r: r, created: p.Prepared.Stream}
+	site := txSite{r: r, created: ref.Stream}
 	_, err = site.append(ctx, d)
 	if errors.Is(err, errTxConflict) {
-		return nil
+		return false, nil
 	}
-	return err
+	return false, err
+}
+
+// promotedCut returns the owner's cut and whether every pinned candidate
+// and replica received it.
+func (n *Node) promotedCut(p jlite.Placement) (string, bool, error) {
+	token, err := n.ownerCut()
+	if err != nil {
+		return "", false, err
+	}
+	pos, err := engine.DecodeToken(token)
+	if err != nil {
+		return "", false, err
+	}
+	status, err := n.Status()
+	if err != nil {
+		return "", false, err
+	}
+	if status.DatabaseID != p.Grant.Database || pos.HistoryID != p.Grant.History {
+		return "", false, engine.ErrTxInvariant
+	}
+	if err = confirmCandidates(status, p, pos); errors.Is(err, errTxPending) {
+		return token, false, nil
+	} else if err != nil {
+		return "", false, err
+	}
+	for _, node := range p.Replicas {
+		if !slices.ContainsFunc(status.Standbys, func(a jlite.StandbyProgress) bool { return a.NodeID == node && a.Received >= pos.K }) {
+			return token, false, nil
+		}
+	}
+	return token, true, nil
 }

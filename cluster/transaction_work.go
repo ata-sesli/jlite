@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,58 +41,109 @@ func (c *controller) txValue(key string) (value string, err error) {
 	return value, err
 }
 
-func (c *controller) hold(name string) (h txHold, err error) {
+// Zova holds at most eight prepared transactions per set.
+const maxHolds = 8
+
+// txHolds returns the namespace's holds, at most one per member. One row
+// lists them; the reconcile lock serializes every change.
+func (c *controller) txHolds(name string) (hs []txHold, err error) {
 	data, err := c.txValue("hold." + name)
 	if err != nil || data == "" {
-		return h, err
+		return nil, err
 	}
-	if json.Unmarshal([]byte(data), &h) != nil || len(h.Key) != 32 || strings.Trim(h.Key, "0123456789abcdef") != "" || h.Database == "" || h.History == "" || h.Revision == 0 {
-		return h, engine.ErrTxInvariant
+	if json.Unmarshal([]byte(data), &hs) != nil || len(hs) == 0 || len(hs) > maxHolds {
+		return nil, engine.ErrTxInvariant
 	}
-	return h, nil
+	for i, h := range hs {
+		if len(h.Key) != 32 || strings.Trim(h.Key, "0123456789abcdef") != "" || h.Database == "" || h.History == "" || h.Revision == 0 ||
+			slices.ContainsFunc(hs[:i], func(o txHold) bool { return o.Key == h.Key || sameMember(o.Store, h.Store) }) {
+			return nil, engine.ErrTxInvariant
+		}
+	}
+	return hs, nil
+}
+
+// setHolds replaces the namespace's holds; none deletes the row.
+func (c *controller) setHolds(name string, hs []txHold) error {
+	if len(hs) == 0 {
+		return engine.ExecuteSQL(c.db, "DELETE FROM transaction_work WHERE name=?", "hold."+name)
+	}
+	data, err := json.Marshal(hs)
+	if err != nil {
+		return err
+	}
+	return engine.ExecuteSQL(c.db, "INSERT INTO transaction_work VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", "hold."+name, string(data))
+}
+
+// holding reports whether the namespace holds transaction key.
+func (c *controller) holding(name, key string) (bool, error) {
+	hs, err := c.txHolds(name)
+	return slices.ContainsFunc(hs, func(h txHold) bool { return h.Key == key }), err
+}
+
+func sameMember(a, b *jlite.StoreSpec) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
+
+// mayHold reports whether a new transaction may hold member store beside
+// the namespace's holds: one per member, within Zova's slots.
+func mayHold(hs []txHold, store *jlite.StoreSpec) bool {
+	return len(hs) < maxHolds && !slices.ContainsFunc(hs, func(h txHold) bool { return sameMember(h.Store, store) })
 }
 
 // A controller hold can precede prepare or outlive resolution. The reverse
 // is unsafe: an installed native prepare must always have its exact hold,
-// and only the member the hold records is held.
-func (n *Node) checkPrepared(h txHold) error {
+// and only the members the holds record are held. The set lists every
+// member's prepared transactions.
+func (n *Node) checkPrepared(hs []txHold) error {
 	status, err := n.Status()
 	if err != nil {
 		return err
 	}
-	w, err := n.writer.Member(h.Store)
-	if err != nil {
-		return err
+	held := map[*engine.Writer]bool{}
+	for _, h := range hs {
+		if h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != status.AssignmentRevision {
+			return engine.ErrTxInvariant
+		}
+		w, err := n.writer.Member(h.Store)
+		if err != nil {
+			return err
+		}
+		held[w] = true
 	}
-	for _, held := range n.writer.TxHeldMembers() {
-		if held != w {
+	for _, w := range n.writer.TxHeldMembers() {
+		if !held[w] {
 			return engine.ErrTxInvariant
 		}
 	}
-	return w.Locked(func(db *zova.DB) error {
-		if w.TxHeldLocked() && h.Key == "" || h.Key != "" && (h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != status.AssignmentRevision) {
-			return engine.ErrTxInvariant
-		}
+	err = n.writer.Locked(func(db *zova.DB) error {
 		prepared, err := db.PreparedTransactions()
 		if err != nil {
 			return engine.TxNativeError(err)
 		}
 		for _, p := range prepared {
-			if !p.Installed || hex.EncodeToString(p.XID[:]) != h.Key {
+			key := hex.EncodeToString(p.XID[:])
+			if !p.Installed || !slices.ContainsFunc(hs, func(h txHold) bool { return h.Key == key }) {
 				return engine.ErrTxInvariant
 			}
 		}
-		w.SetTxHeldLocked(h.Key != "")
 		return nil
 	})
-}
-
-func (c *controller) requireFree(name string) error {
-	h, err := c.hold(name)
 	if err != nil {
 		return err
 	}
-	if h.Key != "" {
+	for w := range held {
+		w.SetTxHeld(true)
+	}
+	return nil
+}
+
+func (c *controller) requireFree(name string) error {
+	hs, err := c.txHolds(name)
+	if err != nil {
+		return err
+	}
+	if len(hs) != 0 {
 		return engine.ErrTxHeld
 	}
 	return nil

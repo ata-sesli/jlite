@@ -146,7 +146,7 @@ func (t *txSite) validate(d txRecord) error {
 	seen := map[string]bool{}
 	for _, p := range d.Parts {
 		a := p.Placement
-		if seen[a.Namespace] || a.Revision == 0 || fenced(a) || a.Successor != "" || a.Prepared != nil || a.OwnershipEpoch == 0 || !jlite.ValidID(a.OwnerIdentity) ||
+		if seen[a.Namespace] || a.Revision == 0 || fenced(a) || a.Successor != "" || len(a.Prepared) != 0 || a.OwnershipEpoch == 0 || !jlite.ValidID(a.OwnerIdentity) ||
 			t.r.checkPlacement(a) != nil || validateCandidates(a) != nil {
 			return engine.ErrTxInvariant
 		}
@@ -312,7 +312,7 @@ func (t *txSite) checkPartChange(ctx context.Context, d txRecord, a, b txPart) e
 		if err != nil {
 			return err
 		}
-		if active.Prepared == nil || active.Prepared.Key != d.key() || active.Prepared.Stream != t.created || active.Grant == nil || *active.Grant != *g {
+		if ref := transferOf(active, d.key()); ref == nil || ref.Stream != t.created || active.Grant == nil || *active.Grant != *g {
 			return engine.ErrTxInvariant
 		}
 		owner, identity = g.Node, g.Identity

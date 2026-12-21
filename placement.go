@@ -21,7 +21,7 @@ type Placement struct {
 	Candidates []PromotionCandidate `json:"candidates,omitempty"`
 	FenceToken string               `json:"fence_token,omitempty"`
 	Successor  string               `json:"successor,omitempty"`
-	Prepared   *PreparedTransfer    `json:"prepared,omitempty"`
+	Prepared   []PreparedTransfer   `json:"prepared,omitempty"`
 	Revision   uint64               `json:"revision,omitempty"`
 	// Revoked is the authority record that ended the owner's grant
 	// without its cooperation. FenceToken is then the confirmed cut, and is

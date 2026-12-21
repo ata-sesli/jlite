@@ -499,8 +499,10 @@ stages.
 
 Each namespace's batch changes one member: the keyed records and table rows
 of the main database, or one bound store. A namespace holds one outstanding
-transaction. Until it completes, that member refuses ordinary writes
-(`ErrTxHeld`), as do adding and removing stores. The namespace's other
+transaction per member, up to eight at once; a transaction whose member is
+already held votes no, and the transaction aborts. Until a transaction
+completes, its member refuses ordinary writes (`ErrTxHeld`), and adding and
+removing stores is refused while any member is held. The namespace's other
 members keep accepting writes. To keep a namespace writable during
 transactions, put the transactional data in its own store.
 
@@ -728,7 +730,8 @@ restored.
 - **One writer per namespace.** No multi-owner writes, and no cross-namespace
   reads at one snapshot.
 - **Transactions** run under fixed ownership, change one member (main or one
-  store) per namespace, and admit one outstanding transaction per namespace.
+  store) per namespace, and admit one outstanding transaction per member, up
+  to eight per namespace.
 - **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are
   rejected. Start from fresh directories.

@@ -102,9 +102,7 @@ func withinCut(t *testing.T, vote string, revoked jlite.Placement) {
 
 func holdKey(t *testing.T, r *Runtime, name string) string {
 	t.Helper()
-	h, err := r.controller.hold(name)
-	testkit.Check(t, err)
-	return h.Key
+	return onlyHold(t, r, name).Key
 }
 
 // resolveBeta steps the healthy participant until it reclaims its hold.

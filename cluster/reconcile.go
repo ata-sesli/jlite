@@ -183,7 +183,7 @@ func (r *Runtime) syncNamespace(name string) error {
 			r.droppedHistory[name] = retired
 		}
 	}
-	if p.Prepared != nil && !fenced(p) && p.Owner == r.cfg.NodeID {
+	if len(p.Prepared) != 0 && !fenced(p) && p.Owner == r.cfg.NodeID {
 		return r.confirmPromoted(ctx, p)
 	}
 	return nil
@@ -233,21 +233,30 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 	}
 	host := p.Hosts(r.cfg.NodeID)
 	if p.Revision != rev {
-		h, e := c.hold(name)
+		hs, e := c.txHolds(name)
 		if e != nil {
 			return e
 		}
-		// A revoked or superseded holder goes offline with its hold and
-		// native prepare intact. Nothing here deletes them.
-		if h.Key != "" && p.Revoked == 0 && host {
-			// Only retire the exact holder named by a durable handoff.
-			if p.FenceToken == "" || p.Owner != r.cfg.NodeID || p.Prepared == nil ||
-				p.Prepared.Key != h.Key || p.Prepared.Revision != h.Revision || h.Revision != rev {
+		// A revoked or superseded holder goes offline with its holds and
+		// native prepares intact. Nothing here deletes them.
+		if len(hs) != 0 && p.Revoked == 0 && host {
+			// Only retire the exact holder named by a durable handoff of
+			// every hold.
+			if p.FenceToken == "" || p.Owner != r.cfg.NodeID || len(p.Prepared) != len(hs) {
 				return engine.ErrTxHeld
 			}
 			cut, e := engine.DecodeToken(p.FenceToken)
-			if e != nil || cut.HistoryID != h.History {
+			if e != nil {
 				return engine.ErrTxInvariant
+			}
+			for _, h := range hs {
+				ref := transferOf(p, h.Key)
+				if ref == nil || ref.Revision != h.Revision || h.Revision != rev || !sameMember(ref.Store, h.Store) {
+					return engine.ErrTxHeld
+				}
+				if cut.HistoryID != h.History {
+					return engine.ErrTxInvariant
+				}
 			}
 		}
 	}

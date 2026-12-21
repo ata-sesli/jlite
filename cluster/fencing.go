@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"github.com/nats-io/nats.go/jetstream"
@@ -30,12 +31,18 @@ func validEpoch(p jlite.Placement, registration uint64) bool {
 	if base == 0 || base >= jlite.MaxSequence-1 {
 		return false
 	}
-	if p.Prepared != nil && (p.Prepared.Revision == 0 || p.Prepared.Stream == "" || len(p.Prepared.Key) != 32) {
+	if len(p.Prepared) > maxHolds {
 		return false
+	}
+	for i, ref := range p.Prepared {
+		if ref.Revision == 0 || ref.Stream == "" || len(ref.Key) != 32 ||
+			slices.ContainsFunc(p.Prepared[:i], func(o jlite.PreparedTransfer) bool { return o.Key == ref.Key || sameMember(o.Store, ref.Store) }) {
+			return false
+		}
 	}
 	if p.Revoked != 0 {
 		// A revoked record may name the standby promoting from its cut.
-		if p.Prepared != nil || p.OwnershipEpoch != base+1 || p.FenceToken == "" && p.Successor != "" {
+		if len(p.Prepared) != 0 || p.OwnershipEpoch != base+1 || p.FenceToken == "" && p.Successor != "" {
 			return false
 		}
 		if p.FenceToken == "" {
@@ -44,8 +51,8 @@ func validEpoch(p jlite.Placement, registration uint64) bool {
 	} else if p.FenceToken == "" {
 		// Only a successor carries its predecessor's prepared participant,
 		// until the transaction completes.
-		return p.Successor == "" && p.OwnershipEpoch == base && (p.Prepared == nil || p.Grant != nil)
-	} else if p.OwnershipEpoch != base+1 || p.Prepared != nil && p.Successor == "" {
+		return p.Successor == "" && p.OwnershipEpoch == base && (len(p.Prepared) == 0 || p.Grant != nil)
+	} else if p.OwnershipEpoch != base+1 || len(p.Prepared) != 0 && p.Successor == "" {
 		return false
 	}
 	if p.Successor != "" {
@@ -117,7 +124,7 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if expected != p.Revision {
 		return p, jlite.ErrPlacementConflict
 	}
-	if p.Prepared != nil {
+	if len(p.Prepared) != 0 {
 		return p, engine.ErrTxHeld
 	}
 	n, err := r.node(name)
@@ -127,14 +134,14 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	if n.link.revision != expected || p.OwnershipEpoch != n.epoch {
 		return p, jlite.ErrPlacementConflict
 	}
-	hold, err := r.controller.hold(name)
+	holds, err := r.controller.txHolds(name)
 	if err != nil {
 		return p, err
 	}
-	if hold.Key != "" && target == "" {
+	if len(holds) != 0 && target == "" {
 		return p, engine.ErrTxHeld
 	}
-	if err = n.checkPrepared(hold); err != nil {
+	if err = n.checkPrepared(holds); err != nil {
 		return p, err
 	}
 	token, err := n.ownerCut()
@@ -167,8 +174,8 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 	intent.FenceToken = token
 	intent.Successor = target
 	intent.OwnershipEpoch++
-	if hold.Key != "" {
-		if err = r.pinPrepared(ctx, n, &intent, hold); err != nil {
+	if len(holds) != 0 {
+		if err = r.pinPrepared(ctx, n, &intent, holds); err != nil {
 			return p, err
 		}
 	}

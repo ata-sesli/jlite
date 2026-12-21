@@ -172,7 +172,7 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	}
 	// A successor still carrying its predecessor's prepared participant
 	// keeps its membership until the transaction completes.
-	if current.Prepared != nil {
+	if len(current.Prepared) != 0 {
 		return current, engine.ErrTxHeld
 	}
 	rev, _, _, err := r.controller.checkpoint(name)
@@ -186,7 +186,7 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 		return current, err
 	}
 	if n, e := r.node(name); e == nil && n.writer != nil {
-		if err = n.checkPrepared(txHold{}); err != nil {
+		if err = n.checkPrepared(nil); err != nil {
 			return current, err
 		}
 	}

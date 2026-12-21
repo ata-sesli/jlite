@@ -194,28 +194,28 @@ func (t *txSite) participateLocked(ctx context.Context, d txRecord, p *txPart, k
 	// the owner resolved it and every pinned candidate received it.
 	done := d.Complete || p.Resolved
 	name := p.Placement.Namespace
-	h, err := r.controller.hold(name)
+	holding, err := r.controller.holding(name, key)
 	if err != nil {
 		return true, err
 	}
-	if done && h.Key != key {
+	if done && !holding {
 		return false, nil
 	}
 	current, err := r.Placement(ctx, name)
 	if err != nil {
 		return true, err
 	}
-	if current.FenceToken != "" && current.Prepared != nil && current.Prepared.Key == key {
+	if current.FenceToken != "" && transferOf(current, key) != nil {
 		// The retired copy remains quarantined, including after C5.
 		return false, nil
 	}
-	if current.Revoked != 0 && h.Key == key {
+	if current.Revoked != 0 && holding {
 		// A revoked holder keeps its hold and native prepare offline.
 		return false, nil
 	}
 	if !reflect.DeepEqual(current, p.Placement) {
 		// Only a participant that never started may reject a stale assignment.
-		if h.Key == key || p.PrepareToken != "" || d.Decision == txCommit {
+		if holding || p.PrepareToken != "" || d.Decision == txCommit {
 			return true, jlite.ErrPlacementConflict
 		}
 		if d.Decision == txAbort {

@@ -706,6 +706,19 @@ prepared store transaction, across an owner restart, and the no vote.
 `TestSuccessorPrepared` covers a store transaction inherited through
 switchover, committed and aborted.
 
+**Stage B status.** Implemented. A namespace's holds are one controller row
+listing at most one hold per member and eight in all; a transaction on a held
+member, or beyond the eighth hold, votes no. `checkPrepared` matches the set's
+prepared XIDs against every hold. `Placement.Prepared` is a list, one transfer
+per held member: a switchover pins each, the cut must hold exactly that many
+open prepared records, promotion resolves each on the promoted set, and the
+successor drops each transfer from its placement as its transaction
+completes. `TestConcurrentMemberTransactions` runs two transactions on
+disjoint members of both namespaces at once, a third on held members that
+votes no, and an owner restart with both prepared. `TestSuccessorPrepared`
+`both/*` transfers two transactions with opposite decisions through one
+switchover. `TestMayHold` covers the per-member and eight-hold limits.
+
 #### Cross-namespace reads and control-record signing
 
 - Cross-namespace snapshot reads stay out of scope. Zova has no reads at a past

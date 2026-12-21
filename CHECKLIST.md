@@ -91,14 +91,17 @@ writable):
   votes no); `TestSuccessorPrepared` store variants (commit and abort through
   switchover); the mixed-member refusal in `TestVectorStore`.
 
-Store transactions, stage B (only if one namespace needs concurrent
-transactions):
+Store transactions, stage B (several transactions on disjoint members of one
+namespace):
 
-- [ ] Hold key per namespace and member, up to Zova's eight hold slots.
-- [ ] `Placement.Prepared` as a list; the switchover cut check matches its
-  length.
-- [ ] Tests: two transactions on disjoint stores of one namespace prepare and
-  resolve concurrently; a held or exhausted member votes no.
+- [x] Holds per namespace and member, up to Zova's eight hold slots: one
+  controller row lists them; `checkPrepared` matches every prepared XID.
+- [x] `Placement.Prepared` as a list; the switchover cut check matches its
+  length; promotion and confirmation handle each transfer.
+- [x] Tests: `TestConcurrentMemberTransactions` (two transactions on disjoint
+  members prepare and resolve concurrently, across an owner restart; a held
+  member votes no); `TestSuccessorPrepared` `both/*`; `TestMayHold` (held
+  and exhausted members).
 
 ## Phase 8 — Ownership transfer and failover
 

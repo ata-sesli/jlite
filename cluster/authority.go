@@ -331,7 +331,7 @@ func (r *Runtime) RevokeOwner(ctx context.Context, name string, expected uint64)
 	}
 	// A successor resolving its predecessor's prepared participant cannot
 	// pass it on; that transaction blocks revocation until it completes.
-	if p.Prepared != nil {
+	if len(p.Prepared) != 0 {
 		return p, engine.ErrTxHeld
 	}
 	seq, rec, err := r.revoke(ctx, authorityGrant{namespace: name, owner: p.Owner, identity: p.OwnerIdentity, epoch: p.OwnershipEpoch})

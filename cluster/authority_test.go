@@ -638,9 +638,8 @@ func TestAuthorityRevokePreparedParticipant(t *testing.T) {
 	checkRevoked(t, revoked, grant, revoked.FenceToken)
 	held := func(stage string, r *Runtime, name string) {
 		t.Helper()
-		h, err := r.controller.hold(name)
-		if err != nil || h.Key != d.key() {
-			t.Fatalf("%s: %s hold %+v %v", stage, name, h, err)
+		if h := onlyHold(t, r, name); h.Key != d.key() {
+			t.Fatalf("%s: %s hold %+v", stage, name, h)
 		}
 	}
 	held("after revocation", a, "alpha")
@@ -658,8 +657,8 @@ func TestAuthorityRevokePreparedParticipant(t *testing.T) {
 		t.Fatalf("revoked participant resolved: %+v", resolved)
 	}
 	testkit.Check(t, right.step(ctx, d.key()))
-	if h, err := b.controller.hold("beta"); err != nil || h.Key != "" {
-		t.Fatalf("beta hold after resolution: %+v %v", h, err)
+	if h := onlyHold(t, b, "beta"); h.Key != "" {
+		t.Fatalf("beta hold after resolution: %+v", h)
 	}
 	_, err = b.Write(ctx, jlite.WriteRequest{RequestID: "after", Namespace: "beta", Mutations: []jlite.Mutation{{Operation: jlite.Put, Key: "after", Value: []byte("x")}}})
 	testkit.Check(t, err)

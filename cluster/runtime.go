@@ -172,20 +172,22 @@ func (r *Runtime) open(p jlite.Placement) error {
 		n, failure = OpenNode(path, a.Namespace, r.cfg, r.options)
 	}
 	if failure == nil && n.writer != nil && p.Revision != 0 {
-		h, e := r.controller.hold(a.Namespace)
+		hs, e := r.controller.txHolds(a.Namespace)
 		if e == nil {
-			e = n.checkPrepared(h)
+			e = n.checkPrepared(hs)
 		}
 		if e != nil {
 			return errors.Join(e, n.Close())
 		}
-		if p.Grant != nil && p.Prepared != nil {
-			// The inherited transaction holds its member until it completes.
-			m, e := n.writer.Member(p.Prepared.Store)
-			if e != nil {
-				return errors.Join(e, n.Close())
+		if p.Grant != nil {
+			// Each inherited transaction holds its member until it completes.
+			for _, ref := range p.Prepared {
+				m, e := n.writer.Member(ref.Store)
+				if e != nil {
+					return errors.Join(e, n.Close())
+				}
+				m.SetTxHeld(true)
 			}
-			m.SetTxHeld(true)
 		}
 	}
 	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {

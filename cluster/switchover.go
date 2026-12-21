@@ -232,15 +232,17 @@ func (r *Runtime) promoteLocked(ctx context.Context, name string, revision uint6
 	if err != nil {
 		return err
 	}
-	if p.Prepared != nil {
-		if count != 1 {
-			return engine.ErrTxInvariant
-		}
-		if _, _, err = r.transferDecision(ctx, p, w.database); err != nil {
+	// The cut holds exactly the transferred prepared transactions.
+	if len(p.Prepared) == 0 && count != 0 {
+		return engine.ErrTxHeld
+	}
+	if int(count) != len(p.Prepared) {
+		return engine.ErrTxInvariant
+	}
+	for _, ref := range p.Prepared {
+		if _, _, err = r.transferDecision(ctx, p, ref, w.database); err != nil {
 			return err
 		}
-	} else if count != 0 {
-		return engine.ErrTxHeld
 	}
 	reader, err := zova.OpenWithOptions(w.path, zova.OpenOptions{ReadOnly: true})
 	if err != nil {
@@ -294,7 +296,7 @@ func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64
 		return source, err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	if p.Prepared != nil {
+	if len(p.Prepared) != 0 {
 		if err = r.resolvePromoted(ctx, db, p, &w); err != nil {
 			return source, err
 		}

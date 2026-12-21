@@ -72,7 +72,7 @@ func (m Mutation) validateGraph(l Limits) error {
 func validateGraphRead(r ReadRequest, l Limits) error {
 	ok := (r.Store == "" || ValidIdentifier(r.Store, 32)) &&
 		graphName(r.Graph) && validateName(r.Key, maxNodeID, l) == nil && r.Table == "" && len(r.PrimaryKey) == 0 &&
-		len(r.Where) == 0 && len(r.After) == 0 && (r.EdgeType == "" || graphName(r.EdgeType)) && r.Depth <= maxWalkDepth &&
+		!r.isQuery() && (r.EdgeType == "" || graphName(r.EdgeType)) && r.Depth <= maxWalkDepth &&
 		(r.Direction == "" || r.Direction == "out" || r.Direction == "in")
 	if r.Direction == "" && r.Depth == 0 {
 		ok = ok && r.Limit == 0 && r.EdgeType == ""

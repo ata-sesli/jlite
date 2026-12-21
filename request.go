@@ -277,8 +277,10 @@ func normalizedValue(value []byte) []byte {
 
 // ReadRequest addresses one of:
 //   - a keyed record (Key);
-//   - one row of Table by its complete PrimaryKey, or with Limit the rows of
-//     Table that match Where, in primary-key order after the key After;
+//   - one row of Table by its complete PrimaryKey, or with Limit a query: the
+//     rows of Table that match every Where cell and every Range, ordered by
+//     OrderBy then the primary key (only the primary key when OrderBy is
+//     empty), descending with Descending, starting after the cursor After;
 //   - with Object, one object of the object store Store: Length bytes from
 //     Offset (zero: as many as MaxValueBytes allows), or with Manifest its
 //     chunks;
@@ -299,6 +301,9 @@ type ReadRequest struct {
 	Table          string
 	PrimaryKey     map[string]json.RawMessage
 	Where          map[string]json.RawMessage `json:",omitempty"`
+	Range          map[string]Range           `json:",omitempty"`
+	OrderBy        string                     `json:",omitempty"`
+	Descending     bool                       `json:",omitempty"`
 	After          map[string]json.RawMessage `json:",omitempty"`
 	Limit          int                        `json:",omitempty"`
 	Store          string                     `json:",omitempty"`
@@ -313,6 +318,30 @@ type ReadRequest struct {
 	Depth          uint32                     `json:",omitempty"`
 	EdgeType       string                     `json:",omitempty"`
 	MinSequence    uint64
+}
+
+// Range bounds one column of a table query: From is the lowest value
+// included and To the first value excluded. Either may be omitted, but not
+// both, and neither may be null. A row whose cell is null is outside every
+// range. A range on a column without an index scans the table.
+//
+// A query's After cursor is the last row of the previous page: its complete
+// primary key, plus the OrderBy column when that is not a key column. Null
+// cells of OrderBy sort first in ascending order and last in descending
+// order.
+type Range struct {
+	From json.RawMessage `json:"from,omitempty"`
+	To   json.RawMessage `json:"to,omitempty"`
+}
+
+// isNull reports whether raw is the JSON null.
+func isNull(raw json.RawMessage) bool {
+	return string(bytes.TrimSpace(raw)) == "null"
+}
+
+// isQuery reports whether r uses a table query field.
+func (r ReadRequest) isQuery() bool {
+	return len(r.Where) != 0 || len(r.After) != 0 || len(r.Range) != 0 || r.OrderBy != "" || r.Descending
 }
 
 // ReadResult is what one local read snapshot holds and the contiguous applied

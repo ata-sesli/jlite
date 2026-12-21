@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -232,6 +233,102 @@ func TestTableQuery(t *testing.T) {
 		{PrimaryKey: testkit.Row(map[string]string{"id": "1"}), Limit: 1},
 		{After: testkit.Row(map[string]string{"name": `"ann"`}), Limit: 1},
 		{Where: testkit.Row(map[string]string{"name": `"ann"`})},
+	} {
+		bad.Namespace, bad.Table = ns, "users"
+		if _, err := w.Get(bad); !errors.Is(err, jlite.ErrInvalidRequest) {
+			t.Fatalf("query %+v: %v", bad, err)
+		}
+	}
+}
+
+// Range bounds and an order column page through every row exactly once in
+// either direction, with null order cells first ascending and last
+// descending.
+func TestTableRangeAndOrder(t *testing.T) {
+	w, write := storeWriter(t, testkit.SchemaConfig())
+	ns := "project:alpha"
+	for i, score := range []string{"3.0", "1.0", "null", "2.0", "1.0", "null"} {
+		id := string(rune('1' + i))
+		write("user"+id, jlite.Mutation{Operation: jlite.Insert, Table: "users", Row: testkit.Row(map[string]string{"id": id, "name": `"u` + id + `"`, "score": score})})
+	}
+	query := func(r jlite.ReadRequest) jlite.ReadResult {
+		t.Helper()
+		r.Namespace, r.Table = ns, "users"
+		got, err := w.Get(r)
+		testkit.Check(t, err)
+		return got
+	}
+	idsOf := func(rows []map[string]json.RawMessage) []string {
+		var out []string
+		for _, r := range rows {
+			out = append(out, string(r["id"]))
+		}
+		return out
+	}
+	// pages reads r two rows at a time, each page after the last row of the
+	// one before.
+	pages := func(r jlite.ReadRequest) []string {
+		t.Helper()
+		var rows []map[string]json.RawMessage
+		for {
+			r.Limit = 2
+			got := query(r)
+			rows = append(rows, got.Rows...)
+			if !got.More {
+				return idsOf(rows)
+			}
+			last := got.Rows[len(got.Rows)-1]
+			r.After = map[string]json.RawMessage{"id": last["id"]}
+			if r.OrderBy != "" {
+				r.After[r.OrderBy] = last[r.OrderBy]
+			}
+		}
+	}
+	rangeOf := func(from, to string) map[string]jlite.Range {
+		var b jlite.Range
+		if from != "" {
+			b.From = json.RawMessage(from)
+		}
+		if to != "" {
+			b.To = json.RawMessage(to)
+		}
+		return map[string]jlite.Range{"score": b}
+	}
+	for _, c := range []struct {
+		name string
+		r    jlite.ReadRequest
+		want []string
+	}{
+		{"range", jlite.ReadRequest{Range: rangeOf("1", "3")}, []string{"2", "4", "5"}},
+		{"from", jlite.ReadRequest{Range: rangeOf("2", "")}, []string{"1", "4"}},
+		{"to", jlite.ReadRequest{Range: rangeOf("", "2")}, []string{"2", "5"}},
+		{"range and where", jlite.ReadRequest{Range: rangeOf("1", ""), Where: testkit.Row(map[string]string{"name": `"u5"`})}, []string{"5"}},
+		{"key descending", jlite.ReadRequest{Descending: true}, []string{"6", "5", "4", "3", "2", "1"}},
+		{"ascending", jlite.ReadRequest{OrderBy: "score"}, []string{"3", "6", "2", "5", "4", "1"}},
+		{"descending", jlite.ReadRequest{OrderBy: "score", Descending: true}, []string{"1", "4", "5", "2", "6", "3"}},
+		{"ordered range", jlite.ReadRequest{OrderBy: "score", Descending: true, Range: rangeOf("1", "3")}, []string{"4", "5", "2"}},
+		{"key column", jlite.ReadRequest{OrderBy: "id", Descending: true}, []string{"6", "5", "4", "3", "2", "1"}},
+	} {
+		r := c.r
+		r.Limit = 10
+		if got := idsOf(query(r).Rows); !slices.Equal(got, c.want) {
+			t.Fatalf("%s: %v, want %v", c.name, got, c.want)
+		}
+		if got := pages(c.r); !slices.Equal(got, c.want) {
+			t.Fatalf("%s paged: %v, want %v", c.name, got, c.want)
+		}
+	}
+	for _, bad := range []jlite.ReadRequest{
+		{Range: map[string]jlite.Range{"missing": {From: json.RawMessage("1")}}, Limit: 1},
+		{Range: map[string]jlite.Range{"score": {}}, Limit: 1},
+		{Range: map[string]jlite.Range{"score": {From: json.RawMessage("null")}}, Limit: 1},
+		{Range: map[string]jlite.Range{"score": {From: json.RawMessage(`"high"`)}}, Limit: 1},
+		{Range: rangeOf("1", "")},
+		{OrderBy: "missing", Limit: 1},
+		{OrderBy: "score"},
+		{OrderBy: "score", After: testkit.Row(map[string]string{"id": "1"}), Limit: 1},
+		{OrderBy: "name", After: testkit.Row(map[string]string{"id": "1", "name": "null"}), Limit: 1},
+		{PrimaryKey: testkit.Row(map[string]string{"id": "1"}), Descending: true},
 	} {
 		bad.Namespace, bad.Table = ns, "users"
 		if _, err := w.Get(bad); !errors.Is(err, jlite.ErrInvalidRequest) {

@@ -85,7 +85,7 @@ func (m Mutation) validateVector(l Limits) error {
 
 func validateVectorRead(r ReadRequest, l Limits) error {
 	ok := (r.Store == "" || ValidIdentifier(r.Store, 32)) &&
-		validateName(r.Collection, maxStoreName, l) == nil && r.Table == "" && len(r.PrimaryKey) == 0 && len(r.Where) == 0 && len(r.After) == 0 &&
+		validateName(r.Collection, maxStoreName, l) == nil && r.Table == "" && len(r.PrimaryKey) == 0 && !r.isQuery() &&
 		r.Graph == "" && r.Direction == "" && r.Depth == 0 && r.EdgeType == ""
 	if len(r.Vector) == 0 {
 		ok = ok && r.Limit == 0 && validateName(r.Key, maxStoreName, l) == nil

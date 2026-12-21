@@ -287,17 +287,25 @@ func (c Config) ValidateRead(r ReadRequest) error {
 			return fmt.Errorf("%w: a row read names a table, not a key", ErrInvalidRequest)
 		}
 		if r.Limit == 0 {
-			if len(r.PrimaryKey) == 0 || len(r.Where) != 0 || len(r.After) != 0 {
+			if len(r.PrimaryKey) == 0 || r.isQuery() {
 				return fmt.Errorf("%w: a row read needs its key, a query a limit", ErrInvalidRequest)
 			}
 			return nil
 		}
 		if len(r.PrimaryKey) != 0 || r.Limit < 0 || r.Limit > MaxQueryRows {
-			return fmt.Errorf("%w: a query takes Where, After and a limit of 1 to %d rows", ErrInvalidRequest, MaxQueryRows)
+			return fmt.Errorf("%w: a query takes Where, Range, OrderBy, After and a limit of 1 to %d rows", ErrInvalidRequest, MaxQueryRows)
+		}
+		for name, b := range r.Range {
+			if !ValidIdentifier(name, 63) || len(b.From) == 0 && len(b.To) == 0 || isNull(b.From) || isNull(b.To) {
+				return fmt.Errorf("%w: range of %q needs a non-null from or to", ErrInvalidRequest, name)
+			}
+		}
+		if r.OrderBy != "" && !ValidIdentifier(r.OrderBy, 63) {
+			return fmt.Errorf("%w: invalid order column %q", ErrInvalidRequest, r.OrderBy)
 		}
 		return nil
 	}
-	if len(r.PrimaryKey) != 0 || len(r.Where) != 0 || len(r.After) != 0 || r.Limit != 0 {
+	if len(r.PrimaryKey) != 0 || r.isQuery() || r.Limit != 0 {
 		return fmt.Errorf("%w: key columns and queries need a table", ErrInvalidRequest)
 	}
 	return validateKey(r.Key, c.Limits)
@@ -307,7 +315,7 @@ func validateObjectRead(r ReadRequest, l Limits) error {
 	_, ok := ParseContentID(r.Object)
 	ok = ok && (r.Store == "" || ValidIdentifier(r.Store, 32))
 	ok = ok && r.Collection == "" && len(r.Vector) == 0 && r.Graph == "" && r.Direction == "" && r.Depth == 0 && r.EdgeType == ""
-	if !ok || r.Table != "" || r.Key != "" || len(r.PrimaryKey) != 0 || len(r.Where) != 0 || len(r.After) != 0 || r.Limit != 0 ||
+	if !ok || r.Table != "" || r.Key != "" || len(r.PrimaryKey) != 0 || r.isQuery() || r.Limit != 0 ||
 		r.Length < 0 || r.Length > l.MaxValueBytes || r.Manifest && (r.Offset != 0 || r.Length != 0) {
 		return fmt.Errorf("%w: an object read needs a hex object id and a bounded range", ErrInvalidRequest)
 	}

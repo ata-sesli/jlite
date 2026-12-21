@@ -146,6 +146,9 @@ func TestOwnerOpening(t *testing.T) {
 	_, err := r.Write(ctx, testkit.Write())
 	testkit.Check(t, err)
 
+	// A real open runs inside reconciliation: hold its lock, so a
+	// background pass cannot open the namespace a second time meanwhile.
+	r.reconcile.Lock()
 	r.mu.Lock()
 	n := r.nodes[ns]
 	delete(r.nodes, ns)
@@ -159,6 +162,7 @@ func TestOwnerOpening(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
+		r.reconcile.Unlock()
 		t.Fatalf("write during the open returned %v", err)
 	case <-time.After(500 * time.Millisecond):
 	}
@@ -166,6 +170,7 @@ func TestOwnerOpening(t *testing.T) {
 	r.nodes[ns] = n
 	r.mu.Unlock()
 	r.opened.Fire()
+	r.reconcile.Unlock()
 	testkit.Check(t, <-done)
 }
 

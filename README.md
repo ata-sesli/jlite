@@ -475,6 +475,10 @@ default.
 A node that has just been promoted holds requests until it has opened the
 namespace as owner, up to the request's deadline, rather than refusing them.
 
+Transactions the lost owner had prepared don't block the takeover. Before it
+serves requests, the successor applies those with a recorded commit and aborts
+the rest.
+
 A retired owner never serves its old lineage again. `add-standby` brings it
 back as a standby: it moves its old copy to `DIR/retired/` and bootstraps
 from the current owner.
@@ -482,9 +486,8 @@ from the current owner.
 ## Transactions
 
 `Runtime.Transact` commits one bounded mutation batch per namespace, across 2–16
-namespaces, atomically. Transactions run under fixed ownership and need a
-three-replica control stream and decision stream (`ProvisionTransactions`,
-once per cluster).
+namespaces, atomically. Transactions need a three-replica control stream and
+decision stream (`ProvisionTransactions`, once per cluster).
 
 ```sh
 jlite ctl provision-transactions
@@ -515,8 +518,10 @@ members keep accepting writes. To keep a namespace writable during
 transactions, put the transactional data in its own store.
 
 If an owner is revoked before the decision, the transaction aborts. A recorded
-commit stays: the revoked participant keeps its hold offline until the
-namespace has an owner again.
+commit stays, and the namespace's next owner applies it before serving
+requests. It also completes transactions the lost owner coordinated. The lost
+owner's copy keeps its prepared transaction, so that node can't rejoin the
+namespace as a standby.
 
 ## Change subscriptions
 
@@ -737,9 +742,11 @@ restored.
   control stream orders records but doesn't authenticate their contents.
 - **One writer per namespace.** No multi-owner writes, and no cross-namespace
   reads at one snapshot.
-- **Transactions** run under fixed ownership, change one member (main or one
-  store) per namespace, and admit one outstanding transaction per member, up
-  to eight per namespace.
+- **Transactions** change one member (main or one store) per namespace, and
+  admit one outstanding transaction per member, up to eight per namespace. An
+  undecided transaction waits if its coordinator is lost and no successor
+  replaces it. A planned switchover that carries a prepared transaction can't
+  be followed by a failover until that transaction completes.
 - **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are
   rejected. Start from fresh directories.

@@ -228,16 +228,19 @@ func (r *Runtime) promoteLocked(ctx context.Context, name string, revision uint6
 	if pos.Received != cut || pos.Applied != cut {
 		return jlite.ErrStandbyBehind
 	}
-	count, err := standby.OpenPreparedRecords()
-	if err != nil {
-		return err
-	}
-	// The cut holds exactly the transferred prepared transactions.
-	if len(p.Prepared) == 0 && count != 0 {
-		return engine.ErrTxHeld
-	}
-	if int(count) != len(p.Prepared) {
-		return engine.ErrTxInvariant
+	if p.Revoked == 0 {
+		// A drained owner's cut holds exactly the prepared transactions it
+		// transferred. A revoked owner listed none; finishLocked finds them.
+		count, err := standby.OpenPreparedRecords()
+		if err != nil {
+			return err
+		}
+		if len(p.Prepared) == 0 && count != 0 {
+			return engine.ErrTxHeld
+		}
+		if int(count) != len(p.Prepared) {
+			return engine.ErrTxInvariant
+		}
 	}
 	for _, ref := range p.Prepared {
 		if _, _, err = r.transferDecision(ctx, p, ref, w.database); err != nil {
@@ -296,10 +299,13 @@ func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64
 		return source, err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	if len(p.Prepared) != 0 {
-		if err = r.resolvePromoted(ctx, db, p, &w); err != nil {
-			return source, err
-		}
+	if p.Revoked != 0 {
+		err = r.resolveRevoked(ctx, db, p, &w)
+	} else if len(p.Prepared) != 0 {
+		err = r.resolvePromoted(ctx, db, p, &w)
+	}
+	if err != nil {
+		return source, err
 	}
 	state, err := engine.ReadState(db)
 	if err != nil {
@@ -343,6 +349,14 @@ func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64
 	if err = promotionStep("enabled"); err != nil {
 		return source, err
 	}
+	if p.Revoked != 0 || p.Grant != nil {
+		// A lost owner, or one that itself took over from a lost owner, may
+		// leave transactions whose records still await this namespace. The
+		// worker reads the decision stream again to find them.
+		if err = engine.ExecuteSQL(r.controller.db, "DELETE FROM transaction_work WHERE name='cursor'"); err != nil {
+			return source, err
+		}
+	}
 	s, err := r.control(ctx, false)
 	if err != nil {
 		return source, err
@@ -361,8 +375,9 @@ func (r *Runtime) finishLocked(ctx context.Context, name string, revision uint64
 // revoked owner's confirmed cut. Anything the revoked owner commits after
 // that cut stays on its abandoned history: it was never confirmed, so it was
 // never acknowledged or published, and the successor starts a new history.
-// A prepared participant inside the cut blocks promotion. Nothing invokes
-// this automatically.
+// Transactions prepared inside the cut are resolved by their recorded
+// decision, or aborted without one, before the namespace serves requests.
+// Automatic failover calls this too.
 func (r *Runtime) Promote(ctx context.Context, name string, expected uint64) (jlite.Placement, error) {
 	if r.cluster == nil {
 		return jlite.Placement{}, jlite.ErrStaticPlacement
@@ -440,8 +455,7 @@ func (r *Runtime) Promote(ctx context.Context, name string, expected uint64) (jl
 
 // checkCut reads the closed standby copy before this node names itself. The
 // copy never holds more than the cut, which bounds everything the revoked
-// owner confirmed or published. Every copy of the cut holds the same prepared
-// participants, so one there blocks any successor.
+// owner confirmed or published.
 func (r *Runtime) checkCut(name string, p jlite.Placement) error {
 	cut, err := engine.DecodeToken(p.FenceToken)
 	if err != nil {
@@ -464,18 +478,11 @@ func (r *Runtime) checkCut(name string, p jlite.Placement) error {
 		return err
 	}
 	pos, err := standby.Positions()
-	var count uint32
-	if err == nil {
-		count, err = standby.OpenPreparedRecords()
-	}
 	if err = errors.Join(err, standby.Close()); err != nil {
 		return err
 	}
 	if pos.Received != cut || pos.Applied != cut {
 		return jlite.ErrStandbyBehind
-	}
-	if count != 0 {
-		return engine.ErrTxHeld
 	}
 	return nil
 }

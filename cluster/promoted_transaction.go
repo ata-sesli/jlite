@@ -70,25 +70,239 @@ func (r *Runtime) transferDecision(ctx context.Context, p jlite.Placement, ref j
 	if d.Decision == "" {
 		return d, 0, errTxPending
 	}
-	cut, err := engine.DecodeToken(p.FenceToken)
+	i, err := preparedPart(d, p, database)
 	if err != nil {
 		return d, 0, err
 	}
-	original := p
-	original.FenceToken, original.Successor, original.Prepared = "", "", nil
-	original.Revision = ref.Revision
-	original.OwnershipEpoch--
-	for i, part := range d.Parts {
-		if part.Placement.Namespace != p.Namespace {
-			continue
-		}
-		vote, e := engine.DecodeToken(part.PrepareToken)
-		if e != nil || part.Database != database || vote.HistoryID != cut.HistoryID || vote.K > cut.K || !reflect.DeepEqual(part.Placement, original) || len(original.Candidates) != 1 || original.Candidates[0].Node != p.Successor {
-			return d, 0, engine.ErrTxInvariant
-		}
-		return d, i, nil
+	part := d.Parts[i]
+	if part.PrepareToken == "" || part.Placement.Revision != ref.Revision || len(p.Candidates) != 1 || p.Candidates[0].Node != p.Successor {
+		return d, 0, engine.ErrTxInvariant
 	}
-	return d, 0, engine.ErrTxInvariant
+	return d, i, nil
+}
+
+// preparedPart finds the part of the decided transaction d that the owner
+// whose grant p ended prepared inside p's cut. The owner's vote may be
+// missing only from an abort: it died before recording it.
+func preparedPart(d txRecord, p jlite.Placement, database string) (int, error) {
+	cut, err := engine.DecodeToken(p.FenceToken)
+	if err != nil {
+		return 0, err
+	}
+	i := slices.IndexFunc(d.Parts, func(part txPart) bool { return part.Placement.Namespace == p.Namespace })
+	if i < 0 {
+		return 0, engine.ErrTxInvariant
+	}
+	part := d.Parts[i]
+	original := p
+	original.FenceToken, original.Successor, original.Prepared, original.Revoked = "", "", nil, 0
+	original.Revision = part.Placement.Revision
+	original.OwnershipEpoch--
+	if !reflect.DeepEqual(part.Placement, original) {
+		return 0, engine.ErrTxInvariant
+	}
+	if part.PrepareToken == "" && d.Decision == txAbort {
+		return i, nil
+	}
+	vote, err := engine.DecodeToken(part.PrepareToken)
+	if err != nil || part.Database != database || vote.HistoryID != cut.HistoryID || vote.K > cut.K {
+		return 0, engine.ErrTxInvariant
+	}
+	return i, nil
+}
+
+// resolveRevoked resolves every transaction a revoked owner left prepared
+// inside its cut. Nobody listed them before the owner was lost, and a standby
+// copy reports only how many there are, so the list comes from the promoted
+// set. An undecided transaction aborts: the revoked owner's placement can no
+// longer count toward a commit. The namespace serves nothing until this is
+// done; the transaction worker then records the resolutions.
+func (r *Runtime) resolveRevoked(ctx context.Context, db *zova.DB, p jlite.Placement, w *promotionWork) error {
+	list, err := db.PreparedTransactions()
+	if err != nil {
+		return engine.TxNativeError(err)
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	state, err := engine.ReadState(db)
+	if err != nil {
+		return err
+	}
+	if state.DatabaseID != w.database || state.Namespace != p.Namespace || state.Owner != p.Owner || state.NodeID != p.Owner {
+		return jlite.ErrIdentityMismatch
+	}
+	site, err := bindTxSite(ctx, r)
+	if err != nil {
+		return err
+	}
+	// Main's request sequence advances only if a prepared batch of main
+	// commits.
+	decided, sequence := make([]txRecord, len(list)), state.Sequence
+	for i, x := range list {
+		if !x.Installed {
+			return engine.ErrTxInvariant
+		}
+		d, err := site.abortUndecided(ctx, hex.EncodeToString(x.XID[:]))
+		if err != nil {
+			return err
+		}
+		if d.Decision == "" {
+			return errTxPending
+		}
+		j, err := preparedPart(d, p, w.database)
+		if err != nil {
+			return err
+		}
+		if d.Complete || d.Parts[j].Resolved {
+			return engine.ErrTxInvariant
+		}
+		if _, store := (jlite.WriteRequest{Mutations: d.Parts[j].Mutations}).Store(); !store && d.Decision == txCommit {
+			sequence++
+		}
+		decided[i] = d
+	}
+	// Record the resulting sequence before resolving, so an interrupted
+	// attempt recognizes a commit it already applied.
+	if w.sequence != state.Sequence && w.sequence != sequence {
+		return jlite.ErrIdentityMismatch
+	}
+	if err = engine.ExecuteSQL(r.controller.db, "UPDATE promotion_work SET sequence=? WHERE namespace=?", int64(sequence), p.Namespace); err != nil {
+		return err
+	}
+	w.sequence = sequence
+	for _, d := range decided {
+		decision, want := zova.PreparedAbort, zova.PreparedOutcomeAborted
+		if d.Decision == txCommit {
+			decision, want = zova.PreparedCommit, zova.PreparedOutcomeCommitted
+		}
+		resolved, err := db.ResolvePrepared(d.ID, decision)
+		if err != nil {
+			return engine.TxNativeError(err)
+		}
+		if resolved.Outcome != want {
+			return engine.ErrTxInvariant
+		}
+	}
+	return nil
+}
+
+// inherited returns this node's writer and placement if it owns part p's
+// namespace in a later lineage than the one p pinned, else a nil node.
+func (t *txSite) inherited(ctx context.Context, p txPart) (*Node, jlite.Placement, error) {
+	n, failure := t.r.node(p.Placement.Namespace)
+	if errors.Is(failure, jlite.ErrNotAssigned) || failure == nil && (n.writer == nil || n.epoch <= p.Placement.OwnershipEpoch) {
+		return nil, jlite.Placement{}, nil
+	}
+	current, err := t.r.Placement(ctx, p.Placement.Namespace)
+	if err != nil {
+		return nil, current, err
+	}
+	if current.Owner != t.r.cfg.NodeID || fenced(current) || current.Grant == nil || current.OwnershipEpoch <= p.Placement.OwnershipEpoch {
+		return nil, current, nil
+	}
+	if failure != nil {
+		return nil, current, failure
+	}
+	if n.link.revision != current.Revision {
+		return nil, current, jlite.ErrPlacementConflict
+	}
+	return n, current, nil
+}
+
+// recordInherited records the resolution of part i of d, which an earlier
+// owner of the namespace left unrecorded. That owner applied it before its
+// cut, this node's promotion did, or it never prepared and the transaction
+// aborted. A transaction coordinated by that owner, or by the one this node
+// replaced, is taken over, since nobody else would finish it. It reports
+// whether it wrote the record.
+func (t *txSite) recordInherited(ctx context.Context, d txRecord, i int, n *Node, current jlite.Placement) (bool, error) {
+	part := &d.Parts[i]
+	if d.Coordinator != t.r.cfg.NodeID && (d.Coordinator == part.Placement.Owner || d.Coordinator == current.Grant.Source) {
+		_, err := t.takeover(ctx, d.key(), d.revision)
+		return true, err
+	}
+	if d.Decision == "" {
+		// The coordinator aborts it: the pinned placement is superseded.
+		return false, nil
+	}
+	want := zova.PreparedOutcomeAborted
+	if d.Decision == txCommit {
+		want = zova.PreparedOutcomeCommitted
+	}
+	var outcome zova.PreparedOutcome
+	err := n.writer.Locked(func(db *zova.DB) (err error) {
+		outcome, err = db.PreparedOutcome(d.ID)
+		return err
+	})
+	if err != nil {
+		return false, engine.TxNativeError(err)
+	}
+	unprepared := outcome == zova.PreparedOutcomeUnknown && part.PrepareToken == ""
+	if outcome != want && !unprepared {
+		return false, engine.ErrTxInvariant
+	}
+	token, err := n.inheritedCut(current)
+	if err != nil {
+		return false, err
+	}
+	grant := *current.Grant
+	part.Database, part.Resolved, part.ResolutionToken, part.ResolutionGrant = grant.Database, true, token, &grant
+	_, err = t.append(ctx, d)
+	return true, err
+}
+
+// inheritedCut returns a cut of this owner's history that every replica
+// received, or errTxPending. Every cut covers what promotion resolved before
+// the history began, so the first one sampled is kept: later writes cannot
+// move it out of the replicas' reach. The caller holds reconcile.
+func (n *Node) inheritedCut(p jlite.Placement) (string, error) {
+	if n.inherited == "" {
+		token, err := n.ownerCut()
+		if err != nil {
+			return "", err
+		}
+		n.inherited = token
+	}
+	pos, err := engine.DecodeToken(n.inherited)
+	if err != nil {
+		return "", err
+	}
+	status, err := n.Status()
+	if err != nil {
+		return "", err
+	}
+	if status.DatabaseID != p.Grant.Database || pos.HistoryID != p.Grant.History {
+		return "", engine.ErrTxInvariant
+	}
+	if p.Policy.Write != "local" {
+		ok, err := confirmedAt(status, p.Policy, pos)
+		if errors.Is(err, jlite.ErrPublicationGap) {
+			// The bootstrap carried this cut. Wait for one published on
+			// its own.
+			n.inherited = ""
+			return "", errTxPending
+		}
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", errTxPending
+		}
+	}
+	if !receivedByReplicas(status, p, pos.K) {
+		return "", errTxPending
+	}
+	return n.inherited, nil
+}
+
+func receivedByReplicas(s jlite.NodeStatus, p jlite.Placement, k uint64) bool {
+	for _, node := range p.Replicas {
+		if !slices.ContainsFunc(s.Standbys, func(a jlite.StandbyProgress) bool { return a.NodeID == node && a.Received >= k }) {
+			return false
+		}
+	}
+	return true
 }
 
 // Zova cannot enable a new history while a prepared member is held.
@@ -299,10 +513,5 @@ func (n *Node) promotedCut(p jlite.Placement) (string, bool, error) {
 	} else if err != nil {
 		return "", false, err
 	}
-	for _, node := range p.Replicas {
-		if !slices.ContainsFunc(status.Standbys, func(a jlite.StandbyProgress) bool { return a.NodeID == node && a.Received >= pos.K }) {
-			return token, false, nil
-		}
-	}
-	return token, true, nil
+	return token, receivedByReplicas(status, p, pos.K), nil
 }

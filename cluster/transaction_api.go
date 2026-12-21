@@ -251,25 +251,13 @@ func (r *Runtime) AwaitTransaction(ctx context.Context, id string) (jlite.Transa
 	}
 }
 
-// abandon records an abort for an undecided transaction. The conditional
-// append loses to any decision already recorded, so a commit stands.
+// abandon aborts an undecided transaction for a caller that stopped waiting.
 func (t *txSite) abandon(key string) (jlite.TransactionResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), t.r.options.Broker.RequestTimeout)
 	defer cancel()
 	t.r.reconcile.Lock()
 	defer t.r.reconcile.Unlock()
-	d, err := t.read(ctx, key)
-	if err == nil && d.Decision == "" && !d.Complete {
-		if d.Coordinator != t.r.cfg.NodeID || d.Session != t.session {
-			d, err = t.takeover(ctx, key, d.revision)
-		}
-		if err == nil {
-			d, err = t.decide(ctx, d, txAbort)
-		}
-		if err != nil {
-			d, err = t.read(ctx, key)
-		}
-	}
+	d, err := t.abortUndecided(ctx, key)
 	switch {
 	case err != nil:
 		return jlite.TransactionResult{ID: key}, errors.Join(jlite.ErrTransactionUndecided, err)
@@ -279,6 +267,26 @@ func (t *txSite) abandon(key string) (jlite.TransactionResult, error) {
 		return txResult(d), jlite.ErrTransactionAborted
 	}
 	return txResult(d), jlite.ErrTransactionUndecided
+}
+
+// abortUndecided records an abort for an undecided transaction and returns
+// its latest record. The conditional append loses to any decision already
+// recorded, so a commit stands. The caller holds reconcile.
+func (t *txSite) abortUndecided(ctx context.Context, key string) (txRecord, error) {
+	d, err := t.read(ctx, key)
+	if err != nil || d.Decision != "" || d.Complete {
+		return d, err
+	}
+	if d.Coordinator != t.r.cfg.NodeID || d.Session != t.session {
+		d, err = t.takeover(ctx, key, d.revision)
+	}
+	if err == nil {
+		d, err = t.decide(ctx, d, txAbort)
+	}
+	if err != nil {
+		return t.read(ctx, key)
+	}
+	return d, nil
 }
 
 // adoptLocked takes over a transaction this node coordinated in an earlier

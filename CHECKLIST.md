@@ -125,6 +125,14 @@ namespace):
   on the broker; a busy owner is not replaced. `TestFailoverStalledOwner`,
   `scripts/qualify-cluster.sh stall`. A candidate whose remaining standbys
   could not meet the policy does not revoke. `TestFailoverKeepsPolicy`.
+- [x] Promote a namespace whose lost owner had prepared transactions: the
+  successor lists them on its promoted copy, gets a durable decision for each
+  (abort without one) and resolves them before serving. It then records the
+  resolutions and completes transactions the lost owner coordinated, also
+  after a second failover. `TestFailoverPreparedTransaction`,
+  `TestFailoverPreparedStore`, `TestFailoverPreparedTwice`.
+- [ ] Let a lost owner that still holds a prepared transaction rejoin as a
+  standby.
 - [ ] Multi-host qualification of switchover and promotion, and validation
   against stable Zova 2.0.
 

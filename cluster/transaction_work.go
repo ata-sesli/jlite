@@ -154,6 +154,11 @@ func (c *controller) requireFree(name string) error {
 func openTxSite(ctx context.Context, r *Runtime) (*txSite, error) {
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
+	return bindTxSite(ctx, r)
+}
+
+// bindTxSite is openTxSite for a caller that holds reconcile.
+func bindTxSite(ctx context.Context, r *Runtime) (*txSite, error) {
 	if r.closed {
 		return nil, jlite.ErrNodeClosed
 	}

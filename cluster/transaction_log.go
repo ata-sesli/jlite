@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -173,7 +174,12 @@ func (t *txSite) validate(d txRecord) error {
 		}
 		history := p.History
 		if g := p.ResolutionGrant; g != nil {
-			if !p.Resolved || p.PrepareToken == "" || g.Database != p.Database || g.History == p.History || g.Revision <= a.Revision || g.Epoch != a.OwnershipEpoch+1 || len(a.Candidates) != 1 || a.Candidates[0].Node != g.Node || a.Candidates[0].Identity != g.Identity {
+			if !p.Resolved || g.Database != p.Database || g.History == p.History || g.Revision <= a.Revision || g.Epoch <= a.OwnershipEpoch {
+				return engine.ErrTxInvariant
+			}
+			// A vote counts only once every pinned candidate received it, so
+			// the first successor after it is one of them.
+			if p.PrepareToken != "" && g.Epoch == a.OwnershipEpoch+1 && !slices.ContainsFunc(a.Candidates, func(m jlite.PromotionCandidate) bool { return m.Node == g.Node && m.Identity == g.Identity }) {
 				return engine.ErrTxInvariant
 			}
 			history = g.History
@@ -303,8 +309,8 @@ func checkNewRecord(d txRecord, mine bool) error {
 
 // checkPartChange admits the change of one participant from a to b in d: its
 // vote before the decision, or its resolution after it. Only the part's owner
-// may record it, or the holder of its resolution grant, and nothing else of
-// the part may change.
+// may record it, or a later owner of its namespace under the active grant,
+// and nothing else of the part may change.
 func (t *txSite) checkPartChange(ctx context.Context, d txRecord, a, b txPart) error {
 	owner, identity := a.Placement.Owner, a.Placement.OwnerIdentity
 	if g := b.ResolutionGrant; g != nil {
@@ -312,7 +318,11 @@ func (t *txSite) checkPartChange(ctx context.Context, d txRecord, a, b txPart) e
 		if err != nil {
 			return err
 		}
-		if ref := transferOf(active, d.key()); ref == nil || ref.Stream != t.created || active.Grant == nil || *active.Grant != *g {
+		if active.Grant == nil || *active.Grant != *g {
+			// Another node took over since the caller read its placement.
+			return errTxConflict
+		}
+		if ref := transferOf(active, d.key()); ref != nil && ref.Stream != t.created {
 			return engine.ErrTxInvariant
 		}
 		owner, identity = g.Node, g.Identity

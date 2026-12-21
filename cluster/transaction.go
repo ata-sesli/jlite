@@ -129,6 +129,20 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 	}
 	for i := range d.Parts {
 		p := &d.Parts[i]
+		if !d.Complete && !p.Resolved {
+			n, current, err := t.inherited(ctx, *p)
+			if err != nil {
+				return err
+			}
+			if n != nil {
+				if transferOf(current, key) == nil {
+					if wrote, err := t.recordInherited(ctx, d, i, n, current); wrote || err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		}
 		if p.Placement.Owner != r.cfg.NodeID {
 			continue
 		}
@@ -205,12 +219,10 @@ func (t *txSite) participateLocked(ctx context.Context, d txRecord, p *txPart, k
 	if err != nil {
 		return true, err
 	}
-	if current.FenceToken != "" && transferOf(current, key) != nil {
-		// The retired copy remains quarantined, including after C5.
-		return false, nil
-	}
-	if current.Revoked != 0 && holding {
-		// A revoked holder keeps its hold and native prepare offline.
+	if holding && current.OwnershipEpoch > p.Placement.OwnershipEpoch {
+		// This node's grant ended while it held the transaction. Its copy
+		// stays offline with the hold and native prepare, including after
+		// C5; a successor resolves the transaction on its own copy.
 		return false, nil
 	}
 	if !reflect.DeepEqual(current, p.Placement) {

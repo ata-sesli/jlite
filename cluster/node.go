@@ -44,6 +44,9 @@ type Node struct {
 	// at the writer's trackedRevision.
 	tracked         bool
 	trackedRevision uint64
+	// inherited is the cut that covers what this owner's promotion resolved,
+	// guarded by Runtime.reconcile.
+	inherited string
 	// A standby's schema, parsed from schemaRaw, its replica's state.
 	schemaMu  sync.Mutex
 	schema    engine.NamespaceSchema

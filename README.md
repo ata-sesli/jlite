@@ -20,7 +20,7 @@ separate. There is no automatic migration.
 ## Build and test
 
 The Linux build pins Go **1.27.1** and Zig **0.17.0**. The Go v2 bindings
-and C ABI come from the same [Zova commit](https://github.com/ata-sesli/zova/commit/3b3074525f5fe382ad4f1e6d7671f8777cb001f9)
+and C ABI come from the same [Zova commit](https://github.com/ata-sesli/zova/commit/88b643f0dc537f7a4a9ce569315770db56b96f90)
 (**2.0.0-alpha.1**, format 16). The NATS Go client is **1.54.0** and the
 test server is **2.15.0**.
 
@@ -808,8 +808,9 @@ retry changes nothing; at most 30 stores fit. The call returns like a schema
 change. On a replicated namespace the stores join the history at the owner's
 next cut, and standbys add them as they apply it, without a new bootstrap. A
 bind waits for a bootstrap export the owner is writing. The configuration
-keeps the stores the namespace was created with. Zova cannot unbind a store
-while replication is enabled, so stores are never removed.
+keeps the stores the namespace was created with. Stores are never removed:
+JLite has no call for it yet, although Zova can unbind a store while
+replication is enabled since 88b643f.
 
 ## Phase 7 transaction qualification
 

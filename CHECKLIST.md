@@ -174,7 +174,7 @@ item when its code and tests are on `main`.
   80de7fc): `Runtime.AddStores` and `ctl add-stores`; standbys add them
   with the history, and reopen and restore take the namespace's own
   stores. `TestAddStores`, `TestAddStoresReplicated`. Removing stores is not
-  supported: Zova refuses to unbind under replication.
+  supported yet; Zova unbinds under replication since 88b643f.
 
 ## Phase 12 — Observability and qualification
 

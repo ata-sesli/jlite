@@ -85,6 +85,10 @@ item when its code and tests are on `main`.
   revokes an owner absent from the broker and promotes itself. Experimental,
   off by default. `TestAutomaticFailover` covers a present owner, one
   candidate, and two competing candidates.
+- [x] Failover of an owner whose writer is stuck in one commit while it stays
+  on the broker; a busy owner is not replaced. `TestFailoverStalledOwner`,
+  `scripts/qualify-cluster.sh stall`. A candidate whose remaining standbys
+  could not meet the policy does not revoke. `TestFailoverKeepsPolicy`.
 - [ ] Multi-host qualification of switchover and promotion, and validation
   against stable Zova 2.0.
 
@@ -127,6 +131,9 @@ item when its code and tests are on `main`.
 - [x] Relational: controlled table queries (equality filters, key order,
   paging, bounded pages) and cross-namespace row mutations through
   `Transact`. `TestTableQuery`, `TestTransactionAPI`.
+- [x] Table queries with column ranges and one order column, ascending or
+  descending, paged by a cursor of the order column and primary key.
+  `TestTableRangeAndOrder`.
 - [x] CLI commands for store writes, store reads, queries and federated
   search: `ctl write`, `ctl read`, `ctl search`, plus `ctl schema` and
   `ctl change-schema`. `TestControlRowsStoresSearchAndSchema`.
@@ -192,7 +199,10 @@ item when its code and tests are on `main`.
   `TestFailureOutOfOrderEnvelope`.
 - [x] Failure test: broker data loss. `TestFailureBrokerDataLoss`,
   `TestFailureManagedBrokerDataLoss`.
-- [ ] Failure test: network partition across real hosts.
+- [x] Failure test: network partition between nodes. Single host, separate
+  containers and networks: `scripts/qualify-cluster.sh partition`. Also
+  `crash`, `netem` (delay, jitter, loss) and `stall` (hung disk); all four
+  passed on Fedora on 2026-12-21.
 - [x] Failure test: expired change-tracking consumer.
   `TestFailureExpiredTrackingConsumerAcrossRestart`.
 - [x] Rerun all 15 benchmark rows on native replication.

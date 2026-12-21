@@ -219,15 +219,22 @@ for blobs, or `null`.
 A rejected request commits none of its mutations and doesn't stop the rest of
 its batch.
 
-`ReadRequest{Table, PrimaryKey}` reads one row. `ReadRequest{Table, Where,
-After, Limit}` returns a page of rows in primary-key order:
+`ReadRequest{Table, PrimaryKey}` reads one row. `ReadRequest{Table, Limit}`
+with any of the fields below returns a page of rows:
 
-- `Where` matches rows equal in every listed column.
+- `Where` matches rows equal in every listed column; `null` matches NULL.
+- `Range` bounds columns: `{"score": {"from": 10, "to": 20}}` keeps
+  `10 <= score < 20`. Either bound may be left out. NULL is in no range.
+- `OrderBy` sorts by one column, then the primary key; without it, rows come
+  in primary-key order. `Descending` reverses both. NULL sorts first
+  ascending and last descending.
 - `Limit` is at most 1,000.
-- `More` reports a next page; pass the last row's key as `After` to get it.
+- `More` reports a next page. Pass the last row's primary key as `After`,
+  plus its `OrderBy` column when that is not a key column.
 
-A query reads one snapshot, on the owner or a standby. It is not SQL: there is
-no ordering, projection, join or range filter.
+A query reads one snapshot, on the owner or a standby. A range or order on a
+column without an index scans the table. It is not SQL: there is no
+projection, join or aggregate.
 
 ### Objects
 
@@ -372,6 +379,20 @@ sh scripts/cluster.sh kill a                # also stop, start; isolate, cut, he
 sh scripts/cluster.sh down                  # keep volumes; reset also removes them
 ```
 
+`scripts/qualify-cluster.sh` runs failure scenarios on a fresh cluster each
+and checks what clients and the successor see. It needs `jq`.
+
+| Scenario | Fault | Expected |
+|---|---|---|
+| `crash` | Kill owner `a` | A standby takes over with every acknowledged write; `a` rejoins as a standby |
+| `partition` | Cut `a`'s broker off the other two | `a` acknowledges nothing; a standby takes over; `a`'s unconfirmed write appears nowhere after healing |
+| `netem` | Delay, jitter and loss on every broker link (`NETEM`) | Writes succeed and the owner stays |
+| `stall` | Throttle `a`'s disk writes until its commits hang | A standby takes over while `a` stays on the broker |
+
+```sh
+sh scripts/qualify-cluster.sh               # all four; or name some: crash stall
+```
+
 ## Ownership
 
 Ownership changes need a managed cluster: add `cluster_id` to the
@@ -442,11 +463,14 @@ unreachable owner. The standby must have applied exactly the revoked
 
 `serve --failover-after 10s` (Go: `NodeOptions.FailoverAfter`) does this
 automatically. A nominated candidate pings the owner over the broker. If no
-node has served the owner's subject for that long, a candidate holding the
-last confirmed commit revokes and promotes. Conditional updates admit one
-successor when several candidates act at once. A ping timeout, or the
-candidate losing its own broker connection, never counts as an absent owner.
-Automatic failover is off by default.
+node has served the owner's subject for that long, or the owner reports that
+the namespace's writer has been stuck in one commit for that long (a hung
+disk, for example), a candidate holding the last confirmed commit revokes and
+promotes. Conditional updates admit one successor when several candidates act
+at once. A ping timeout, or the candidate losing its own broker connection,
+never counts as an absent owner. Waiting for the writer lock, during an
+export for example, never counts as a stall. Automatic failover is off by
+default.
 
 A retired owner never serves its old lineage again. `add-standby` brings it
 back as a standby: it moves its old copy to `DIR/retired/` and bootstraps
@@ -682,21 +706,24 @@ restored.
 ## Current boundaries
 
 - **Not production-ready.** Replication, ownership changes, transactions and
-  change feeds are experimental. They were tested on one Fedora host. That
-  testing establishes neither multi-host durability, power-loss survival nor
-  stable Zova 2.0 guarantees.
+  change feeds are experimental. They were tested on one Fedora host, with
+  separate containers, networks and disk limits per node. That testing
+  establishes neither multi-host durability, power-loss survival nor stable
+  Zova 2.0 guarantees.
 - **No storage fencing.** Revocation stops a stale owner's writes from
   becoming authoritative. It can't stop the owner from committing to its own
   file or serving reads from it.
-- **Failure detection is coarse.** Automatic failover detects an owner only by
-  its absence from the broker.
+- **Failure detection is limited.** Automatic failover replaces an owner that
+  is absent from the broker or whose commit has hung. A whole process that
+  hangs while its broker connection stays open is noticed only once the
+  broker drops the connection.
 - **Trust model.** Nodes, operators and broker principals are trusted. The
   control stream orders records but doesn't authenticate their contents.
 - **One writer per namespace.** No multi-owner writes, and no cross-namespace
   reads at one snapshot.
 - **Transactions** run under fixed ownership, cover the main database only,
   and admit one outstanding transaction per namespace.
-- **Queries** are equality filters on tables, not SQL.
+- **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are
   rejected. Start from fresh directories.
 

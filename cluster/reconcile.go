@@ -272,7 +272,7 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 		r.setHosted(name, host)
 		if host {
 			r.mu.Lock()
-			r.failed[name] = jlite.ErrOwnerFenced
+			r.failed[name] = errTerminal
 			r.mu.Unlock()
 			r.opened.Fire()
 		}
@@ -313,6 +313,10 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 	return engine.ExecuteSQL(c.db, "UPDATE placements SET state='active' WHERE namespace=?", name)
 }
 
+// errTerminal keeps a namespace offline while its applied placement is
+// terminal. Unlike a failed open, a later placement ends it.
+var errTerminal = fmt.Errorf("%w", jlite.ErrOwnerFenced)
+
 // An offline standby cannot rely on its old local assignment after removal.
 // A node that placement names owner but that is still opening the namespace,
 // as right after a promotion, waits for it rather than refusing the request.
@@ -320,12 +324,17 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 // forwarding does not read the placement again.
 func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) {
 	n, err := r.node(name)
-	if r.cluster == nil || err != nil && !errors.Is(err, jlite.ErrNotAssigned) {
+	terminal := errors.Is(err, errTerminal)
+	if r.cluster == nil || err != nil && !terminal && !errors.Is(err, jlite.ErrNotAssigned) {
 		return n, err
 	}
 	read, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
 	defer cancel()
+	refused := err
 	p, err := r.Placement(read, name)
+	if terminal && (err != nil || fenced(p) || p.Owner != r.cfg.NodeID) {
+		return nil, refused
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +380,7 @@ func (r *Runtime) awaitNode(ctx context.Context, name string) (*Node, error) {
 	for {
 		opened := r.opened.Wait()
 		n, err := r.node(name)
-		if !errors.Is(err, jlite.ErrNotAssigned) {
+		if !errors.Is(err, jlite.ErrNotAssigned) && !errors.Is(err, errTerminal) {
 			return n, err
 		}
 		select {

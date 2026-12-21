@@ -134,7 +134,8 @@ func TestManagedReconcile(t *testing.T) {
 
 // A node that placement names owner but that is still opening the namespace,
 // as right after a promotion, holds requests until the node is installed
-// instead of refusing them as not assigned.
+// instead of refusing them, also when the last placement it applied was its
+// predecessor's terminal record.
 func TestOwnerOpening(t *testing.T) {
 	o, _ := recoveryCluster(t)
 	cfg := managedConfig("owner")
@@ -142,21 +143,31 @@ func TestOwnerOpening(t *testing.T) {
 	r := managedOpen(t, t.TempDir(), cfg, o)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	ns := testkit.Write().Namespace
 	_, err := r.Write(ctx, testkit.Write())
 	testkit.Check(t, err)
 
+	for id, offline := range map[string]error{"opening": nil, "promoted": errTerminal} {
+		ownerOpening(t, ctx, r, id, offline)
+	}
+}
+
+func ownerOpening(t *testing.T, ctx context.Context, r *Runtime, id string, offline error) {
+	t.Helper()
+	ns := testkit.Write().Namespace
 	// A real open runs inside reconciliation: hold its lock, so a
 	// background pass cannot open the namespace a second time meanwhile.
 	r.reconcile.Lock()
 	r.mu.Lock()
 	n := r.nodes[ns]
 	delete(r.nodes, ns)
+	if offline != nil {
+		r.failed[ns] = offline
+	}
 	r.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
 		req := testkit.Write()
-		req.RequestID, req.Mutations[0].Key = "opening", "opening"
+		req.RequestID, req.Mutations[0].Key = id, id
 		_, err := r.Write(ctx, req)
 		done <- err
 	}()
@@ -168,6 +179,7 @@ func TestOwnerOpening(t *testing.T) {
 	}
 	r.mu.Lock()
 	r.nodes[ns] = n
+	delete(r.failed, ns)
 	r.mu.Unlock()
 	r.opened.Fire()
 	r.reconcile.Unlock()

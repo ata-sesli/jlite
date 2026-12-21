@@ -58,7 +58,8 @@ configure() {
 {
   "cluster_id": "lab",
   "nodes": ["a", "b", "c"],
-  "namespaces": [{"namespace": "project:alpha", "owner": "a", "replicas": ["b", "c"]}]
+  "namespaces": [{"namespace": "project:alpha", "owner": "a", "replicas": ["b", "c"],
+    "policy": {"write": "applied", "required_standbys": 1, "timeout_ms": 15000}}]
 }
 EOF
   for n in $nodes; do

@@ -20,8 +20,31 @@ var storeRoles = map[string]zova.StoreRole{"object": zova.StoreRoleObject, "vect
 // assignment holds version 0; the namespace's state holds the current version.
 type NamespaceSchema struct {
 	jlite.Schema
+	// Created lists, from version 1 on, the stores the namespace was
+	// created with: the ones its configuration declares.
+	Created []jlite.StoreSpec `json:"created_stores,omitempty"`
 	// raw is the stored form the schema was read from or written as.
 	raw string
+}
+
+// createdStores returns the stores the namespace was created with.
+func (s NamespaceSchema) createdStores() []jlite.StoreSpec {
+	if s.Version == 0 {
+		return s.Stores
+	}
+	return s.Created
+}
+
+// next returns the schema one version after s with stores and tables, in
+// its stored form.
+func (s NamespaceSchema) next(stores []jlite.StoreSpec, tables []jlite.TableSpec) NamespaceSchema {
+	n := NamespaceSchema{Schema: jlite.Schema{Stores: stores, Tables: tables, Version: s.Version + 1}, Created: slices.Clone(s.createdStores())}
+	data, err := json.Marshal(n)
+	if err != nil {
+		panic(err) // plain strings and slices always encode
+	}
+	n.raw = string(data)
+	return n
 }
 
 // CanonicalSchema is persisted in the namespace and compared on reopen.

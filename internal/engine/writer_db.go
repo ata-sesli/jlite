@@ -206,8 +206,8 @@ func checkState(db *zova.DB, namespace string, cfg jlite.Config, configured Name
 	if err != nil {
 		return live, err
 	}
-	extends := len(configured.Stores) <= len(live.Stores) && slices.Equal(live.Stores[:len(configured.Stores)], configured.Stores)
-	if e := live.Validate(); e != nil || !extends || live.Version == 0 && CanonicalSchema(live.Schema) != CanonicalSchema(configured.Schema) {
+	created := slices.Equal(live.createdStores(), configured.Stores)
+	if e := live.Validate(); e != nil || !created || live.Version == 0 && CanonicalSchema(live.Schema) != CanonicalSchema(configured.Schema) {
 		return live, errors.Join(jlite.ErrIdentityMismatch, e)
 	}
 	return live, nil

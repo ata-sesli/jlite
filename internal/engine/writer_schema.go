@@ -28,20 +28,21 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 	}
 	current := w.schema
 	result.Version = current.Version
-	target := NamespaceSchema{Schema: jlite.Schema{Stores: slices.Clone(current.Stores), Tables: current.Tables, Version: current.Version + 1}}
+	all := slices.Clone(current.Stores)
 	var added []jlite.StoreSpec
 	for _, st := range stores {
 		if st.Name == "" {
 			st = jlite.StoreOf(st.Role, "")
 		}
-		if !slices.Contains(target.Stores, st) {
-			target.Stores = append(target.Stores, st)
+		if !slices.Contains(all, st) {
+			all = append(all, st)
 			added = append(added, st)
 		}
 	}
 	if len(added) == 0 {
 		return result, false, nil
 	}
+	target := current.next(all, current.Tables)
 	if err = target.Validate(); err != nil {
 		return result, false, fmt.Errorf("%w: %w", jlite.ErrInvalidRequest, err)
 	}
@@ -67,7 +68,6 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 			return result, false, fmt.Errorf("bind %s store %q: %w", st.Role, st.Name, err)
 		}
 	}
-	target.raw = CanonicalSchema(target.Schema)
 	scope := zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedMain}}
 	for _, st := range added {
 		scope.Writes = append(scope.Writes, zova.PreparedStore(storeRoles[st.Role], st.Name))
@@ -81,6 +81,68 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 			}
 			return err
 		}, target)
+	})
+	if err != nil {
+		return result, false, err
+	}
+	return w.installSchema(target)
+}
+
+// RemoveStores unbinds the stores of stores the schema has, then commits the
+// next schema version without them. Each store's writer finishes its
+// accepted writes and closes first. Zova leaves the owner's file beside
+// main, and AddStores replaces it should the store be added again. An
+// unbind that the commit did not follow leaves the store in the schema but
+// unbound, taking no writes; the next try commits.
+func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResult, changed bool, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err = w.available(); err != nil {
+		return result, false, err
+	}
+	current := w.schema
+	result.Version = current.Version
+	var kept, removed []jlite.StoreSpec
+	for _, st := range current.Stores {
+		if slices.ContainsFunc(stores, func(s jlite.StoreSpec) bool { return jlite.StoreOf(s.Role, s.Name) == st }) {
+			removed = append(removed, st)
+		} else {
+			kept = append(kept, st)
+		}
+	}
+	if len(removed) == 0 {
+		return result, false, nil
+	}
+	if w.draining {
+		return result, false, jlite.ErrDraining
+	}
+	if w.txHeld {
+		return result, false, ErrTxHeld
+	}
+	bound, err := w.db.ListStores()
+	if err != nil {
+		return result, false, err
+	}
+	for _, st := range removed {
+		w.storeMu.Lock()
+		c := w.stores[st]
+		delete(w.stores, st)
+		w.storeMu.Unlock()
+		if c != nil {
+			if err = c.Close(); err != nil {
+				return result, false, err
+			}
+		}
+		if !slices.ContainsFunc(bound, func(e zova.StoreEntry) bool { return e.Role == storeRoles[st.Role] && e.Name == st.Name }) {
+			continue
+		}
+		if err = w.db.UnbindNamedStore(storeRoles[st.Role], st.Name); err != nil {
+			return result, false, fmt.Errorf("unbind %s store %q: %w", st.Role, st.Name, err)
+		}
+	}
+	target := current.next(kept, current.Tables)
+	err = w.retryConflicts(func() (bool, error) {
+		return w.commitMain(zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedMain}}, func() error { return nil }, target)
 	})
 	if err != nil {
 		return result, false, err
@@ -116,8 +178,7 @@ func (w *Writer) ChangeSchema(tables []jlite.TableSpec) (result jlite.SchemaResu
 	if err != nil {
 		return result, false, err
 	}
-	target := NamespaceSchema{Schema: jlite.Schema{Stores: current.Stores, Tables: stored, Version: current.Version + 1}}
-	target.raw = CanonicalSchema(target.Schema)
+	target := current.next(current.Stores, stored)
 	if err = plan.checkBuilds(w.db); err != nil {
 		return result, false, err
 	}

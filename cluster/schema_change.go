@@ -39,8 +39,8 @@ func (r *Runtime) ChangeSchema(ctx context.Context, namespace string, tables []j
 // AddStores binds stores to a namespace this runtime owns. stores lists
 // stores to add; those the namespace already has are left as they are, so
 // a retry after a lost reply changes nothing. Each new store gets a file
-// beside main, and the namespace's schema moves to the next version.
-// Stores are never removed.
+// beside main, and the namespace's schema moves to the next version. A
+// store removed earlier comes back empty.
 //
 // A replicated namespace's standbys add the stores when they apply the
 // change; they need no new bootstrap. Like ChangeSchema, the call returns
@@ -54,6 +54,31 @@ func (r *Runtime) AddStores(ctx context.Context, namespace string, stores []jlit
 			defer n.link.exports.Unlock()
 		}
 		return w.AddStores(stores)
+	})
+}
+
+// RemoveStores unbinds stores from a namespace this runtime owns and moves
+// its schema to the next version without them. Stores the namespace lacks
+// are skipped, so a retry after a lost reply changes nothing. A removed
+// store's data is gone: writes and reads naming it fail with
+// ErrInvalidRequest, and the store's request ledger goes with it. Its
+// accepted writes finish first. The owner's file stays beside main until
+// the store is added again.
+//
+// A replicated namespace's history ends the store's stream at the owner's
+// next cut; standbys delete their copies as they apply it. Adding the same
+// store back fails until that cut. Like AddStores, the call returns after
+// confirmation and the namespace's acknowledgement policy, and waits out a
+// pending distributed transaction on the namespace. A call that fails after
+// unbinding leaves the store taking no writes; retry it.
+func (r *Runtime) RemoveStores(ctx context.Context, namespace string, stores []jlite.StoreSpec) (jlite.SchemaResult, error) {
+	return r.changeMain(ctx, namespace, func(n *Node, w *engine.Writer) (jlite.SchemaResult, bool, error) {
+		// Zova refuses an unbind while a bootstrap export copies the set.
+		if n.link != nil {
+			n.link.exports.Lock()
+			defer n.link.exports.Unlock()
+		}
+		return w.RemoveStores(stores)
 	})
 }
 

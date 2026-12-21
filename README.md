@@ -184,12 +184,12 @@ After correcting a failed open, retry it with
 
 A namespace can declare bound stores and relational tables. The declared
 stores and tables are the namespace's first schema (version 0);
-`Runtime.AddStores` adds stores and `Runtime.ChangeSchema` changes tables
-later (see Online maintenance). At version 0, reopening with different tables
+`Runtime.AddStores` and `Runtime.RemoveStores` add and remove stores and
+`Runtime.ChangeSchema` changes tables later (see Online maintenance). At version 0, reopening with different tables
 fails with `ErrIdentityMismatch`; after a change, the namespace's own schema
 applies whatever tables the declaration lists. The declared stores must be the
-stores the namespace was created with, or opening fails. Stores are never
-removed.
+stores the namespace was created with, also after some of them were
+removed, or opening fails.
 
 ```json
 {"namespace": "project:alpha", "owner": "a",
@@ -296,8 +296,8 @@ node it came `From`. `EdgeType` restricts either to one edge type.
 `ctl search LIMIT FILE` a federated vector search: a JSON array of
 `ReadRequest`s, one per namespace. `ctl schema` prints the namespace's current
 schema, `ctl change-schema FILE` applies a table list and `ctl add-stores
-FILE` adds stores from a JSON array of `{"role", "name"}` (see Online
-maintenance). `-` reads the file from stdin. A write or read without a
+FILE` and `ctl remove-stores FILE` add and remove stores named by a JSON array
+of `{"role", "name"}` (see Online maintenance). `-` reads the file from stdin. A write or read without a
 namespace uses `--namespace`, or the node's only namespace. Write requests and
 table lists use the snake_case fields shown above; read requests use the Go
 field names, as `ReadResult` prints them. Values and blob cells are base64.
@@ -808,9 +808,19 @@ retry changes nothing; at most 30 stores fit. The call returns like a schema
 change. On a replicated namespace the stores join the history at the owner's
 next cut, and standbys add them as they apply it, without a new bootstrap. A
 bind waits for a bootstrap export the owner is writing. The configuration
-keeps the stores the namespace was created with. Stores are never removed:
-JLite has no call for it yet, although Zova can unbind a store while
-replication is enabled since 88b643f.
+keeps the stores the namespace was created with.
+
+`Runtime.RemoveStores(ctx, namespace, stores)` (CLI `remove-stores FILE`)
+removes stores and their data, also while the namespace replicates (Zova
+88b643f). The store's writer finishes its accepted writes, the owner unbinds
+the store, then commits the next schema version without it; stores the
+namespace lacks are skipped. Writes and reads naming a removed store fail
+with `ErrInvalidRequest`, and its request ledger goes with it. The owner's
+file stays beside main until the store is added again, which starts it
+empty. On a replicated namespace the owner's next cut ends the store's
+stream, standbys delete their copies as they apply it, and adding the same
+store back fails until that cut. A call that fails after the unbind leaves
+the store taking no writes until it is retried.
 
 ## Phase 7 transaction qualification
 

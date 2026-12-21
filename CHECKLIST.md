@@ -173,8 +173,12 @@ item when its code and tests are on `main`.
 - [x] Add stores to a namespace, also while it replicates (Zova
   80de7fc): `Runtime.AddStores` and `ctl add-stores`; standbys add them
   with the history, and reopen and restore take the namespace's own
-  stores. `TestAddStores`, `TestAddStoresReplicated`. Removing stores is not
-  supported yet; Zova unbinds under replication since 88b643f.
+  stores. `TestAddStores`, `TestAddStoresReplicated`.
+- [x] Remove stores, also while the namespace replicates (Zova 88b643f):
+  `Runtime.RemoveStores` and `ctl remove-stores`; the owner unbinds, then
+  commits the next schema version, and standbys delete their copies with
+  the history. Reopen checks the stores the namespace was created with.
+  `TestRemoveStores`, `TestRemoveStoresReplicated`.
 
 ## Phase 12 — Observability and qualification
 

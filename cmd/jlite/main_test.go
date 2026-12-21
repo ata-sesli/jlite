@@ -245,9 +245,11 @@ func TestParseCtl(t *testing.T) {
 			t.Fatalf("%s: %s, want %s", name, got, want)
 		}
 	}
-	c := command{}
-	if err := parseCtl([]string{"add-stores", stores}, &c); err != nil || len(c.Stores) != 1 || c.Stores[0].Name != "social" {
-		t.Fatalf("add-stores: %+v %v", c, err)
+	for _, op := range []string{"add-stores", "remove-stores"} {
+		c := command{}
+		if err := parseCtl([]string{op, stores}, &c); err != nil || len(c.Stores) != 1 || c.Stores[0].Name != "social" {
+			t.Fatalf("%s: %+v %v", op, c, err)
+		}
 	}
 	invalid := map[string]struct {
 		args  []string

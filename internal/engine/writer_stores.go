@@ -27,6 +27,10 @@ func (w *Writer) storeWriter(st jlite.StoreSpec) (*Writer, error) {
 	if err := w.available(); err != nil {
 		return nil, err
 	}
+	// RemoveStores may have removed it meanwhile.
+	if !slices.Contains(w.schema.Stores, st) {
+		return nil, fmt.Errorf("%w: unknown %s store %q", jlite.ErrInvalidRequest, st.Role, st.Name)
+	}
 	w.storeMu.Lock()
 	defer w.storeMu.Unlock()
 	if c = w.stores[st]; c != nil {

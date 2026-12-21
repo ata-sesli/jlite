@@ -57,7 +57,8 @@ type command struct {
 	Subscription string `json:"subscription,omitempty"`
 	Table        string `json:"table,omitempty"`
 	// Write is set by "write", Read by "read", Searches and Limit by
-	// "search", Tables by "change-schema" and Stores by "add-stores".
+	// "search", Tables by "change-schema" and Stores by "add-stores" and
+	// "remove-stores".
 	Write    *jlite.WriteRequest `json:"write,omitempty"`
 	Read     *jlite.ReadRequest  `json:"read,omitempty"`
 	Searches []jlite.ReadRequest `json:"searches,omitempty"`
@@ -68,7 +69,7 @@ type command struct {
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "write", "change-schema", "add-stores":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "write", "change-schema", "add-stores", "remove-stores":
 		return true
 	}
 	return false
@@ -90,8 +91,8 @@ type response struct {
 	Metrics *jlite.Metrics `json:"metrics,omitempty"`
 	// Matches is set by "search".
 	Matches []jlite.VectorMatch `json:"matches,omitempty"`
-	// Schema is set by "schema", SchemaChange by "change-schema" and
-	// "add-stores".
+	// Schema is set by "schema", SchemaChange by "change-schema",
+	// "add-stores" and "remove-stores".
 	Schema       *jlite.Schema       `json:"schema,omitempty"`
 	SchemaChange *jlite.SchemaResult `json:"schema_change,omitempty"`
 }
@@ -287,6 +288,12 @@ func applyNamespaceCommand(ctx context.Context, n *cluster.Runtime, c command) r
 		var s jlite.SchemaResult
 		s, err = n.AddStores(wait, c.Namespace, c.Stores)
 		r.SchemaChange = &s
+	case "remove-stores":
+		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		var s jlite.SchemaResult
+		s, err = n.RemoveStores(wait, c.Namespace, c.Stores)
+		r.SchemaChange = &s
 	case "changes":
 		// Deliver and acknowledge one batch.
 		o := jlite.SubscribeOptions{Namespace: c.Namespace, Table: c.Table, Name: c.Subscription}
@@ -443,7 +450,7 @@ func requestSocket(path string, c command) (response, error) {
 
 const usage = "usage: jlite serve|ctl|provision-control"
 
-const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file"
+const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file|remove-stores file"
 
 // serveOptions are the serve command's flags.
 type serveOptions struct {
@@ -580,7 +587,7 @@ func parseCtl(a []string, c *command) error {
 		err = readJSON(a[2], "search", &c.Searches)
 	case op == "change-schema" && n == 2:
 		err = readJSON(a[1], "schema", &c.Tables)
-	case op == "add-stores" && n == 2:
+	case (op == "add-stores" || op == "remove-stores") && n == 2:
 		err = readJSON(a[1], "stores", &c.Stores)
 	case (op == "fence-owner" || op == "revoke-owner" || op == "promote") && n == 2:
 		c.Revision, err = parseRevision(a[1])

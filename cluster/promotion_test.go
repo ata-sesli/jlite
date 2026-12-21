@@ -9,6 +9,7 @@ import (
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
@@ -216,7 +217,14 @@ func TestPromotionLineage(t *testing.T) {
 		t.Fatal("stale commit not retained locally")
 	}
 
-	// 6. Both retired owners stay out after restart.
+	// 6. Both retired owners stay out after restart. The successor deleted
+	// the revoked history's streams; a publication the isolated owner made
+	// after that recreated one, which the owner deletes once it learns of
+	// its successor.
+	js, err := c.controlBroker(ctx)
+	testkit.Check(t, err)
+	staleStream := transferID{namespace: ns, owner: "replica", history: cut.HistoryID}
+	transferStream(t, js, staleStream)
 	b = managedOpen(t, dirs["replica"], lineageConfig("replica"), o)
 	testkit.Check(t, a.Close())
 	a = managedOpen(t, dirs["owner"], lineageConfig("owner"), o)
@@ -224,6 +232,9 @@ func TestPromotionLineage(t *testing.T) {
 		if _, err = r.node(ns); !errors.Is(err, jlite.ErrNotAssigned) {
 			t.Fatalf("retired owner hosts: %v", err)
 		}
+	}
+	if _, err = js.Stream(ctx, staleStream.streamName()); !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatalf("retired owner kept its recreated stream: %v", err)
 	}
 	w6 := write(c, "w6")
 	applied(d, w6.CommitToken)

@@ -161,8 +161,26 @@ func (r *Runtime) syncNamespace(name string) error {
 			return err
 		}
 	}
+	// A former owner that missed its successor's takeover, for example
+	// behind a partition, may have recreated its history's streams before
+	// it learned of it. Once reconcileFence has closed its node, so its
+	// publisher has stopped, it deletes them, once per history.
+	var retired string
+	if !fenced(p) && p.Owner != r.cfg.NodeID {
+		if retired, err = r.controller.ownedHistory(name, r.cfg.NodeID); err != nil {
+			return err
+		}
+	}
 	if err = r.reconcileFence(ctx, s, p); err != nil {
 		return err
+	}
+	if retired != "" && r.droppedHistory[name] != retired {
+		if js, e := r.controlBroker(ctx); e == nil && dropHistory(ctx, js, name, retired) {
+			if r.droppedHistory == nil {
+				r.droppedHistory = make(map[string]string)
+			}
+			r.droppedHistory[name] = retired
+		}
 	}
 	if p.Prepared != nil && !fenced(p) && p.Owner == r.cfg.NodeID {
 		return r.confirmPromoted(ctx, p)

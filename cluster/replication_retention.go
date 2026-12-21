@@ -151,26 +151,58 @@ func (n *Node) maintainSource(ctx context.Context) (bool, error) {
 // not publish. Nothing can be published past it, and the message was never
 // applied. The next pass finds the stream lost and rebuilds it from a fresh
 // export, which standbys install. The error stays visible for that pass.
-// dropRetired deletes the envelope, bootstrap and acknowledgement streams of
-// the history a successor took over from. Standbys of that lineage install
-// the successor's history instead, so nothing reads them again, and each
-// stream would otherwise keep its storage reservation. It is best effort: a
-// stream already gone or a broker that denies the delete leaves the open
-// unaffected.
-func (l *replicationLink) dropRetired(ctx context.Context) {
-	cut, err := engine.DecodeToken(l.base.grant.Cut)
-	if err != nil {
-		return
-	}
-	ns := l.base.namespace
-	retired := transferID{namespace: ns, history: cut.HistoryID}
+// dropHistory deletes the envelope, bootstrap and acknowledgement streams of
+// a retired history of namespace ns. Standbys of that lineage install the
+// successor's history instead, so nothing reads them again, and each stream
+// would otherwise keep its storage reservation. It reports whether every
+// stream is gone; a broker that denies the delete leaves them.
+func dropHistory(ctx context.Context, js jetstream.JetStream, ns, history string) bool {
+	retired := transferID{namespace: ns, history: history}
 	// The retired lineage's bootstrap is the namespace's initial one or
 	// the one named by its own grant.
 	initial := transferID{namespace: ns, bootstrap: true}
-	lineage := transferID{namespace: ns, bootstrap: true, grant: &jlite.SuccessorGrant{History: cut.HistoryID}}
+	lineage := transferID{namespace: ns, bootstrap: true, grant: &jlite.SuccessorGrant{History: history}}
+	gone := true
 	for _, name := range []string{retired.streamName(), retired.ackStream(), initial.streamName(), lineage.streamName()} {
-		_ = l.js.DeleteStream(ctx, name)
+		if err := js.DeleteStream(ctx, name); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
+			gone = false
+		}
 	}
+	return gone
+}
+
+// dropRetired deletes the streams of the history a successor took over
+// from, best effort, once it opens as owner.
+func (l *replicationLink) dropRetired(ctx context.Context) {
+	if cut, err := engine.DecodeToken(l.base.grant.Cut); err == nil {
+		dropHistory(ctx, l.js, l.base.namespace, cut.HistoryID)
+	}
+}
+
+// ownedHistory returns the history this node last published for name as
+// its owner, or "" if its binding is a standby's or it has none.
+func (c *controller) ownedHistory(name, self string) (history string, err error) {
+	s, err := engine.PrepareSQL(c.db, "SELECT binding FROM replication_work WHERE namespace=?", name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	step, err := s.Step()
+	if err != nil || step == zova.StepDone {
+		return "", err
+	}
+	data, ok, err := s.ColumnText(0)
+	if err != nil || !ok {
+		return "", err
+	}
+	var b localBinding
+	if err = json.Unmarshal([]byte(data), &b); err != nil {
+		return "", err
+	}
+	if b.Owner != self {
+		return "", nil
+	}
+	return b.History, nil
 }
 
 func (l *replicationLink) dropForeign(ctx context.Context, err error) error {

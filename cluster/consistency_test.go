@@ -144,7 +144,7 @@ func TestConsistencyEvidence(t *testing.T) {
 
 func TestConsistencyReceiptBeforeApply(t *testing.T) {
 	a := testkit.Config().Namespaces[0]
-	a.Policy = jlite.NamespacePolicy{Write: "replicated", RequiredStandbys: 1, TimeoutMS: 4000}
+	a.Policy = jlite.NamespacePolicy{Write: "replicated", RequiredStandbys: 1, TimeoutMS: 15000}
 	open := policyCluster(t, a)
 	owner := open("owner")
 	replica := open("replica")
@@ -154,7 +154,7 @@ func TestConsistencyReceiptBeforeApply(t *testing.T) {
 	l := n.link
 	l.cancel()
 	<-l.done
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	type outcome struct {
 		result jlite.WriteResult

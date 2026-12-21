@@ -27,27 +27,30 @@ type Runtime struct {
 	rpc           forwardRPC
 	dir           string
 	options       NodeOptions
-	reconcile     sync.Mutex   // serialize opens and shutdown, never held by requests
-	mu            sync.RWMutex // protects hosted, nodes, failed and write admission
-	closed        bool
-	stop          chan struct{}
-	retries       sync.WaitGroup
-	controller    *controller
-	txMu          sync.Mutex // protects tx, txErr and txSub
-	tx            *txSite
-	txErr         error
-	txSub         *nats.Subscription
-	txChanged     engine.Broadcast // fires when the decision stream stores a record
-	placed        engine.Broadcast // fires when the control stream stores a placement
-	closeOnce     sync.Once
-	closeErr      error
-	cfg           jlite.Config
-	hosted        []string
-	nodes         map[string]*Node
-	failed        map[string]error
-	indexMu       sync.Mutex // protects indexRuns
-	indexRuns     map[string]*indexRun
-	metrics       *metrics
+	reconcile     sync.Mutex // serialize opens and shutdown, never held by requests
+	// droppedHistory names, by namespace, the retired history of this
+	// former owner whose streams it deleted. Reconciliation serializes it.
+	droppedHistory map[string]string
+	mu             sync.RWMutex // protects hosted, nodes, failed and write admission
+	closed         bool
+	stop           chan struct{}
+	retries        sync.WaitGroup
+	controller     *controller
+	txMu           sync.Mutex // protects tx, txErr and txSub
+	tx             *txSite
+	txErr          error
+	txSub          *nats.Subscription
+	txChanged      engine.Broadcast // fires when the decision stream stores a record
+	placed         engine.Broadcast // fires when the control stream stores a placement
+	closeOnce      sync.Once
+	closeErr       error
+	cfg            jlite.Config
+	hosted         []string
+	nodes          map[string]*Node
+	failed         map[string]error
+	indexMu        sync.Mutex // protects indexRuns
+	indexRuns      map[string]*indexRun
+	metrics        *metrics
 }
 
 // OpenRuntime reconciles file or JetStream assignments and reopens each hosted namespace. A namespace

@@ -16,6 +16,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 // Both exports retain their own native floor until the new manifest is
@@ -43,7 +44,7 @@ func wStatus(w *engine.Writer) (status zova.ReplicationStatus, err error) {
 }
 
 func (l *replicationLink) loadRefresh() (err error) {
-	s, err := engine.PrepareSQL(l.ctl.db, "SELECT work FROM bootstrap_refresh WHERE namespace=?", l.base.namespace)
+	s, err := engine.PrepareSQL(l.ctl.db, "SELECT work FROM bootstrap_refresh WHERE namespace=?", l.base.Namespace)
 	if err != nil {
 		return err
 	}
@@ -109,10 +110,10 @@ func (n *Node) maintainSource(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if status.Invalidated || status.HistoryID != l.base.history {
+		if status.Invalidated || status.HistoryID != l.base.History {
 			return false, jlite.ErrIdentityMismatch
 		}
-		boot, err := l.base.envelopeStream(ctx, l.js)
+		boot, err := l.base.EnvelopeStream(ctx, l.js)
 		if errors.Is(err, jetstream.ErrStreamNotFound) {
 			return true, l.beginRefresh(ctx, false)
 		}
@@ -158,13 +159,13 @@ func (n *Node) maintainSource(ctx context.Context) (bool, error) {
 // would otherwise keep its storage reservation. It reports whether every
 // stream is gone; a broker that denies the delete leaves them.
 func dropHistory(ctx context.Context, js jetstream.JetStream, ns, history string) bool {
-	retired := transferID{namespace: ns, history: history}
+	retired := transfer.ID{Namespace: ns, History: history}
 	// The retired lineage's bootstrap is the namespace's initial one or
 	// the one named by its own grant.
-	initial := transferID{namespace: ns, bootstrap: true}
-	lineage := transferID{namespace: ns, bootstrap: true, grant: &jlite.SuccessorGrant{History: history}}
+	initial := transfer.ID{Namespace: ns, Bootstrap: true}
+	lineage := transfer.ID{Namespace: ns, Bootstrap: true, Grant: &jlite.SuccessorGrant{History: history}}
 	gone := true
-	for _, name := range []string{retired.streamName(), retired.ackStream(), initial.streamName(), lineage.streamName()} {
+	for _, name := range []string{retired.StreamName(), retired.AckStream(), initial.StreamName(), lineage.StreamName()} {
 		if err := js.DeleteStream(ctx, name); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
 			gone = false
 		}
@@ -175,8 +176,8 @@ func dropHistory(ctx context.Context, js jetstream.JetStream, ns, history string
 // dropRetired deletes the streams of the history a successor took over
 // from, best effort, once it opens as owner.
 func (l *replicationLink) dropRetired(ctx context.Context) {
-	if cut, err := engine.DecodeToken(l.base.grant.Cut); err == nil {
-		dropHistory(ctx, l.js, l.base.namespace, cut.HistoryID)
+	if cut, err := engine.DecodeToken(l.base.Grant.Cut); err == nil {
+		dropHistory(ctx, l.js, l.base.Namespace, cut.HistoryID)
 	}
 }
 
@@ -207,17 +208,17 @@ func (c *controller) ownedHistory(name, self string) (history string, err error)
 }
 
 func (l *replicationLink) dropForeign(ctx context.Context, err error) error {
-	if !errors.Is(err, errForeignFragment) {
+	if !errors.Is(err, transfer.ErrForeignFragment) {
 		return err
 	}
-	if e := l.js.DeleteStream(ctx, l.envelopes().streamName()); e != nil && !errors.Is(e, jetstream.ErrStreamNotFound) {
+	if e := l.js.DeleteStream(ctx, l.envelopes().StreamName()); e != nil && !errors.Is(e, jetstream.ErrStreamNotFound) {
 		return errors.Join(err, e)
 	}
 	return fmt.Errorf("%w; deleted the envelope stream to rebuild it", err)
 }
 
 func (l *replicationLink) beginRefresh(ctx context.Context, reset bool) error {
-	boot, err := l.base.envelopeStream(ctx, l.js)
+	boot, err := l.base.EnvelopeStream(ctx, l.js)
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
 		data, e := json.Marshal(l.binding)
 		if e != nil {
@@ -270,7 +271,7 @@ func (l *replicationLink) beginRefresh(ctx context.Context, reset bool) error {
 	if err != nil {
 		return err
 	}
-	if err = engine.ExecuteSQL(l.ctl.db, "INSERT INTO bootstrap_refresh VALUES(?,?)", l.base.namespace, string(data)); err != nil {
+	if err = engine.ExecuteSQL(l.ctl.db, "INSERT INTO bootstrap_refresh VALUES(?,?)", l.base.Namespace, string(data)); err != nil {
 		return err
 	}
 	l.refresh = &work
@@ -289,7 +290,7 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 		}
 	}
 	id := l.base
-	id.number = next.Cut
+	id.Number = next.Cut
 	var stream jetstream.Stream
 	var cursor uint64
 	var err error
@@ -316,7 +317,7 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 		// Every envelope through the cut is published, so a later message
 		// is not this owner's.
 		if last := stream.CachedInfo().State.LastSeq; last > cursor && l.number == next.Cut {
-			return errForeignFragment
+			return transfer.ErrForeignFragment
 		} else if last != cursor || !work.Bridge && l.number != next.Cut {
 			return jlite.ErrStreamIdentity
 		}
@@ -325,7 +326,7 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 	if work.Reset || work.Bridge {
 		next.SkippedThrough = next.Cut
 	}
-	boot, err := id.envelopeStream(ctx, l.js)
+	boot, err := id.EnvelopeStream(ctx, l.js)
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
 		// No fragments survived. Persist the new upload offset before recreating.
 		if next.Start != 0 {
@@ -348,13 +349,13 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 		return jlite.ErrStreamIdentity
 	}
 	tmp := filepath.Join(filepath.Dir(l.path), work.Dir)
-	end, err := id.publishBootstrap(ctx, l.js, boot, next.Start, filepath.Join(tmp, "data"), tmp)
+	end, err := id.PublishBootstrap(ctx, l.js, boot, next.Start, filepath.Join(tmp, "data"), tmp)
 	if err != nil {
 		return err
 	}
-	verified, err := id.fetch(ctx, boot, next.Start, io.Discard, math.MaxInt64)
+	verified, err := id.Fetch(ctx, boot, next.Start, io.Discard, math.MaxInt64)
 	if err != nil || verified != end {
-		return errors.Join(err, errTransfer)
+		return errors.Join(err, transfer.ErrTransfer)
 	}
 	data, err := json.Marshal(next)
 	if err != nil {
@@ -370,11 +371,11 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 	// A retry can observe any prefix of these steps. Never remove a frame
 	// beyond the exact broker cursor covered by the advertised export.
 	if work.Reset || work.Bridge {
-		if err = engine.ExecuteSQL(l.ctl.db, "UPDATE publication_progress SET created=?,envelope=?,cursor=? WHERE subject=?", next.Created, int64(next.Cut), int64(cursor), l.envelopes().subject()); err != nil {
+		if err = engine.ExecuteSQL(l.ctl.db, "UPDATE publication_progress SET created=?,envelope=?,cursor=? WHERE subject=?", next.Created, int64(next.Cut), int64(cursor), l.envelopes().Subject()); err != nil {
 			return err
 		}
 	}
-	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET binding=? WHERE namespace=?", string(data), id.namespace); err != nil {
+	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET binding=? WHERE namespace=?", string(data), id.Namespace); err != nil {
 		return err
 	}
 	if cursor != 0 {
@@ -388,7 +389,7 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 	if err = l.releasePins(n.writer, next); err != nil {
 		return err
 	}
-	if err = engine.ExecuteSQL(l.ctl.db, "DELETE FROM bootstrap_refresh WHERE namespace=?", id.namespace); err != nil {
+	if err = engine.ExecuteSQL(l.ctl.db, "DELETE FROM bootstrap_refresh WHERE namespace=?", id.Namespace); err != nil {
 		return err
 	}
 	l.binding, l.base, l.refresh, l.number = next, id, nil, next.Cut
@@ -424,7 +425,7 @@ func (l *replicationLink) changeRefresh(work refreshWork) error {
 	if err != nil {
 		return err
 	}
-	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE bootstrap_refresh SET work=? WHERE namespace=?", string(data), l.base.namespace); err != nil {
+	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE bootstrap_refresh SET work=? WHERE namespace=?", string(data), l.base.Namespace); err != nil {
 		return err
 	}
 	l.refresh = &work

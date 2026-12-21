@@ -16,6 +16,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 // Replication subjects are account scoped. Bind the whole account to one
@@ -94,7 +95,7 @@ func (r *Runtime) controlBroker(ctx context.Context) (jetstream.JetStream, error
 		return nil, err
 	}
 	if m.nc == nil || m.nc.IsClosed() {
-		nc, js, err := connectBroker(r.options.Broker, "_JLITE_REPLY."+r.cfg.NodeID+"."+controlName)
+		nc, js, err := transfer.ConnectBroker(r.options.Broker, "_JLITE_REPLY."+r.cfg.NodeID+"."+controlName)
 		if err != nil {
 			return nil, err
 		}
@@ -107,7 +108,7 @@ func (r *Runtime) controlBroker(ctx context.Context) (jetstream.JetStream, error
 // the broker's default.
 func controlConfig(seed string, replicas int) jetstream.StreamConfig {
 	return jetstream.StreamConfig{Name: controlName, Description: seed, Subjects: []string{controlPrefix + ">"}, Storage: jetstream.FileStorage,
-		Replicas: replicas, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true, RePublish: republish(placementSubject("*"))}
+		Replicas: replicas, MaxMsgsPerSubject: 1, DenyDelete: true, DenyPurge: true, RePublish: transfer.Republish(placementSubject("*"))}
 }
 
 // ProvisionControl creates the control stream of cfg's managed cluster with
@@ -119,7 +120,7 @@ func ProvisionControl(ctx context.Context, cfg jlite.Config, broker jlite.Connec
 	if cfg.ClusterID == "" {
 		return fmt.Errorf("%w: only a managed cluster has a control stream", jlite.ErrInvalidConfig)
 	}
-	nc, js, err := connectBroker(broker, "_JLITE_REPLY.control")
+	nc, js, err := transfer.ConnectBroker(broker, "_JLITE_REPLY.control")
 	if err != nil {
 		return err
 	}
@@ -150,7 +151,7 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 		c.Retention != jetstream.LimitsPolicy || c.MaxMsgsPerSubject != 1 || c.MaxAge != 0 || c.MaxMsgs > 0 || c.MaxBytes > 0 ||
 		c.Discard != jetstream.DiscardOld || c.NoAck || !c.DenyDelete || !c.DenyPurge || c.Mirror != nil ||
 		len(c.Sources) != 0 || c.SubjectTransform != nil || c.AllowMsgTTL || c.AllowRollup || c.Sealed ||
-		c.RePublish == nil || *c.RePublish != *republish(placementSubject("*")) {
+		c.RePublish == nil || *c.RePublish != *transfer.Republish(placementSubject("*")) {
 		return nil, jlite.ErrStreamPolicy
 	}
 	created := info.Created.UTC().Format(time.RFC3339Nano)

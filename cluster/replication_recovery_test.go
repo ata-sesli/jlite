@@ -10,6 +10,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"jlite"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 func recoveryCluster(t *testing.T) (NodeOptions, func(string) *Runtime) {
@@ -103,11 +104,11 @@ func TestLostEnvelopeStream(t *testing.T) {
 	owner := open("owner")
 	replica := open("replica")
 	status := awaitReplication(t, owner, func(s jlite.NodeStatus) bool { return s.Ready })
-	id := transferID{namespace: status.Namespace, owner: "owner", history: status.HistoryID, epoch: jlite.OwnershipEpoch, number: 1}
-	nc, js, err := id.connect(testkit.Config(), o.Broker)
+	id := transfer.ID{Namespace: status.Namespace, Owner: "owner", History: status.HistoryID, Epoch: jlite.OwnershipEpoch, Number: 1}
+	nc, js, err := id.Connect(testkit.Config(), o.Broker)
 	testkit.Check(t, err)
 	defer nc.Close()
-	testkit.Check(t, js.DeleteStream(t.Context(), id.streamName()))
+	testkit.Check(t, js.DeleteStream(t.Context(), id.StreamName()))
 	req := testkit.Write()
 	res, err := owner.Write(t.Context(), req)
 	testkit.Check(t, err)

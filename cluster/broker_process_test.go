@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 type peerConfig struct {
@@ -84,7 +85,7 @@ func processBrokers(t *testing.T) (NodeOptions, func(...string)) {
 		ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 		defer cancel()
 		for {
-			nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.peers")
+			nc, js, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.peers")
 			if err == nil {
 				if len(required) == 0 {
 					step, end := context.WithTimeout(ctx, 2*time.Second)

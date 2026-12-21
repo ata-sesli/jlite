@@ -13,6 +13,7 @@ import (
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 func lineageConfig(node string) jlite.Config {
@@ -223,7 +224,7 @@ func TestPromotionLineage(t *testing.T) {
 	// its successor.
 	js, err := c.controlBroker(ctx)
 	testkit.Check(t, err)
-	staleStream := transferID{namespace: ns, owner: "replica", history: cut.HistoryID}
+	staleStream := transfer.ID{Namespace: ns, Owner: "replica", History: cut.HistoryID}
 	transferStream(t, js, staleStream)
 	b = managedOpen(t, dirs["replica"], lineageConfig("replica"), o)
 	testkit.Check(t, a.Close())
@@ -233,7 +234,7 @@ func TestPromotionLineage(t *testing.T) {
 			t.Fatalf("retired owner hosts: %v", err)
 		}
 	}
-	if _, err = js.Stream(ctx, staleStream.streamName()); !errors.Is(err, jetstream.ErrStreamNotFound) {
+	if _, err = js.Stream(ctx, staleStream.StreamName()); !errors.Is(err, jetstream.ErrStreamNotFound) {
 		t.Fatalf("retired owner kept its recreated stream: %v", err)
 	}
 	w6 := write(c, "w6")

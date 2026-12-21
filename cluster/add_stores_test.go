@@ -14,6 +14,7 @@ import (
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 func TestAddStores(t *testing.T) {
@@ -162,7 +163,7 @@ func TestAddStoresReplicated(t *testing.T) {
 
 	// The initial history and its acknowledgements keep as many copies as
 	// the control stream.
-	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.test")
+	nc, js, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.test")
 	testkit.Check(t, err)
 	defer nc.Close()
 	streams := js.ListStreams(ctx)
@@ -201,8 +202,8 @@ func TestAddStoresReplicated(t *testing.T) {
 		t.Fatal("successor object differs")
 	}
 	// The successor deleted the streams of the history it took over from.
-	retired := transferID{namespace: ns, history: previous.HistoryID}
-	for _, name := range []string{retired.streamName(), retired.ackStream(), transferID{namespace: ns, bootstrap: true}.streamName()} {
+	retired := transfer.ID{Namespace: ns, History: previous.HistoryID}
+	for _, name := range []string{retired.StreamName(), retired.AckStream(), transfer.ID{Namespace: ns, Bootstrap: true}.StreamName()} {
 		if _, err = js.Stream(ctx, name); !errors.Is(err, jetstream.ErrStreamNotFound) {
 			t.Errorf("retired stream %s: %v", name, err)
 		}

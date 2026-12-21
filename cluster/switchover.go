@@ -11,6 +11,7 @@ import (
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 // A nomination is evidence at an earlier cut, never an authorization. Only
@@ -134,7 +135,7 @@ func (r *Runtime) promotionSource(ctx context.Context, name string, revision uin
 	if err = r.reconcileFence(ctx, s, p); err != nil {
 		return p, work, err
 	}
-	l := replicationLink{ctl: r.controller, base: transferID{namespace: name, owner: p.Owner}}
+	l := replicationLink{ctl: r.controller, base: transfer.ID{Namespace: name, Owner: p.Owner}}
 	found, err := l.load()
 	if err != nil {
 		return p, work, err
@@ -444,7 +445,7 @@ func (r *Runtime) checkCut(name string, p jlite.Placement) error {
 	if err != nil {
 		return err
 	}
-	l := replicationLink{ctl: r.controller, base: transferID{namespace: name, owner: p.Owner}}
+	l := replicationLink{ctl: r.controller, base: transfer.ID{Namespace: name, Owner: p.Owner}}
 	found, err := l.load()
 	if err != nil {
 		return err

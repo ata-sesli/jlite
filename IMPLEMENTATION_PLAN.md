@@ -842,7 +842,7 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ## 7. Go project structure
 
-The public data types sit at the root, and the implementation sits in packages that depend on it. Dependencies run one way: `jlite` ← `internal/engine` ← `cluster` ← `cmd/jlite`.
+The public data types sit at the root, and the implementation sits in packages that depend on it. Dependencies run one way: `jlite` ← `internal/engine` ← `internal/transfer` ← `cluster` ← `cmd/jlite`.
 
 ```text
 jlite/
@@ -851,6 +851,8 @@ jlite/
 │                       authority, switchover, failover, transactions, forwarding
 ├── internal/
 │   ├── engine/         Writer, schema and SQL, bound stores, change tracking
+│   ├── transfer/       framed bootstrap and envelope transfer over JetStream,
+│   │                   stream and subject names, broker connections
 │   └── testkit/        configurations and broker helpers shared by tests
 ├── benchmarks/
 ├── scripts/

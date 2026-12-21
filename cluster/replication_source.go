@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 func (l *replicationLink) openSource(ctx context.Context, w *engine.Writer, path string, found bool) error {
@@ -19,15 +20,15 @@ func (l *replicationLink) openSource(ctx context.Context, w *engine.Writer, path
 	if err != nil {
 		return err
 	}
-	if found || l.base.grant != nil {
+	if found || l.base.Grant != nil {
 		status, err := wStatus(w)
 		if err != nil {
 			return err
 		}
-		if !status.Enabled || status.Invalidated || found && (status.HistoryID != l.base.history || state.DatabaseID != l.binding.Database) {
+		if !status.Enabled || status.Invalidated || found && (status.HistoryID != l.base.History || state.DatabaseID != l.binding.Database) {
 			return jlite.ErrIdentityMismatch
 		}
-		if g := l.base.grant; g != nil && (status.HistoryID != g.History || state.DatabaseID != g.Database) {
+		if g := l.base.Grant; g != nil && (status.HistoryID != g.History || state.DatabaseID != g.Database) {
 			return jlite.ErrIdentityMismatch
 		}
 	}
@@ -44,7 +45,7 @@ func (l *replicationLink) openSource(ctx context.Context, w *engine.Writer, path
 		}
 	}
 	if l.auth != nil {
-		l.auth.history = l.base.history
+		l.auth.history = l.base.History
 		if l.auth.through.HistoryID != l.auth.history {
 			l.auth.through = zova.ReplicationPosition{}
 		}
@@ -72,7 +73,7 @@ func (l *replicationLink) openSource(ctx context.Context, w *engine.Writer, path
 			return err
 		}
 	}
-	k, published, err := engine.SelectInt(l.ctl.db, "SELECT envelope FROM publication_progress WHERE subject=? AND created=?", l.envelopes().subject(), l.binding.Created)
+	k, published, err := engine.SelectInt(l.ctl.db, "SELECT envelope FROM publication_progress WHERE subject=? AND created=?", l.envelopes().Subject(), l.binding.Created)
 	if err != nil {
 		return err
 	}
@@ -84,16 +85,16 @@ func (l *replicationLink) openSource(ctx context.Context, w *engine.Writer, path
 	if err != nil {
 		return err
 	}
-	if cursor > stream.CachedInfo().State.LastSeq || l.number < l.base.number {
+	if cursor > stream.CachedInfo().State.LastSeq || l.number < l.base.Number {
 		return jlite.ErrStreamIdentity
 	}
 	return nil
 }
 
-func (l *replicationLink) provision(ctx context.Context, id transferID, description string) (jetstream.Stream, error) {
-	stream, err := l.js.Stream(ctx, id.streamName())
+func (l *replicationLink) provision(ctx context.Context, id transfer.ID, description string) (jetstream.Stream, error) {
+	stream, err := l.js.Stream(ctx, id.StreamName())
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
-		stream, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: id.streamName(), Subjects: []string{id.subject()}, Description: description, Storage: jetstream.FileStorage, Replicas: id.streamReplicas(), MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096, RePublish: republish(id.subject())})
+		stream, err = l.js.CreateStream(ctx, jetstream.StreamConfig{Name: id.StreamName(), Subjects: []string{id.Subject()}, Description: description, Storage: jetstream.FileStorage, Replicas: id.StreamReplicas(), MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transfer.Chunk + 4096, RePublish: transfer.Republish(id.Subject())})
 	}
 	if err != nil {
 		return nil, err
@@ -101,7 +102,7 @@ func (l *replicationLink) provision(ctx context.Context, id transferID, descript
 	if stream.CachedInfo().Config.Description != description {
 		return nil, jlite.ErrStreamIdentity
 	}
-	return id.envelopeStream(ctx, l.js)
+	return id.EnvelopeStream(ctx, l.js)
 }
 
 // exportCut exports a new bootstrap cut and records it as the pending
@@ -127,8 +128,8 @@ func (l *replicationLink) exportCut(ctx context.Context, w *engine.Writer, path 
 	if err != nil {
 		return err
 	}
-	l.base.history, l.base.number = cut.HistoryID, cut.K
-	if g := l.base.grant; g != nil && cut.HistoryID != g.History {
+	l.base.History, l.base.Number = cut.HistoryID, cut.K
+	if g := l.base.Grant; g != nil && cut.HistoryID != g.History {
 		return jlite.ErrObsoleteHistory
 	}
 	stream, err := l.provision(ctx, l.envelopes(), "")
@@ -170,10 +171,10 @@ func (l *replicationLink) shipExport(ctx context.Context, w *engine.Writer, path
 	if err != nil {
 		return err
 	}
-	if _, err = l.base.publishBootstrap(ctx, l.js, boot, 0, filepath.Join(tmp, "data"), filepath.Dir(path)); err != nil {
+	if _, err = l.base.PublishBootstrap(ctx, l.js, boot, 0, filepath.Join(tmp, "data"), filepath.Dir(path)); err != nil {
 		return err
 	}
-	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET pending_export='' WHERE namespace=?", l.base.namespace); err != nil {
+	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET pending_export='' WHERE namespace=?", l.base.Namespace); err != nil {
 		return err
 	}
 	l.pending = ""
@@ -188,7 +189,7 @@ func (n *Node) unpublished() bool {
 		return false
 	}
 	committed, err := engine.DecodeToken(token)
-	return err == nil && committed.HistoryID == n.link.base.history && committed.K > n.link.number
+	return err == nil && committed.HistoryID == n.link.base.History && committed.K > n.link.number
 }
 
 func (n *Node) publishNext(ctx context.Context) (bool, error) {
@@ -199,7 +200,7 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if status.Invalidated || status.HistoryID != l.base.history {
+		if status.Invalidated || status.HistoryID != l.base.History {
 			return false, jlite.ErrIdentityMismatch
 		}
 		_ = l.producer.close()
@@ -217,19 +218,19 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 	var data []byte
 	err := w.Locked(func(db *zova.DB) (err error) {
 		pos, err = db.HistoryPosition()
-		if err == nil && (pos.HistoryID != id.history || pos.K < l.number) {
+		if err == nil && (pos.HistoryID != id.History || pos.K < l.number) {
 			err = jlite.ErrIdentityMismatch
 		}
-		if err == nil && pos.K >= id.number {
-			data, err = db.ReadEnvelope(id.history, id.number)
+		if err == nil && pos.K >= id.Number {
+			data, err = db.ReadEnvelope(id.History, id.Number)
 		}
 		return err
 	})
-	if err != nil || pos.K < id.number {
+	if err != nil || pos.K < id.Number {
 		return false, err
 	}
 	if l.auth != nil {
-		err = l.auth.confirm(ctx, w, id.number)
+		err = l.auth.confirm(ctx, w, id.Number)
 		n.noteAuthority()
 		if err != nil {
 			return false, err
@@ -238,6 +239,6 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 	if err = l.ctl.publishEnvelope(ctx, l.js, id, data, envelopeLimit); err != nil {
 		return false, err
 	}
-	l.number = id.number
+	l.number = id.Number
 	return pos.K > l.number, nil
 }

@@ -1,4 +1,4 @@
-package cluster
+package transfer
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 	"jlite"
 )
 
-func validateConnectionOptions(o jlite.ConnectionOptions) error {
+func ValidateConnectionOptions(o jlite.ConnectionOptions) error {
 	u, e := url.Parse(o.URL)
 	if e != nil || u.Hostname() == "" || u.User != nil || o.Username == "" || o.Password == "" || o.RequestTimeout <= 0 {
 		return jlite.ErrInvalidConfig
@@ -23,18 +23,18 @@ func validateConnectionOptions(o jlite.ConnectionOptions) error {
 	return nil
 }
 
-func (id transferID) connect(c jlite.Config, o jlite.ConnectionOptions) (*nats.Conn, jetstream.JetStream, error) {
-	if err := validateConnectionOptions(o); err != nil {
+func (id ID) Connect(c jlite.Config, o jlite.ConnectionOptions) (*nats.Conn, jetstream.JetStream, error) {
+	if err := ValidateConnectionOptions(o); err != nil {
 		return nil, nil, err
 	}
-	permissions, err := id.permissions(c)
+	permissions, err := id.Permissions(c)
 	if err != nil {
 		return nil, nil, err
 	}
-	return connectBroker(o, permissions.InboxPrefix)
+	return ConnectBroker(o, permissions.InboxPrefix)
 }
 
-func connectBroker(o jlite.ConnectionOptions, inbox string) (*nats.Conn, jetstream.JetStream, error) {
+func ConnectBroker(o jlite.ConnectionOptions, inbox string) (*nats.Conn, jetstream.JetStream, error) {
 	options := []nats.Option{nats.UserInfo(o.Username, o.Password), nats.CustomInboxPrefix(inbox), nats.Timeout(o.RequestTimeout), nats.NoReconnect(), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {})}
 	if o.TLSConfig != nil {
 		options = append(options, nats.Secure(o.TLSConfig.Clone()))

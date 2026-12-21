@@ -13,6 +13,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"jlite"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 // restartableBroker starts a broker that restart stops and starts again on
@@ -64,21 +65,21 @@ func TestFailureOutOfOrderEnvelope(t *testing.T) {
 	awaitReplication(t, replica, func(r jlite.NodeStatus) bool { return r.Applied >= s.Published })
 
 	// Envelope Published+2 arrives where Published+1 belongs.
-	id := transferID{namespace: s.Namespace, owner: "owner", history: s.HistoryID, epoch: jlite.OwnershipEpoch, number: s.Published + 2}
-	nc, js, err := id.connect(testkit.Config(), o.Broker)
+	id := transfer.ID{Namespace: s.Namespace, Owner: "owner", History: s.HistoryID, Epoch: jlite.OwnershipEpoch, Number: s.Published + 2}
+	nc, js, err := id.Connect(testkit.Config(), o.Broker)
 	testkit.Check(t, err)
 	defer nc.Close()
 	for _, frame := range testFrames(t, id, []byte("ahead of its turn")) {
-		_, err = js.Publish(ctx, id.subject(), frame)
+		_, err = js.Publish(ctx, id.Subject(), frame)
 		testkit.Check(t, err)
 	}
-	stray, err := js.Stream(ctx, id.streamName())
+	stray, err := js.Stream(ctx, id.StreamName())
 	testkit.Check(t, err)
 	second := putKey(t, ctx, owner, "b", "2")
 	awaitReplication(t, replica, func(r jlite.NodeStatus) bool {
 		return r.LocalSequence >= second.Sequence && r.HistoryID == s.HistoryID && r.LastError == "" && r.BootstrapCut > s.BootstrapCut
 	})
-	rebuilt, err := js.Stream(ctx, id.streamName())
+	rebuilt, err := js.Stream(ctx, id.StreamName())
 	testkit.Check(t, err)
 	if rebuilt.CachedInfo().Created.Equal(stray.CachedInfo().Created) {
 		t.Fatal("the stream holding the foreign message survived")

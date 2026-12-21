@@ -10,6 +10,7 @@ import (
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 func switchConfig(node string) jlite.Config {
@@ -109,10 +110,10 @@ func TestSuccessorRouting(t *testing.T) {
 	testkit.Check(t, a.Close())
 	testkit.Check(t, b.Close())
 	testkit.Check(t, c.Close())
-	base := transferID{bootstrap: true, namespace: name, grant: grant.Grant, history: grant.Grant.History}
-	boot := base.streamName()
-	base.bootstrap = false
-	restart(controlName, boot, base.streamName(), base.ackStream())
+	base := transfer.ID{Bootstrap: true, Namespace: name, Grant: grant.Grant, History: grant.Grant.History}
+	boot := base.StreamName()
+	base.Bootstrap = false
+	restart(controlName, boot, base.StreamName(), base.AckStream())
 	a = switchOpen(t, ad, switchConfig("owner"), o)
 	if _, err = a.node(name); !errors.Is(err, jlite.ErrNotAssigned) {
 		t.Fatalf("broker crash revived old grant: %v", err)

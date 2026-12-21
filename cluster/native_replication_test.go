@@ -10,6 +10,7 @@ import (
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 func writeCut(t *testing.T, w *engine.Writer, id string) (zova.CommitToken, zova.ReplicationPosition) {
@@ -129,11 +130,11 @@ func TestNativeJetStream(t *testing.T) {
 	ctx := t.Context()
 	w, export, cut := nativeExport(t)
 	_, js := testkit.ConnectJetStream(t, testkit.StartJetStream(t, t.TempDir()).ClientURL())
-	base := transferID{namespace: w.Name(), owner: testkit.LocalConfig().NodeID, history: cut.HistoryID, epoch: jlite.OwnershipEpoch, number: cut.K, bootstrap: true}
+	base := transfer.ID{Namespace: w.Name(), Owner: testkit.LocalConfig().NodeID, History: cut.HistoryID, Epoch: jlite.OwnershipEpoch, Number: cut.K, Bootstrap: true}
 	boot := transferStream(t, js, base)
 	id := base
-	id.bootstrap = false
-	id.number++
+	id.Bootstrap = false
+	id.Number++
 	stream := transferStream(t, js, id)
 	dir := t.TempDir()
 	c, err := openController(dir, testkit.Config().Normalized())
@@ -143,7 +144,7 @@ func TestNativeJetStream(t *testing.T) {
 	}
 	testkit.Check(t, c.bindPublication(ctx, js, base))
 	wrong := base
-	wrong.number++
+	wrong.Number++
 	if err := c.bindPublication(ctx, js, wrong); !errors.Is(err, jlite.ErrSequenceGap) {
 		t.Fatalf("changed baseline: %v", err)
 	}
@@ -151,9 +152,9 @@ func TestNativeJetStream(t *testing.T) {
 	c, err = openController(dir, testkit.Config().Normalized())
 	testkit.Check(t, err)
 	defer c.close()
-	_, err = base.publishBootstrap(ctx, js, boot, 0, export, t.TempDir())
+	_, err = base.PublishBootstrap(ctx, js, boot, 0, export, t.TempDir())
 	testkit.Check(t, err)
-	staged, _, err := base.stageBootstrap(ctx, boot, 0, t.TempDir(), limit)
+	staged, _, err := base.StageBootstrap(ctx, boot, 0, t.TempDir(), limit)
 	testkit.Check(t, err)
 	path := filepath.Join(t.TempDir(), "main.zova")
 	testkit.Check(t, zova.CreateStandby(path, staged))
@@ -167,14 +168,14 @@ func TestNativeJetStream(t *testing.T) {
 	}
 	token, end := writeCut(t, w, "after")
 	var cursor uint64
-	for ; id.number <= end.K; id.number++ {
-		payload, err := w.DB().ReadEnvelope(id.history, id.number)
+	for ; id.Number <= end.K; id.Number++ {
+		payload, err := w.DB().ReadEnvelope(id.History, id.Number)
 		testkit.Check(t, err)
 		testkit.Check(t, c.publishEnvelope(ctx, js, id, payload, limit))
 		previous := cursor
-		cursor, err = id.receiveEnvelope(ctx, stream, previous, s, limit)
+		cursor, err = id.ReceiveEnvelope(ctx, stream, previous, s, limit)
 		testkit.Check(t, err)
-		retry, err := id.receiveEnvelope(ctx, stream, previous, s, limit)
+		retry, err := id.ReceiveEnvelope(ctx, stream, previous, s, limit)
 		testkit.Check(t, err)
 		if retry != cursor {
 			t.Fatalf("retry cursor %d, want %d", retry, cursor)

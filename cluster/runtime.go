@@ -11,6 +11,7 @@ import (
 	nats "github.com/nats-io/nats.go"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 // Runtime hosts every namespace assigned to the local node, one Node and one
@@ -70,7 +71,7 @@ func openRuntime(dir string, cfg jlite.Config, o NodeOptions, manualTx bool) (*R
 		return nil, fmt.Errorf("%w: failover needs a managed cluster and a positive delay", jlite.ErrInvalidConfig)
 	}
 	if cfg.ClusterID != "" {
-		if err := validateConnectionOptions(o.Broker); err != nil {
+		if err := transfer.ValidateConnectionOptions(o.Broker); err != nil {
 			return nil, err
 		}
 	}
@@ -83,7 +84,7 @@ func openRuntime(dir string, cfg jlite.Config, o NodeOptions, manualTx bool) (*R
 			if o.Broker.URL == "" {
 				return nil, fmt.Errorf("%s: %w", a.Namespace, jlite.ErrReplicationUnavailable)
 			}
-			if err := validateConnectionOptions(o.Broker); err != nil {
+			if err := transfer.ValidateConnectionOptions(o.Broker); err != nil {
 				return nil, err
 			}
 		}
@@ -96,7 +97,7 @@ func openRuntime(dir string, cfg jlite.Config, o NodeOptions, manualTx bool) (*R
 	r.options.writerMetrics = &r.metrics.writer
 	defer func() { r.metrics.open.Store(int64(time.Since(start))) }()
 	if r.forwarding() {
-		if err = validateConnectionOptions(o.Broker); err != nil {
+		if err = transfer.ValidateConnectionOptions(o.Broker); err != nil {
 			return nil, errors.Join(err, c.close())
 		}
 		r.startRPC()

@@ -15,6 +15,7 @@ import (
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 func TestPlannedSwitchover(t *testing.T) {
@@ -139,31 +140,31 @@ func TestPlannedSwitchover(t *testing.T) {
 	// Use a separate history-specific stream in the qualification account.
 	js, err := a.controlBroker(ctx)
 	testkit.Check(t, err)
-	id := transferID{namespace: name, owner: terminal.Successor, epoch: terminal.OwnershipEpoch, history: cut.HistoryID, number: cut.K, bootstrap: true}
+	id := transfer.ID{Namespace: name, Owner: terminal.Successor, Epoch: terminal.OwnershipEpoch, History: cut.HistoryID, Number: cut.K, Bootstrap: true}
 	// The closed successor already provisioned streams for its history.
 	for _, bootstrap := range []bool{true, false} {
 		subject := id
-		subject.bootstrap = bootstrap
-		if stream, e := js.StreamNameBySubject(ctx, subject.subject()); e == nil {
+		subject.Bootstrap = bootstrap
+		if stream, e := js.StreamNameBySubject(ctx, subject.Subject()); e == nil {
 			testkit.Check(t, js.DeleteStream(ctx, stream))
 		}
 	}
-	bootName := id.streamName() + "_" + id.history
-	boot, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: bootName, Subjects: []string{id.subject()}, Storage: jetstream.FileStorage, Replicas: 3, MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096, RePublish: republish(id.subject())})
+	bootName := id.StreamName() + "_" + id.History
+	boot, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: bootName, Subjects: []string{id.Subject()}, Storage: jetstream.FileStorage, Replicas: 3, MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transfer.Chunk + 4096, RePublish: transfer.Republish(id.Subject())})
 	testkit.Check(t, err)
-	uploaded, err := id.publishBootstrap(ctx, js, boot, 0, export, t.TempDir())
+	uploaded, err := id.PublishBootstrap(ctx, js, boot, 0, export, t.TempDir())
 	testkit.Check(t, err)
-	nc, receiver, err := connectBroker(o.Broker, "_JLITE_REPLY.other")
+	nc, receiver, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.other")
 	testkit.Check(t, err)
 	defer nc.Close()
 	incoming, err := receiver.Stream(ctx, bootName)
 	testkit.Check(t, err)
 	stale := id
-	stale.epoch = p.OwnershipEpoch
-	if _, _, err = stale.stageBootstrap(ctx, incoming, 0, t.TempDir(), streamLimit); err == nil {
+	stale.Epoch = p.OwnershipEpoch
+	if _, _, err = stale.StageBootstrap(ctx, incoming, 0, t.TempDir(), streamLimit); err == nil {
 		t.Fatal("accepted old epoch")
 	}
-	staged, downloaded, err := id.stageBootstrap(ctx, incoming, 0, t.TempDir(), streamLimit)
+	staged, downloaded, err := id.StageBootstrap(ctx, incoming, 0, t.TempDir(), streamLimit)
 	testkit.Check(t, err)
 	if uploaded != downloaded {
 		t.Fatal("incomplete bootstrap")
@@ -204,26 +205,26 @@ func TestPlannedSwitchover(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if end.HistoryID != id.history || end.K <= cut.K {
+	if end.HistoryID != id.History || end.K <= cut.K {
 		t.Fatalf("invalid successor cut %+v", end)
 	}
-	id.bootstrap = false
+	id.Bootstrap = false
 	envelopes := transferStream(t, js, id)
-	replay, err := id.envelopeStream(ctx, receiver)
+	replay, err := id.EnvelopeStream(ctx, receiver)
 	testkit.Check(t, err)
 	var cursor uint64
 	for k := cut.K + 1; k <= end.K; k++ {
-		id.number = k
-		data, err := w.DB().ReadEnvelope(id.history, k)
+		id.Number = k
+		data, err := w.DB().ReadEnvelope(id.History, k)
 		testkit.Check(t, err)
-		published, err := id.publish(ctx, js, envelopes, cursor, bytes.NewReader(data), envelopeLimit)
+		published, err := id.Publish(ctx, js, envelopes, cursor, bytes.NewReader(data), envelopeLimit)
 		testkit.Check(t, err)
 		stale = id
-		stale.owner = p.Owner
-		if _, err = stale.receiveEnvelope(ctx, replay, cursor, follower, envelopeLimit); err == nil {
+		stale.Owner = p.Owner
+		if _, err = stale.ReceiveEnvelope(ctx, replay, cursor, follower, envelopeLimit); err == nil {
 			t.Fatal("accepted previous owner")
 		}
-		cursor, err = id.receiveEnvelope(ctx, replay, cursor, follower, envelopeLimit)
+		cursor, err = id.ReceiveEnvelope(ctx, replay, cursor, follower, envelopeLimit)
 		testkit.Check(t, err)
 		if cursor != published {
 			t.Fatal("incomplete delivery")

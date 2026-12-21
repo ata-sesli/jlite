@@ -10,6 +10,7 @@ import (
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 // Provision replicated control separately. The default development account
@@ -74,7 +75,7 @@ func TestQualificationDecisionLeaderLoss(t *testing.T) {
 	if !killed {
 		t.Fatal("missing leader", leader)
 	}
-	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.election")
+	nc, js, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.election")
 	testkit.Check(t, err)
 	defer nc.Close()
 	for _, name := range []string{controlName, txStream} {

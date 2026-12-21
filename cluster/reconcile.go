@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 // A controller checkpoint is evidence of local work only. Even an active
@@ -83,7 +84,7 @@ func (r *Runtime) runReconcile() {
 		changed := r.placed.Wait()
 		if sub == nil || !sub.IsValid() {
 			ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
-			sub, _ = r.subscribeControl(ctx, notifySubject(placementSubject("*")), &r.placed)
+			sub, _ = r.subscribeControl(ctx, transfer.NotifySubject(placementSubject("*")), &r.placed)
 			cancel()
 		}
 		for _, a := range r.cfg.Namespaces {

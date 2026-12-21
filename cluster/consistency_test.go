@@ -165,7 +165,7 @@ func TestConsistencyReceiptBeforeApply(t *testing.T) {
 	awaitReplication(t, owner, func(s jlite.NodeStatus) bool { return s.Published > l.number })
 	stream, err := l.stream(ctx)
 	testkit.Check(t, err)
-	_, err = l.envelopes().receiveEnvelope(ctx, stream, l.cursor, l.standby, envelopeLimit)
+	_, err = l.envelopes().ReceiveEnvelope(ctx, stream, l.cursor, l.standby, envelopeLimit)
 	testkit.Check(t, err)
 	testkit.Check(t, l.report(ctx))
 	got := <-done

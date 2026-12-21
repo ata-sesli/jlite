@@ -1,4 +1,4 @@
-package cluster
+package transfer
 
 import (
 	"archive/tar"
@@ -16,8 +16,8 @@ import (
 func TestBootstrapDirectoryTransfer(t *testing.T) {
 	ctx := t.Context()
 	id := testTransfer()
-	id.bootstrap = true
-	id.number = 0
+	id.Bootstrap = true
+	id.Number = 0
 	_, js := testkit.ConnectJetStream(t, testkit.StartJetStream(t, t.TempDir()).ClientURL())
 	stream := transferStream(t, js, id)
 	export, staging := t.TempDir(), t.TempDir()
@@ -25,7 +25,7 @@ func TestBootstrapDirectoryTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := map[string][]byte{
-		"main.zova":         bytes.Repeat([]byte{0, 1, 2, 0xff}, transferChunk),
+		"main.zova":         bytes.Repeat([]byte{0, 1, 2, 0xff}, Chunk),
 		"stores/abc.zova":   []byte("opaque"),
 		"stores/empty-file": nil,
 	}
@@ -35,18 +35,18 @@ func TestBootstrapDirectoryTransfer(t *testing.T) {
 		}
 	}
 	const limit = 2 << 20
-	end, err := id.publishBootstrap(ctx, js, stream, 0, export, staging)
+	end, err := id.PublishBootstrap(ctx, js, stream, 0, export, staging)
 	if err != nil || end < 2 {
 		t.Fatalf("publish: %d %v", end, err)
 	}
-	retry, err := id.publishBootstrap(ctx, js, stream, 0, export, staging)
+	retry, err := id.PublishBootstrap(ctx, js, stream, 0, export, staging)
 	if err != nil || retry != end {
 		t.Fatalf("retry: %d %v", retry, err)
 	}
-	if dir, pos, err := id.stageBootstrap(ctx, stream, 0, staging, transferChunk); !errors.Is(err, errOversized) || dir != "" || pos != 0 {
+	if dir, pos, err := id.StageBootstrap(ctx, stream, 0, staging, Chunk); !errors.Is(err, ErrOversized) || dir != "" || pos != 0 {
 		t.Fatalf("oversized: %s %d %v", dir, pos, err)
 	}
-	dir, pos, err := id.stageBootstrap(ctx, stream, 0, staging, limit)
+	dir, pos, err := id.StageBootstrap(ctx, stream, 0, staging, limit)
 	if err != nil || pos != end {
 		t.Fatalf("stage: %d %v", pos, err)
 	}
@@ -62,13 +62,13 @@ func TestBootstrapDirectoryTransfer(t *testing.T) {
 	if err := os.Symlink("main.zova", filepath.Join(export, "link")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := id.publishBootstrap(ctx, js, stream, end, export, staging); !errors.Is(err, errTransfer) {
+	if _, err := id.PublishBootstrap(ctx, js, stream, end, export, staging); !errors.Is(err, ErrTransfer) {
 		t.Fatalf("link: %v", err)
 	}
 	if err := stream.DeleteMsg(ctx, end); err != nil {
 		t.Fatal(err)
 	}
-	if dir, pos, err := id.stageBootstrap(ctx, stream, 0, staging, limit); !errors.Is(err, jlite.ErrSequenceGap) || dir != "" || pos != 0 {
+	if dir, pos, err := id.StageBootstrap(ctx, stream, 0, staging, limit); !errors.Is(err, jlite.ErrSequenceGap) || dir != "" || pos != 0 {
 		t.Fatalf("missing tail: %s %d %v", dir, pos, err)
 	}
 	if entries, err := os.ReadDir(staging); err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(dir) {
@@ -117,11 +117,11 @@ func TestBootstrapRejectsUnsafeArtifacts(t *testing.T) {
 func TestBootstrapLargerThanStream(t *testing.T) {
 	ctx := t.Context()
 	id := testTransfer()
-	id.bootstrap = true
-	id.number = 0
+	id.Bootstrap = true
+	id.Number = 0
 	_, js := testkit.ConnectJetStream(t, testkit.StartJetStream(t, t.TempDir()).ClientURL())
-	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: id.streamName(), Subjects: []string{id.subject()},
-		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, MaxBytes: 2 << 20, MaxMsgSize: transferChunk + 4096, RePublish: republish(id.subject())})
+	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: id.StreamName(), Subjects: []string{id.Subject()},
+		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, MaxBytes: 2 << 20, MaxMsgSize: Chunk + 4096, RePublish: Republish(id.Subject())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,16 +130,16 @@ func TestBootstrapLargerThanStream(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(export, "main.zova"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	first, err := id.publishBootstrap(ctx, js, stream, 0, export, staging)
+	first, err := id.PublishBootstrap(ctx, js, stream, 0, export, staging)
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	// A refresh appends a second generation before the first is purged.
-	end, err := id.publishBootstrap(ctx, js, stream, first, export, staging)
+	end, err := id.PublishBootstrap(ctx, js, stream, first, export, staging)
 	if err != nil {
 		t.Fatalf("second generation: %v", err)
 	}
-	dir, pos, err := id.stageBootstrap(ctx, stream, first, staging, 64<<20)
+	dir, pos, err := id.StageBootstrap(ctx, stream, first, staging, 64<<20)
 	if err != nil || pos != end {
 		t.Fatalf("stage: %d %v", pos, err)
 	}

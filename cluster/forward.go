@@ -10,6 +10,7 @@ import (
 
 	nats "github.com/nats-io/nats.go"
 	"jlite"
+	"jlite/internal/transfer"
 )
 
 const (
@@ -229,7 +230,7 @@ func (r *Runtime) startRPC() {
 }
 
 func (r *Runtime) dialRPC() <-chan struct{} {
-	nc, _, err := connectBroker(r.options.Broker, "_JLITE_REPLY."+r.cfg.NodeID+".rpc")
+	nc, _, err := transfer.ConnectBroker(r.options.Broker, "_JLITE_REPLY."+r.cfg.NodeID+".rpc")
 	if err != nil {
 		return nil
 	}

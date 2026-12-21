@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 func (l *replicationLink) openStandby(ctx context.Context, path string, found bool) error {
@@ -54,7 +55,7 @@ func (l *replicationLink) openStandby(ctx context.Context, path string, found bo
 		return err
 	}
 	// An interrupted receipt can put Zova one envelope ahead of our cursor.
-	if p.Received.HistoryID != l.base.history || p.Received.K < l.number || p.Received.K > l.number+1 || l.number < l.base.number {
+	if p.Received.HistoryID != l.base.History || p.Received.K < l.number || p.Received.K > l.number+1 || l.number < l.base.Number {
 		return jlite.ErrSequenceGap
 	}
 	l.readers, err = zova.OpenPool(active, zova.PoolOptions{ReadOnly: true})
@@ -83,11 +84,14 @@ func (l *replicationLink) verifyReaders(readers *zova.Pool) error {
 	if err != nil {
 		return err
 	}
-	if state.Namespace != l.base.namespace || state.Owner != l.base.owner || state.NodeID != l.base.owner || state.DatabaseID != l.binding.Database {
+	if state.Namespace != l.base.Namespace || state.Owner != l.base.Owner || state.NodeID != l.base.Owner || state.DatabaseID != l.binding.Database {
 		return jlite.ErrIdentityMismatch
 	}
 	return nil
 }
+
+// errBootstrapInvalid marks a downloaded copy that failed verification.
+var errBootstrapInvalid = errors.New("bootstrap copy failed verification")
 
 // install replaces the standby's set with the bootstrap the owner
 // advertises. It builds and verifies a complete isolated set before
@@ -106,8 +110,8 @@ func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
 			if n != nil {
 				l.metrics.rebootstraps.Add(1)
 			}
-		case errors.Is(err, errOversized):
-		case errors.Is(err, errTransfer) || errors.Is(err, errBootstrapInvalid):
+		case errors.Is(err, transfer.ErrOversized):
+		case errors.Is(err, transfer.ErrTransfer) || errors.Is(err, errBootstrapInvalid):
 			l.metrics.verifyFailures.Add(1)
 		}
 	}()
@@ -154,7 +158,7 @@ func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
 // this standby and the envelope stream. It returns a link for the advertised
 // history, and that history's bootstrap stream.
 func (l *replicationLink) candidate(ctx context.Context) (*replicationLink, jetstream.Stream, error) {
-	boot, err := l.js.Stream(ctx, l.base.streamName())
+	boot, err := l.js.Stream(ctx, l.base.StreamName())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -169,7 +173,7 @@ func (l *replicationLink) candidate(ctx context.Context) (*replicationLink, jets
 	if err = c.setBase(); err != nil {
 		return nil, nil, err
 	}
-	if boot, err = c.base.envelopeStream(ctx, l.js); err != nil {
+	if boot, err = c.base.EnvelopeStream(ctx, l.js); err != nil {
 		return nil, nil, err
 	}
 	stream, err := c.stream(ctx)
@@ -194,14 +198,14 @@ func (l *replicationLink) download(ctx context.Context, c *replicationLink, boot
 	if err != nil {
 		return "", err
 	}
-	export, _, err := c.base.stageBootstrap(ctx, boot, c.binding.Start, tmp, int64(max(free/2, 1)))
+	export, _, err := c.base.StageBootstrap(ctx, boot, c.binding.Start, tmp, int64(max(free/2, 1)))
 	switch {
 	case err == nil:
 		return export, nil
-	case errors.Is(err, errOversized):
+	case errors.Is(err, transfer.ErrOversized):
 		// A fresh export would be no smaller. Free disk space instead.
 		return "", fmt.Errorf("%w: half the free disk space", err)
-	case errors.Is(err, errTransfer) || errors.Is(err, jlite.ErrSequenceGap):
+	case errors.Is(err, transfer.ErrTransfer) || errors.Is(err, jlite.ErrSequenceGap):
 		return "", errors.Join(err, l.requestRefresh(ctx, c.binding))
 	}
 	return "", err
@@ -299,7 +303,7 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	if last == l.cursor {
 		if time.Since(l.lastCheck) > time.Second {
 			l.lastCheck = time.Now()
-			boot, err := l.base.envelopeStream(ctx, l.js)
+			boot, err := l.base.EnvelopeStream(ctx, l.js)
 			if err != nil {
 				return false, err
 			}
@@ -314,15 +318,15 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	id := l.envelopes()
-	cursor, err := id.receiveEnvelope(ctx, stream, l.cursor, l.standby, envelopeLimit)
+	cursor, err := id.ReceiveEnvelope(ctx, stream, l.cursor, l.standby, envelopeLimit)
 	if err != nil {
-		if errors.Is(err, errTransfer) {
+		if errors.Is(err, transfer.ErrTransfer) {
 			return false, errors.Join(err, l.requestRefresh(ctx, l.binding))
 		}
 		return false, err
 	}
 	n.mu.Lock()
-	n.status.Received = id.number
+	n.status.Received = id.Number
 	l.changed.Fire()
 	n.mu.Unlock()
 	// Report native receipt independently of application. A failed report
@@ -344,7 +348,7 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if p.Applied != p.Received || p.Applied.K != id.number {
+	if p.Applied != p.Received || p.Applied.K != id.Number {
 		return false, jlite.ErrSequenceGap
 	}
 	n.status.Applied = p.Applied.K
@@ -352,10 +356,10 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	if cursor > jlite.MaxSequence {
 		return false, jlite.ErrSequenceGap
 	}
-	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET cursor=?,received=? WHERE namespace=?", int64(cursor), int64(id.number), id.namespace); err != nil {
+	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET cursor=?,received=? WHERE namespace=?", int64(cursor), int64(id.Number), id.Namespace); err != nil {
 		return false, err
 	}
-	l.cursor, l.number = cursor, id.number
+	l.cursor, l.number = cursor, id.Number
 	return cursor < last, nil
 }
 

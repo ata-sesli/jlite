@@ -16,6 +16,7 @@ import (
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 const authNS = "project:alpha"
@@ -314,7 +315,7 @@ func TestAuthorityLostReplyOutsideDedup(t *testing.T) {
 	one, err := n.Write(ctx, authWrite("one"))
 	testkit.Check(t, err)
 	awaitCut(t, n, one.CommitToken)
-	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.dedup")
+	nc, js, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.dedup")
 	testkit.Check(t, err)
 	defer nc.Close()
 	var once sync.Once
@@ -554,7 +555,7 @@ func TestAuthorityControlLeaderLoss(t *testing.T) {
 	one, err := n.Write(ctx, authWrite("one"))
 	testkit.Check(t, err)
 	awaitCut(t, n, one.CommitToken)
-	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.leader")
+	nc, js, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.leader")
 	testkit.Check(t, err)
 	defer nc.Close()
 	s, err := js.Stream(ctx, controlName)

@@ -16,6 +16,7 @@ import (
 
 	"jlite"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 type failureProcess struct{ Mode, Path, Broker string }
@@ -129,16 +130,16 @@ func TestFailureProcess(t *testing.T) {
 		tmp := filepath.Join(filepath.Dir(l.path), work.Dir)
 		f, err := os.CreateTemp(tmp, "crash-test-*")
 		testkit.Check(t, err)
-		testkit.Check(t, packBootstrap(ctx, filepath.Join(tmp, "data"), f))
+		testkit.Check(t, transfer.PackBootstrap(ctx, filepath.Join(tmp, "data"), f))
 		info, err := f.Stat()
 		testkit.Check(t, err)
-		if info.Size() <= transferChunk {
+		if info.Size() <= transfer.Chunk {
 			t.Fatal("expected multiple frames")
 		}
 		id := l.base
-		id.number = work.Next.Cut
-		err = id.frames(f, streamLimit, func(frame []byte) error {
-			_, err := l.js.Publish(ctx, id.subject(), frame)
+		id.Number = work.Next.Cut
+		err = id.Frames(f, streamLimit, func(frame []byte) error {
+			_, err := l.js.Publish(ctx, id.Subject(), frame)
 			testkit.Check(t, err)
 			return io.EOF
 		})

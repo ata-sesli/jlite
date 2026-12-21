@@ -1,4 +1,4 @@
-package cluster
+package transfer
 
 import (
 	"archive/tar"
@@ -25,7 +25,7 @@ func validBootstrapPath(name string) bool {
 		!strings.ContainsAny(name, "\\\x00") && filepath.IsLocal(name)
 }
 
-func packBootstrap(ctx context.Context, dir string, file *os.File) error {
+func PackBootstrap(ctx context.Context, dir string, file *os.File) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -42,7 +42,7 @@ func packBootstrap(ctx context.Context, dir string, file *os.File) error {
 		}
 		entries++
 		if entries > maxBootstrapEntries || !validBootstrapPath(name) {
-			return errTransfer
+			return ErrTransfer
 		}
 		if d.IsDir() {
 			return w.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeDir, Mode: 0700})
@@ -52,7 +52,7 @@ func packBootstrap(ctx context.Context, dir string, file *os.File) error {
 			return err
 		}
 		if !info.Mode().IsRegular() {
-			return errTransfer
+			return ErrTransfer
 		}
 		if err := w.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0600, Size: info.Size()}); err != nil {
 			return err
@@ -68,16 +68,16 @@ func packBootstrap(ctx context.Context, dir string, file *os.File) error {
 		return err
 	}
 	if entries == 0 {
-		return errTransfer
+		return ErrTransfer
 	}
 	return w.Close()
 }
 
 // publishBootstrap uploads an export of any size. The stream grows to hold it
 // beside the generation it replaces; receivers bound what they accept.
-func (id transferID) publishBootstrap(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, previous uint64, export, staging string) (uint64, error) {
-	if !id.bootstrap {
-		return previous, errTransfer
+func (id ID) PublishBootstrap(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, previous uint64, export, staging string) (uint64, error) {
+	if !id.Bootstrap {
+		return previous, ErrTransfer
 	}
 	f, err := os.CreateTemp(staging, "upload-*")
 	if err != nil {
@@ -85,7 +85,7 @@ func (id transferID) publishBootstrap(ctx context.Context, js jetstream.JetStrea
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	if err := packBootstrap(ctx, export, f); err != nil {
+	if err := PackBootstrap(ctx, export, f); err != nil {
 		return previous, err
 	}
 	size, err := f.Seek(0, io.SeekEnd)
@@ -95,7 +95,7 @@ func (id transferID) publishBootstrap(ctx context.Context, js jetstream.JetStrea
 	if err = id.reserve(ctx, js, stream, size); err != nil {
 		return previous, err
 	}
-	return id.publish(ctx, js, stream, previous, f, math.MaxInt64)
+	return id.Publish(ctx, js, stream, previous, f, math.MaxInt64)
 }
 
 // frameOverhead covers the broker's per-message framing in stored bytes.
@@ -103,8 +103,8 @@ const frameOverhead = 256
 
 // reserve raises the stream's byte limit, if needed, so size payload bytes
 // fit after the messages it already holds.
-func (id transferID) reserve(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, size int64) error {
-	prefix, err := id.prefix()
+func (id ID) reserve(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, size int64) error {
+	prefix, err := id.Prefix()
 	if err != nil {
 		return err
 	}
@@ -112,8 +112,8 @@ func (id transferID) reserve(ctx context.Context, js jetstream.JetStream, stream
 	if err != nil {
 		return err
 	}
-	frames := max(1, (size+transferChunk-1)/transferChunk)
-	need := int64(info.State.Bytes) + size + frames*int64(len(id.subject())+len(prefix)+16+sha256.Size+frameOverhead)
+	frames := max(1, (size+Chunk-1)/Chunk)
+	need := int64(info.State.Bytes) + size + frames*int64(len(id.Subject())+len(prefix)+16+sha256.Size+frameOverhead)
 	cfg := info.Config
 	if cfg.MaxBytes >= need {
 		return nil
@@ -125,9 +125,9 @@ func (id transferID) reserve(ctx context.Context, js jetstream.JetStream, stream
 
 // stageBootstrap verifies the complete transfer before extraction. The
 // returned private directory belongs to the caller and is never activated here.
-func (id transferID) stageBootstrap(ctx context.Context, stream jetstream.Stream, previous uint64, staging string, limit int64) (string, uint64, error) {
-	if !id.bootstrap {
-		return "", previous, errTransfer
+func (id ID) StageBootstrap(ctx context.Context, stream jetstream.Stream, previous uint64, staging string, limit int64) (string, uint64, error) {
+	if !id.Bootstrap {
+		return "", previous, ErrTransfer
 	}
 	f, err := os.CreateTemp(staging, "download-*")
 	if err != nil {
@@ -135,7 +135,7 @@ func (id transferID) stageBootstrap(ctx context.Context, stream jetstream.Stream
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	end, err := id.fetch(ctx, stream, previous, f, limit)
+	end, err := id.Fetch(ctx, stream, previous, f, limit)
 	if err != nil {
 		return "", previous, err
 	}
@@ -168,12 +168,12 @@ func extractBootstrap(ctx context.Context, dir string, src io.Reader, remaining 
 		h, err := r.Next()
 		if err == io.EOF {
 			// archive/tar accepts missing trailers. Require both zero blocks
-			// written by packBootstrap even after a complete final file.
+			// written by PackBootstrap even after a complete final file.
 			if count == 0 || before-bounded.N < 1024 {
-				return errTransfer
+				return ErrTransfer
 			}
 			if n, err := io.CopyN(io.Discard, src, 1); n != 0 || err != io.EOF {
-				return errTransfer
+				return ErrTransfer
 			}
 			return engine.SyncDir(dir)
 		}
@@ -181,13 +181,13 @@ func extractBootstrap(ctx context.Context, dir string, src io.Reader, remaining 
 			return err
 		}
 		if count >= maxBootstrapEntries || !validBootstrapPath(h.Name) || h.Size < 0 || h.Size > remaining {
-			return errTransfer
+			return ErrTransfer
 		}
 		name := filepath.FromSlash(h.Name)
 		switch h.Typeflag {
 		case tar.TypeDir:
 			if h.Size != 0 {
-				return errTransfer
+				return ErrTransfer
 			}
 			if err := root.Mkdir(name, 0700); err != nil {
 				return err
@@ -206,7 +206,7 @@ func extractBootstrap(ctx context.Context, dir string, src io.Reader, remaining 
 			}
 			remaining -= h.Size
 		default:
-			return errTransfer
+			return ErrTransfer
 		}
 	}
 }

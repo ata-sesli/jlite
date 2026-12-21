@@ -13,6 +13,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 // Three independent storage directories and real Raft peers, with a single
@@ -56,7 +57,7 @@ func threeBrokers(t *testing.T) (NodeOptions, []*server.Server) {
 	}
 	o := DefaultNodeOptions()
 	o.Broker.URL, o.Broker.Username, o.Broker.Password = brokers[0].ClientURL(), "test", "password"
-	nc, js, err := connectBroker(o.Broker, "_JLITE_REPLY.setup")
+	nc, js, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.setup")
 	testkit.Check(t, err)
 	defer nc.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)

@@ -13,6 +13,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 // Phase 7 qualification only. No production constructor starts this worker.
@@ -65,7 +66,7 @@ func decisionConfig(r *Runtime) jetstream.StreamConfig {
 	return jetstream.StreamConfig{Name: txStream, Description: clusterSeed(r.cfg) + ":" + r.controller.streamCreated,
 		Subjects: []string{txPrefix + "*"}, Storage: jetstream.FileStorage, Replicas: 3, MaxMsgsPerSubject: 1,
 		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew, DenyDelete: true, DenyPurge: true, MaxMsgSize: txMaxBytes,
-		RePublish: republish(txPrefix + "*")}
+		RePublish: transfer.Republish(txPrefix + "*")}
 }
 
 // listenTx subscribes to the decision stream's notifications on the current
@@ -76,7 +77,7 @@ func (r *Runtime) listenTx(ctx context.Context) error {
 	if r.txSub != nil && r.txSub.IsValid() {
 		return nil
 	}
-	sub, err := r.subscribeControl(ctx, notifySubject(txPrefix+"*"), &r.txChanged)
+	sub, err := r.subscribeControl(ctx, transfer.NotifySubject(txPrefix+"*"), &r.txChanged)
 	if err == nil {
 		r.txSub = sub
 	}

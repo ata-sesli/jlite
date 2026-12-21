@@ -16,6 +16,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 const (
@@ -61,7 +62,7 @@ type replicationLink struct {
 	cfg                     jlite.Config
 	broker                  jlite.ConnectionOptions
 	ctl                     *controller
-	base                    transferID
+	base                    transfer.ID
 	binding                 replicationBinding
 	pending                 string
 	cursor, number          uint64
@@ -112,9 +113,9 @@ func (l *replicationLink) close() (err error) {
 // for the owner, envelopes of the current history for a standby. The flush
 // makes the subscription active before the pass that follows reads state.
 func (l *replicationLink) listen(ctx context.Context, owner bool) error {
-	subject := notifySubject(l.envelopes().subject())
+	subject := transfer.NotifySubject(l.envelopes().Subject())
 	if owner {
-		subject = notifySubject(l.base.ackSubject("*"))
+		subject = transfer.NotifySubject(l.base.AckSubject("*"))
 	}
 	if l.sub != nil && l.sub.Subject == subject && l.sub.IsValid() {
 		return nil
@@ -141,12 +142,12 @@ func (l *replicationLink) connect() error {
 		l.nc.Close()
 	}
 	var err error
-	l.nc, l.js, err = l.base.connect(l.cfg, l.broker)
+	l.nc, l.js, err = l.base.Connect(l.cfg, l.broker)
 	return err
 }
 
 func (l *replicationLink) load() (found bool, err error) {
-	s, err := engine.PrepareSQL(l.ctl.db, "SELECT binding,cursor,received,pending_export FROM replication_work WHERE namespace=?", l.base.namespace)
+	s, err := engine.PrepareSQL(l.ctl.db, "SELECT binding,cursor,received,pending_export FROM replication_work WHERE namespace=?", l.base.Namespace)
 	if err != nil {
 		return false, err
 	}
@@ -166,8 +167,8 @@ func (l *replicationLink) load() (found bool, err error) {
 	if stored.Set != "" && (!strings.HasPrefix(stored.Set, ".generation-") || filepath.Base(stored.Set) != stored.Set) {
 		return false, jlite.ErrIdentityMismatch
 	}
-	if g := l.base.grant; g != nil {
-		if stored.Database != g.Database || stored.Namespace != l.base.namespace {
+	if g := l.base.Grant; g != nil {
+		if stored.Database != g.Database || stored.Namespace != l.base.Namespace {
 			return false, jlite.ErrIdentityMismatch
 		}
 		if stored.Owner != g.Node {
@@ -200,13 +201,13 @@ func (l *replicationLink) load() (found bool, err error) {
 
 func (l *replicationLink) setBase() error {
 	b := l.binding
-	if g := l.base.grant; g != nil && (b.History != g.History || b.Database != g.Database) {
+	if g := l.base.Grant; g != nil && (b.History != g.History || b.Database != g.Database) {
 		return jlite.ErrIdentityMismatch
 	}
-	if b.Namespace != l.base.namespace || b.Owner != l.base.owner || !jlite.ValidID(b.History) || b.Database == "" || b.Created == "" || b.Cut >= jlite.MaxSequence {
+	if b.Namespace != l.base.Namespace || b.Owner != l.base.Owner || !jlite.ValidID(b.History) || b.Database == "" || b.Created == "" || b.Cut >= jlite.MaxSequence {
 		return jlite.ErrIdentityMismatch
 	}
-	l.base.history, l.base.number = b.History, b.Cut
+	l.base.History, l.base.Number = b.History, b.Cut
 	return nil
 }
 
@@ -215,11 +216,11 @@ func (l *replicationLink) save() error {
 	if err != nil {
 		return err
 	}
-	l.number = l.base.number
+	l.number = l.base.Number
 	if l.previousBinding != "" {
-		return engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET binding=?,cursor=0,received=?,pending_export=? WHERE namespace=? AND binding=?", string(data), int64(l.number), l.pending, l.base.namespace, l.previousBinding)
+		return engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET binding=?,cursor=0,received=?,pending_export=? WHERE namespace=? AND binding=?", string(data), int64(l.number), l.pending, l.base.Namespace, l.previousBinding)
 	}
-	return engine.ExecuteSQL(l.ctl.db, "INSERT INTO replication_work VALUES(?,?,0,?,?)", l.base.namespace, string(data), int64(l.number), l.pending)
+	return engine.ExecuteSQL(l.ctl.db, "INSERT INTO replication_work VALUES(?,?,0,?,?)", l.base.Namespace, string(data), int64(l.number), l.pending)
 }
 
 func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) {
@@ -235,7 +236,7 @@ func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) 
 	l := &replicationLink{
 		policy: a.Policy, refreshBytes: streamLimit / 4, path: path, replicas: a.Replicas, acks: make(map[string]standbyAck),
 		cfg: cfg, revision: revision, broker: r.options.Broker, ctl: r.controller, metrics: r.metrics,
-		base: transferID{namespace: a.Namespace, owner: a.Owner, history: "initial", epoch: p.OwnershipEpoch, bootstrap: true, grant: p.Grant},
+		base: transfer.ID{Namespace: a.Namespace, Owner: a.Owner, History: "initial", Epoch: p.OwnershipEpoch, Bootstrap: true, Grant: p.Grant},
 		done: make(chan struct{}), notify: make(chan struct{}, 1),
 	}
 	if r.options.RefreshBytes != 0 {
@@ -257,7 +258,7 @@ func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) 
 		if err != nil {
 			return nil, errors.Join(err, l.close())
 		}
-		l.base.replicas = s.CachedInfo().Config.Replicas
+		l.base.Replicas = s.CachedInfo().Config.Replicas
 	}
 	if a.Owner == r.cfg.NodeID {
 		n.status.Role = "owner"
@@ -307,22 +308,22 @@ func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) 
 		return nil, err
 	}
 	n.status.BootstrapCut = l.binding.Cut
-	n.status.HistoryID = l.base.history
+	n.status.HistoryID = l.base.History
 	worker, stop := context.WithCancel(context.Background())
 	l.cancel = stop
 	go n.replicate(worker)
 	return n, nil
 }
 
-func (l *replicationLink) envelopes() transferID {
+func (l *replicationLink) envelopes() transfer.ID {
 	id := l.base
-	id.bootstrap = false
-	id.number = l.number + 1
+	id.Bootstrap = false
+	id.Number = l.number + 1
 	return id
 }
 
 func (l *replicationLink) stream(ctx context.Context) (jetstream.Stream, error) {
-	s, err := l.envelopes().envelopeStream(ctx, l.js)
+	s, err := l.envelopes().EnvelopeStream(ctx, l.js)
 	if err != nil {
 		return nil, err
 	}

@@ -10,6 +10,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"jlite"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 func TestRuntimeNativeStandbys(t *testing.T) {
@@ -94,13 +95,13 @@ func TestRuntimeNativeStandbys(t *testing.T) {
 	read(other, seq, "offline")
 	status, err := owner.Status(ns)
 	testkit.Check(t, err)
-	id := transferID{namespace: ns, owner: "owner", epoch: jlite.OwnershipEpoch, number: 1, history: status.HistoryID}
-	nc, js, err := id.connect(testkit.Config(), o.Broker)
+	id := transfer.ID{Namespace: ns, Owner: "owner", Epoch: jlite.OwnershipEpoch, Number: 1, History: status.HistoryID}
+	nc, js, err := id.Connect(testkit.Config(), o.Broker)
 	testkit.Check(t, err)
 	defer nc.Close()
 	testkit.Check(t, replica.Close())
 	testkit.Check(t, owner.Close())
-	testkit.Check(t, js.DeleteStream(t.Context(), id.streamName()))
+	testkit.Check(t, js.DeleteStream(t.Context(), id.StreamName()))
 	transferStream(t, js, id)
 	for _, node := range []string{"owner", "replica"} {
 		cfg.NodeID = node

@@ -351,7 +351,7 @@ func (l *replicationLink) openSource(ctx context.Context, w *engine.Writer, path
 			return jlite.ErrIdentityMismatch
 		}
 	}
-	err = w.Locked(func(db *zova.DB) (err error) {
+	err = w.Reopen(func(db *zova.DB) (err error) {
 		l.producer, err = startNativeProducer(db, path)
 		return err
 	})

@@ -60,8 +60,7 @@ func (w *Writer) PrepareTx(id zova.PreparedXID, batch []jlite.Mutation, history 
 		}
 		if err = w.txMutate(batch); err != nil {
 			if rollback := w.db.Rollback(); rollback != nil {
-				w.failed = errors.Join(err, rollback)
-				return "", false, w.failed
+				return "", false, w.fail(errors.Join(err, rollback))
 			}
 			// A row rejection is deterministic: vote no rather than retry.
 			if errors.Is(err, jlite.ErrSequenceExhausted) || errors.Is(err, jlite.ErrRowExists) || errors.Is(err, jlite.ErrRowNotFound) {
@@ -93,19 +92,19 @@ func (w *Writer) PrepareTx(id zova.PreparedXID, batch []jlite.Mutation, history 
 }
 
 func (w *Writer) txMutate(batch []jlite.Mutation) error {
-	state, err := ReadState(w.db)
+	sequence, err := w.sequence()
 	if err != nil {
 		return err
 	}
-	if state.Sequence >= jlite.MaxSequence {
+	if sequence >= jlite.MaxSequence {
 		return jlite.ErrSequenceExhausted
 	}
 	for _, m := range batch {
-		if err = applyMutation(w.db, w.schema, m); err != nil {
+		if err = w.applyMutation(m); err != nil {
 			return err
 		}
 	}
-	return w.advanceSequence(state.Sequence + 1)
+	return w.advanceSequence(sequence + 1)
 }
 
 // ResolveTx applies the decision to a prepared transaction and returns the

@@ -27,13 +27,26 @@ type WriterMetrics struct {
 // main. Transaction calls are serialized on each write handle; reads use
 // read-only handles and never wait for a batch.
 type Writer struct {
-	txHeld  bool
 	managed bool
-	mu      sync.Mutex
-	db      *zova.DB
-	lock    *os.File
-	path    string
-	cfg     jlite.Config
+	// mu serializes use of the handle and excludes commits.
+	mu sync.Mutex
+	// admitMu guards admission so Admit never waits for a commit. The
+	// flags change under mu and admitMu, so either reads them; the pending
+	// counts change under admitMu alone. Lock order: mu, then admitMu.
+	admitMu      sync.Mutex
+	txHeld       bool
+	closing      bool
+	draining     bool
+	failed       error
+	pendingCount int
+	pendingBytes int
+
+	db   *zova.DB
+	lock *os.File
+	path string
+	cfg  jlite.Config
+	// stmts caches the handle's prepared statements by SQL; guarded by mu.
+	stmts map[string]*zova.Stmt
 	// schema is written under mu and schemaMu, and read under either.
 	schema   NamespaceSchema
 	schemaMu sync.RWMutex
@@ -47,12 +60,7 @@ type Writer struct {
 	queue             chan *QueuedWrite
 	stop              chan struct{}
 	done              chan struct{}
-	closing           bool
-	draining          bool
-	failed            error
 	closeErr          error
-	pendingCount      int
-	pendingBytes      int
 
 	// changed fires on each commit of main or a store.
 	changed Broadcast
@@ -175,8 +183,8 @@ func (w *Writer) Admit(ctx context.Context, r jlite.WriteRequest) (*QueuedWrite,
 		}
 		return c.Admit(ctx, r)
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.admitMu.Lock()
+	defer w.admitMu.Unlock()
 	if err := w.available(); err != nil {
 		return nil, err
 	}
@@ -198,7 +206,7 @@ func (w *Writer) Admit(ctx context.Context, r jlite.WriteRequest) (*QueuedWrite,
 	if err := r.Validate(w.cfg.Limits); err != nil {
 		return nil, err
 	}
-	if err := w.schema.CheckMutations(r.Mutations); err != nil {
+	if err := w.LiveSchema().CheckMutations(r.Mutations); err != nil {
 		return nil, err
 	}
 	wire, err := json.Marshal(r)
@@ -237,6 +245,16 @@ func (w *Writer) Locked(fn func(db *zova.DB) error) error {
 	return fn(w.db)
 }
 
+// Reopen runs fn like Locked on a handle holding no cached statement, as
+// Zova calls that reopen the connection, such as enabling replication,
+// require.
+func (w *Writer) Reopen(fn func(db *zova.DB) error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.clearStmts()
+	return fn(w.db)
+}
+
 // Serving runs fn like Locked, with the schema, if the writer is available.
 func (w *Writer) Serving(fn func(db *zova.DB, schema NamespaceSchema) error) error {
 	w.mu.Lock()
@@ -260,18 +278,40 @@ func (w *Writer) TxHeldLocked() bool { return w.txHeld }
 
 // SetTxHeldLocked records whether a prepared transaction holds main. The
 // caller holds the writer lock.
-func (w *Writer) SetTxHeldLocked(held bool) { w.txHeld = held }
+func (w *Writer) SetTxHeldLocked(held bool) {
+	w.admitMu.Lock()
+	w.txHeld = held
+	w.admitMu.Unlock()
+}
 
 // SetTxHeld records under the lock that a prepared transaction holds main.
 func (w *Writer) SetTxHeld(held bool) {
 	w.mu.Lock()
-	w.txHeld = held
+	w.SetTxHeldLocked(held)
 	w.mu.Unlock()
 }
 
-// BusyLocked reports a draining writer or one with queued writes. The
+// HoldLocked records that a prepared transaction holds main unless the
+// writer drains or holds admitted writes, and reports whether it did. The
 // caller holds the writer lock.
-func (w *Writer) BusyLocked() bool { return w.draining || w.pendingCount != 0 }
+func (w *Writer) HoldLocked() bool {
+	w.admitMu.Lock()
+	defer w.admitMu.Unlock()
+	if w.draining || w.pendingCount != 0 {
+		return false
+	}
+	w.txHeld = true
+	return true
+}
+
+// fail records the failure that stops the writer and returns it. The
+// caller holds the writer lock.
+func (w *Writer) fail(err error) error {
+	w.admitMu.Lock()
+	w.failed = err
+	w.admitMu.Unlock()
+	return err
+}
 
 // Drain refuses new writes to main and its stores; queued writes still run.
 func (w *Writer) Drain() {
@@ -306,13 +346,12 @@ func (w *Writer) Status(replication bool) (s WriterStatus, err error) {
 		s.Stores, err = ReadStoreProgress(w.db, w.schema)
 	}
 	s.SchemaVersion, s.Draining = w.schema.Version, w.draining
-	s.PendingOperations, s.PendingBytes, s.Failed = w.pendingCount, w.pendingBytes, w.failed
-	for _, c := range w.storeWriters() {
-		c.mu.Lock()
+	for _, c := range append([]*Writer{w}, w.storeWriters()...) {
+		c.admitMu.Lock()
 		s.PendingOperations += c.pendingCount
 		s.PendingBytes += c.pendingBytes
 		s.Failed = errors.Join(s.Failed, c.failed)
-		c.mu.Unlock()
+		c.admitMu.Unlock()
 	}
 	return s, err
 }
@@ -339,10 +378,12 @@ func (w *Writer) DB() *zova.DB { return w.db }
 
 func (w *Writer) stopAdmission() {
 	w.mu.Lock()
+	w.admitMu.Lock()
 	if !w.closing {
 		w.closing = true
 		close(w.stop)
 	}
+	w.admitMu.Unlock()
 	for _, c := range w.storeWriters() {
 		c.stopAdmission()
 	}
@@ -453,10 +494,16 @@ func (w *Writer) run() {
 		}
 		w.mu.Lock()
 		outcomes := w.applyBatch(batch)
-		w.Signal()
-		for i, q := range batch {
+		// Release admission before the signal: WaitIdle reads the pending
+		// count and the change channel together under admitMu.
+		w.admitMu.Lock()
+		for _, q := range batch {
 			w.pendingCount--
 			w.pendingBytes -= q.bytes
+		}
+		w.admitMu.Unlock()
+		w.Signal()
+		for i, q := range batch {
 			q.reply <- outcomes[i]
 		}
 		w.mu.Unlock()
@@ -481,7 +528,7 @@ func (w *Writer) applyBatch(batch []*QueuedWrite) []writeOutcome {
 		// CWAL can refuse the first mutation after BEGIN succeeds.
 		// Only a cleanly aborted batch is safe to retry on this handle.
 		if !clean {
-			w.failed = err
+			w.fail(err)
 			break
 		}
 		if ZovaStatus(err) == zova.StatusConflict {
@@ -500,7 +547,7 @@ func (w *Writer) applyBatch(batch []*QueuedWrite) []writeOutcome {
 			}
 			return outcomes
 		}
-		w.failed = err
+		w.fail(err)
 	}
 	for i := range outcomes {
 		outcomes[i] = writeOutcome{err: errors.Join(jlite.ErrWriterFailed, err)}
@@ -553,7 +600,7 @@ func (w *Writer) applyRequest(r jlite.WriteRequest) (rejected, err error) {
 		if w.store != nil {
 			err = w.applyStore(m)
 		} else {
-			err = applyMutation(w.db, w.schema, m)
+			err = w.applyMutation(m)
 		}
 		if err != nil {
 			if !relational || !rejectsRequest(err) {
@@ -573,20 +620,14 @@ func (w *Writer) applyRequest(r jlite.WriteRequest) (rejected, err error) {
 }
 
 func (w *Writer) mutateBatch(batch []*QueuedWrite, outcomes []writeOutcome) error {
-	var state WriterState
-	var err error
-	if w.store == nil {
-		state, err = ReadState(w.db)
-	} else {
-		state.Sequence, err = MemberSequence(w.db, *w.store)
-	}
+	sequence, err := w.sequence()
 	if err != nil {
 		return err
 	}
-	initial := state.Sequence
+	initial := sequence
 	for i, q := range batch {
 		r := q.request
-		stored, found, err := findStoredWrite(w.db, w.ledger("jlite_requests"), r)
+		stored, found, err := w.findStoredWrite(r)
 		if err != nil {
 			return err
 		}
@@ -595,11 +636,11 @@ func (w *Writer) mutateBatch(batch []*QueuedWrite, outcomes []writeOutcome) erro
 			outcomes[i].replay = true
 			continue
 		}
-		if r.RequestEpoch != state.Sequence/jlite.RequestWindow {
+		if r.RequestEpoch != sequence/jlite.RequestWindow {
 			outcomes[i].err = jlite.ErrRequestEpoch
 			continue
 		}
-		if state.Sequence == jlite.MaxSequence {
+		if sequence == jlite.MaxSequence {
 			outcomes[i].err = jlite.ErrSequenceExhausted
 			continue
 		}
@@ -615,22 +656,21 @@ func (w *Writer) mutateBatch(batch []*QueuedWrite, outcomes []writeOutcome) erro
 		if err != nil {
 			return err
 		}
-		seq := int64(state.Sequence + 1)
-		if err := ExecuteSQL(w.db, "INSERT INTO "+w.ledger("jlite_requests")+" VALUES(?,?,?)", requestKey(r), fingerprint, seq); err != nil {
+		if err := w.exec("INSERT INTO "+w.ledger("jlite_requests")+" VALUES(?,?,?)", requestKey(r), fingerprint, int64(sequence+1)); err != nil {
 			return err
 		}
-		state.Sequence++
-		outcomes[i].result = jlite.WriteResult{Namespace: w.namespace, Sequence: state.Sequence}
+		sequence++
+		outcomes[i].result = jlite.WriteResult{Namespace: w.namespace, Sequence: sequence}
 	}
-	if initial == state.Sequence {
+	if initial == sequence {
 		return nil
 	}
-	return w.advanceSequence(state.Sequence)
+	return w.advanceSequence(sequence)
 }
 
 func (w *Writer) advanceSequence(sequence uint64) error {
 	if sequence > jlite.RequestWindow {
-		if err := ExecuteSQL(w.db, "DELETE FROM "+w.ledger("jlite_requests")+" WHERE sequence<=?", int64(sequence-jlite.RequestWindow)); err != nil {
+		if err := w.exec("DELETE FROM "+w.ledger("jlite_requests")+" WHERE sequence<=?", int64(sequence-jlite.RequestWindow)); err != nil {
 			return err
 		}
 	}
@@ -638,7 +678,7 @@ func (w *Writer) advanceSequence(sequence uint64) error {
 	if w.store != nil {
 		progress = w.ledger("jlite_progress")
 	}
-	return ExecuteSQL(w.db, "UPDATE "+progress+" SET sequence=? WHERE singleton=1", int64(sequence))
+	return w.exec("UPDATE "+progress+" SET sequence=? WHERE singleton=1", int64(sequence))
 }
 
 // ledger names a bookkeeping table of the member this writer writes.
@@ -802,7 +842,9 @@ func (w *Writer) State() (WriterState, error) {
 		return WriterState{}, err
 	}
 	s, err := ReadState(w.db)
+	w.admitMu.Lock()
 	s.PendingOperations, s.PendingBytes = w.pendingCount, w.pendingBytes
+	w.admitMu.Unlock()
 	return s, err
 }
 
@@ -834,9 +876,9 @@ func (w *Writer) finishCommit(out []writeOutcome) {
 // write, failing when the writer does.
 func (w *Writer) WaitIdle(ctx context.Context) error {
 	for {
-		w.mu.Lock()
+		w.admitMu.Lock()
 		pending, changed, err := w.pendingCount, w.Changes(), w.available()
-		w.mu.Unlock()
+		w.admitMu.Unlock()
 		if err != nil {
 			return err
 		}

@@ -339,18 +339,99 @@ func clearSet(main string) error {
 	return SyncDir(dir)
 }
 
-// applyMutation applies one mutation inside the caller's transaction.
-func applyMutation(db *zova.DB, schema NamespaceSchema, m jlite.Mutation) error {
+// applyMutation applies one mutation inside the writer's transaction.
+func (w *Writer) applyMutation(m jlite.Mutation) error {
 	if m.Table != "" {
-		return schema.applyRow(db, m)
+		return w.schema.applyRow(w, m)
 	}
 	switch m.Operation {
 	case jlite.Put:
-		return ExecuteSQL(db, "INSERT INTO jlite_records(key,value) VALUES(?,coalesce(?,x'')) ON CONFLICT(key) DO UPDATE SET value=excluded.value", m.Key, m.Value)
+		return w.exec("INSERT INTO jlite_records(key,value) VALUES(?,coalesce(?,x'')) ON CONFLICT(key) DO UPDATE SET value=excluded.value", m.Key, m.Value)
 	case jlite.Delete:
-		return ExecuteSQL(db, "DELETE FROM jlite_records WHERE key=?", m.Key)
+		return w.exec("DELETE FROM jlite_records WHERE key=?", m.Key)
 	}
 	return fmt.Errorf("%w: unsupported operation", jlite.ErrInvalidRequest)
+}
+
+// maxCachedStatements bounds a writer's statement cache; row writes name
+// their columns, so a table can produce many statements.
+const maxCachedStatements = 128
+
+// withStmt runs fn on the handle's statement for sql with args bound,
+// prepared on first use, then resets it so it keeps no read snapshot or
+// bound value. The caller holds mu. Closing the handle finalizes them;
+// Reopen drops them first.
+func (w *Writer) withStmt(sql string, args []any, fn func(*zova.Stmt) error) (err error) {
+	s := w.stmts[sql]
+	if s == nil {
+		if s, err = w.db.Prepare(sql); err != nil {
+			return err
+		}
+		if len(w.stmts) < maxCachedStatements {
+			if w.stmts == nil {
+				w.stmts = make(map[string]*zova.Stmt)
+			}
+			w.stmts[sql] = s
+		} else {
+			defer func() { err = errors.Join(err, s.Close()) }()
+		}
+	}
+	if err = bindSQL(s, args); err == nil {
+		err = fn(s)
+	}
+	// Reset repeats a failed step's error; report it once.
+	if reset := errors.Join(s.Reset(), s.ClearBindings()); err == nil {
+		err = reset
+	}
+	return err
+}
+
+// clearStmts finalizes the cached statements after a schema change, which
+// can leave some naming tables that are gone. Each was reset after use, and
+// Zova releases a statement even when finalizing reports an error, so there
+// is nothing to report. The caller holds mu.
+func (w *Writer) clearStmts() {
+	for _, s := range w.stmts {
+		_ = s.Close()
+	}
+	clear(w.stmts)
+}
+
+// exec runs a mutation through the writer's statement cache.
+func (w *Writer) exec(sql string, args ...any) error {
+	return w.withStmt(sql, args, stepDone)
+}
+
+// exists reports through the statement cache whether the query returns a row.
+func (w *Writer) exists(sql string, args ...any) (found bool, err error) {
+	err = w.withStmt(sql, args, func(s *zova.Stmt) error {
+		step, err := s.Step()
+		found = step == zova.StepRow
+		return err
+	})
+	return found, err
+}
+
+// sequence reads the last sequence of the member the writer writes.
+func (w *Writer) sequence() (uint64, error) {
+	if w.store == nil {
+		var state WriterState
+		err := w.withStmt(stateSQL, nil, func(s *zova.Stmt) (err error) {
+			state, err = scanState(s)
+			return err
+		})
+		return state.Sequence, err
+	}
+	var v int64
+	var found bool
+	err := w.withStmt("SELECT sequence FROM "+w.ledger("jlite_progress")+" WHERE singleton=1", nil, func(s *zova.Stmt) (err error) {
+		v, found, err = scanInt(s)
+		return err
+	})
+	if err == nil && (!found || v < 0) {
+		err = jlite.ErrIdentityMismatch
+	}
+	return uint64(v), err
 }
 
 // PrepareSQL prepares sql with args bound.
@@ -359,6 +440,14 @@ func PrepareSQL(db *zova.DB, sql string, args ...any) (*zova.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = bindSQL(s, args); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	return s, nil
+}
+
+// bindSQL binds args to s's parameters in order.
+func bindSQL(s *zova.Stmt, args []any) (err error) {
 	for i, arg := range args {
 		switch v := arg.(type) {
 		case string:
@@ -375,11 +464,10 @@ func PrepareSQL(db *zova.DB, sql string, args ...any) (*zova.Stmt, error) {
 			err = errors.New("unsupported SQL argument")
 		}
 		if err != nil {
-			_ = s.Close()
-			return nil, err
+			return err
 		}
 	}
-	return s, nil
+	return nil
 }
 
 // ExecuteSQL runs sql with args bound to completion.
@@ -389,6 +477,11 @@ func ExecuteSQL(db *zova.DB, sql string, args ...any) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
+	return stepDone(s)
+}
+
+// stepDone runs a mutation statement to completion.
+func stepDone(s *zova.Stmt) error {
 	step, err := s.Step()
 	if err == nil && step != zova.StepDone {
 		err = errors.New("SQL mutation did not complete")
@@ -396,14 +489,21 @@ func ExecuteSQL(db *zova.DB, sql string, args ...any) (err error) {
 	return err
 }
 
+const stateSQL = `SELECT version,namespace,node,owner,database_id,sequence,schema
+ FROM jlite_state WHERE singleton=1`
+
 // ReadState reads the namespace's durable state.
 func ReadState(db *zova.DB) (state WriterState, err error) {
-	s, err := PrepareSQL(db, `SELECT version,namespace,node,owner,database_id,sequence,schema
- FROM jlite_state WHERE singleton=1`)
+	s, err := PrepareSQL(db, stateSQL)
 	if err != nil {
 		return state, fmt.Errorf("%w: %v", jlite.ErrIdentityMismatch, err)
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
+	return scanState(s)
+}
+
+// scanState reads the state row of a statement running stateSQL.
+func scanState(s *zova.Stmt) (state WriterState, err error) {
 	step, err := s.Step()
 	if err != nil {
 		return state, err
@@ -444,28 +544,28 @@ func ReadState(db *zova.DB) (state WriterState, err error) {
 	return state, nil
 }
 
-func findStoredWrite(db *zova.DB, ledger string, request jlite.WriteRequest) (stored jlite.StoredWrite, found bool, err error) {
-	s, err := PrepareSQL(db, "SELECT fingerprint,sequence FROM "+ledger+" WHERE request_id=?", requestKey(request))
-	if err != nil {
-		return stored, false, err
-	}
-	defer func() { err = errors.Join(err, s.Close()) }()
-	step, err := s.Step()
-	if err != nil || step == zova.StepDone {
-		return stored, false, err
-	}
-	fingerprint, ok, err := s.ColumnText(0)
-	if err != nil {
-		return stored, false, err
-	}
-	if !ok {
-		return stored, false, jlite.ErrIdentityMismatch
-	}
-	seq, err := s.ColumnInt64(1)
-	if err != nil {
-		return stored, false, err
-	}
-	return jlite.StoredWrite{RequestID: request.RequestID, RequestEpoch: request.RequestEpoch, Fingerprint: fingerprint, Result: jlite.WriteResult{Namespace: request.Namespace, Sequence: uint64(seq)}}, true, nil
+// findStoredWrite looks the request up in the ledger of the writer's member.
+func (w *Writer) findStoredWrite(request jlite.WriteRequest) (stored jlite.StoredWrite, found bool, err error) {
+	err = w.withStmt("SELECT fingerprint,sequence FROM "+w.ledger("jlite_requests")+" WHERE request_id=?", []any{requestKey(request)}, func(s *zova.Stmt) error {
+		step, err := s.Step()
+		if err != nil || step == zova.StepDone {
+			return err
+		}
+		fingerprint, ok, err := s.ColumnText(0)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return jlite.ErrIdentityMismatch
+		}
+		seq, err := s.ColumnInt64(1)
+		if err != nil {
+			return err
+		}
+		stored, found = jlite.StoredWrite{RequestID: request.RequestID, RequestEpoch: request.RequestEpoch, Fingerprint: fingerprint, Result: jlite.WriteResult{Namespace: request.Namespace, Sequence: uint64(seq)}}, true
+		return nil
+	})
+	return stored, found, err
 }
 
 // SyncDir syncs the directory at path, making its entries durable.

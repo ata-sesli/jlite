@@ -33,19 +33,21 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 			if d.Decision != "" || p.PrepareToken != "" {
 				return engine.ErrTxInvariant
 			}
-			if h.Key != "" || w.BusyLocked() {
+			// The hold closes admission at once: no write may queue between
+			// this check and the prepare.
+			if h.Key != "" || !w.HoldLocked() {
 				p.Rejected = true
 				return nil
 			}
 			h = txHold{Key: d.key(), Database: status.DatabaseID, History: status.HistoryID, Revision: n.link.revision}
 			data, err := json.Marshal(h)
+			if err == nil {
+				err = engine.ExecuteSQL(c.db, "INSERT INTO transaction_work VALUES(?,?)", "hold."+w.Name(), string(data))
+			}
 			if err != nil {
+				w.SetTxHeldLocked(false)
 				return err
 			}
-			if err = engine.ExecuteSQL(c.db, "INSERT INTO transaction_work VALUES(?,?)", "hold."+w.Name(), string(data)); err != nil {
-				return err
-			}
-			w.SetTxHeldLocked(true)
 		}
 		if h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != n.link.revision ||
 			p.Database != "" && (h.Database != p.Database || h.History != p.History) {

@@ -135,16 +135,16 @@ func keyClause(t jlite.TableSpec, cells map[string]any) (string, []any) {
 
 // applyRow applies one relational mutation. ErrRowExists and ErrRowNotFound
 // reject only the request; every other error is a storage failure.
-func (s NamespaceSchema) applyRow(db *zova.DB, m jlite.Mutation) error {
+func (s NamespaceSchema) applyRow(w *Writer, m jlite.Mutation) error {
 	t, cells, err := s.CheckRow(m)
 	if err != nil {
 		return err
 	}
 	where, keyArgs := keyClause(t, cells)
 	if m.Operation == jlite.Delete {
-		return ExecuteSQL(db, "DELETE FROM "+quoted(t.Name)+" WHERE "+where, keyArgs...)
+		return w.exec("DELETE FROM "+quoted(t.Name)+" WHERE "+where, keyArgs...)
 	}
-	found, err := Exists(db, "SELECT 1 FROM "+quoted(t.Name)+" WHERE "+where, keyArgs...)
+	found, err := w.exists("SELECT 1 FROM "+quoted(t.Name)+" WHERE "+where, keyArgs...)
 	if err != nil {
 		return err
 	}
@@ -164,7 +164,7 @@ func (s NamespaceSchema) applyRow(db *zova.DB, m jlite.Mutation) error {
 				names, marks, args = append(names, quoted(c.Name)), append(marks, "?"), append(args, v)
 			}
 		}
-		return ExecuteSQL(db, "INSERT INTO "+quoted(t.Name)+"("+strings.Join(names, ",")+") VALUES("+strings.Join(marks, ",")+")", args...)
+		return w.exec("INSERT INTO "+quoted(t.Name)+"("+strings.Join(names, ",")+") VALUES("+strings.Join(marks, ",")+")", args...)
 	}
 	var sets []string
 	var args []any
@@ -176,7 +176,7 @@ func (s NamespaceSchema) applyRow(db *zova.DB, m jlite.Mutation) error {
 	if len(sets) == 0 {
 		return nil // an upsert of only the key leaves an existing row as it is
 	}
-	return ExecuteSQL(db, "UPDATE "+quoted(t.Name)+" SET "+strings.Join(sets, ",")+" WHERE "+where, append(args, keyArgs...)...)
+	return w.exec("UPDATE "+quoted(t.Name)+" SET "+strings.Join(sets, ",")+" WHERE "+where, append(args, keyArgs...)...)
 }
 
 // readRow reads one row by primary key and the applied sequence in one

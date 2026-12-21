@@ -419,6 +419,11 @@ func SelectInt(db *zova.DB, query string, args ...any) (value int64, found bool,
 		return 0, false, err
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
+	return scanInt(s)
+}
+
+// scanInt reads the first column of a statement's first row as SelectInt does.
+func scanInt(s *zova.Stmt) (value int64, found bool, err error) {
 	step, err := s.Step()
 	if err != nil || step != zova.StepRow {
 		return 0, false, err

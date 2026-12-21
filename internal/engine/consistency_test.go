@@ -20,7 +20,9 @@ func TestConsistencyTokenFailureAfterCommit(t *testing.T) {
 	if !errors.Is(err, jlite.ErrTokenUnavailable) || got.Sequence != 1 || got.CommitToken != "" {
 		t.Fatalf("missing token: %+v %v", got, err)
 	}
-	testkit.Check(t, w.db.EnableReplication(zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure}))
+	testkit.Check(t, w.Reopen(func(db *zova.DB) error {
+		return db.EnableReplication(zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure})
+	}))
 	retry, err := w.Write(t.Context(), testkit.Write())
 	testkit.Check(t, err)
 	if retry.Sequence != 1 || retry.CommitToken == "" {

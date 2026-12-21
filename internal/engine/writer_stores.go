@@ -93,10 +93,14 @@ func (w *Writer) storeWriters() []*Writer {
 
 // setDraining closes admission on every member's writer. The caller holds w.mu.
 func (w *Writer) setDraining() {
+	w.admitMu.Lock()
 	w.draining = true
+	w.admitMu.Unlock()
 	for _, c := range w.storeWriters() {
 		c.mu.Lock()
+		c.admitMu.Lock()
 		c.draining = true
+		c.admitMu.Unlock()
 		c.mu.Unlock()
 	}
 }

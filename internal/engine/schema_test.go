@@ -138,7 +138,7 @@ func TestWriterReadsDoNotWaitForBatch(t *testing.T) {
 	// Hold the writer as a batch does, with an uncommitted change.
 	w.mu.Lock()
 	testkit.Check(t, w.db.BeginPreparable(w.scope))
-	testkit.Check(t, applyMutation(w.db, w.schema, jlite.Mutation{Operation: jlite.Put, Key: "document", Value: []byte("uncommitted")}))
+	testkit.Check(t, w.applyMutation(jlite.Mutation{Operation: jlite.Put, Key: "document", Value: []byte("uncommitted")}))
 	read := make(chan jlite.ReadResult, 1)
 	go func() {
 		got, err := w.Get(jlite.ReadRequest{Namespace: "project:alpha", Key: "document"})

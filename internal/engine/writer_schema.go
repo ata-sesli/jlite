@@ -253,8 +253,7 @@ func (w *Writer) retryConflicts(commit func() (clean bool, err error)) error {
 			return nil
 		}
 		if !clean {
-			w.failed = err
-			return err
+			return w.fail(err)
 		}
 		if ZovaStatus(err) != zova.StatusConflict || attempt >= conflictRetries {
 			return err
@@ -269,6 +268,7 @@ func (w *Writer) installSchema(target NamespaceSchema) (result jlite.SchemaResul
 	w.schemaMu.Lock()
 	w.schema = target
 	w.schemaMu.Unlock()
+	w.clearStmts()
 	w.trackingRevisions.Add(1)
 	w.Signal()
 	result.Version = target.Version

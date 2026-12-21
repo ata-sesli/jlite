@@ -159,8 +159,8 @@ func (n *Node) Get(r jlite.ReadRequest) (jlite.ReadResult, error) {
 				return err
 			}
 			// A store added to the namespace arrives with the cut that
-			// adds it, before any write to it.
-			if st := engine.ReadMember(r); st.Role != "" && r.MinSequence > 0 && !slices.Contains(s.Stores, st) {
+			// adds it, before any write to it. A removed one fails below.
+			if st := engine.ReadMember(r); st.Role != "" && r.MinSequence > 0 && !slices.Contains(s.Stores, st) && !slices.Contains(s.Removed, st) {
 				return jlite.ErrNotApplied
 			}
 			result, err = engine.ReadLocal(db, s, r, n.link.cfg.Limits)

@@ -62,11 +62,12 @@ func (r *Runtime) AddStores(ctx context.Context, namespace string, stores []jlit
 // are skipped, so a retry after a lost reply changes nothing. A removed
 // store's data is gone: writes and reads naming it fail with
 // ErrInvalidRequest, and the store's request ledger goes with it. Its
-// accepted writes finish first. The owner's file stays beside main until
-// the store is added again.
+// accepted writes finish first. The owner deletes the store's file the
+// next time it opens the namespace, once no handle holds it.
 //
 // A replicated namespace's history ends the store's stream at the owner's
-// next cut; standbys delete their copies as they apply it. Adding the same
+// next cut; standbys delete their copies as they apply it, and once they
+// have applied the removal fail reads naming the store at once. Adding the same
 // store back fails until that cut. Like AddStores, the call returns after
 // confirmation and the namespace's acknowledgement policy, and waits out a
 // pending distributed transaction on the namespace. A call that fails after

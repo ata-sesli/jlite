@@ -135,6 +135,9 @@ func openWriterDB(path, namespace string, cfg jlite.Config, schema NamespaceSche
 	if err == nil {
 		schema, err = checkState(db, namespace, cfg, schema)
 	}
+	if err == nil && !created {
+		err = dropUnbound(db, absolute)
+	}
 	if err == nil && restored {
 		if err = os.Remove(restoring); err == nil {
 			err = SyncDir(filepath.Dir(absolute))
@@ -148,6 +151,36 @@ func openWriterDB(path, namespace string, cfg jlite.Config, schema NamespaceSche
 		return nil, nil, "", schema, err
 	}
 	return db, lock, absolute, schema, nil
+}
+
+// dropUnbound deletes the files beside main of stores RemoveStores unbound.
+// Zova leaves them; the open has given each the plain layout, and no other
+// handle holds the set yet. A file whose store is bound stays.
+func dropUnbound(db *zova.DB, main string) error {
+	bound, err := db.ListStores()
+	if err != nil {
+		return err
+	}
+	files, err := filepath.Glob(strings.TrimSuffix(main, filepath.Ext(main)) + ".*.*.zova*")
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, f := range files {
+		// A store's -wal, -shm and CWAL files follow its own name.
+		store := f[:strings.LastIndex(f, ".zova")+len(".zova")]
+		if slices.ContainsFunc(bound, func(e zova.StoreEntry) bool { return filepath.Clean(e.Path) == store }) {
+			continue
+		}
+		if err = os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		removed = true
+	}
+	if removed {
+		return SyncDir(filepath.Dir(main))
+	}
+	return nil
 }
 
 // createStore creates a store file beside main and binds it to db.

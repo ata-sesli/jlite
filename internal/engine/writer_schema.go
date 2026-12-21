@@ -91,7 +91,8 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 // RemoveStores unbinds the stores of stores the schema has, then commits the
 // next schema version without them. Each store's writer finishes its
 // accepted writes and closes first. Zova leaves the owner's file beside
-// main, and AddStores replaces it should the store be added again. An
+// main; the next open deletes it, and AddStores replaces it should the
+// store be added back first. An
 // unbind that the commit did not follow leaves the store in the schema but
 // unbound, taking no writes; the next try commits.
 func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResult, changed bool, err error) {

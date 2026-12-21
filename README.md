@@ -815,11 +815,14 @@ removes stores and their data, also while the namespace replicates (Zova
 88b643f). The store's writer finishes its accepted writes, the owner unbinds
 the store, then commits the next schema version without it; stores the
 namespace lacks are skipped. Writes and reads naming a removed store fail
-with `ErrInvalidRequest`, and its request ledger goes with it. The owner's
-file stays beside main until the store is added again, which starts it
-empty. On a replicated namespace the owner's next cut ends the store's
-stream, standbys delete their copies as they apply it, and adding the same
-store back fails until that cut. A call that fails after the unbind leaves
+with `ErrInvalidRequest`, and its request ledger goes with it. Zova leaves the
+owner's file in place while handles may hold it; the owner deletes it the
+next time it opens the namespace. A store added back starts empty. On a
+replicated namespace the owner's next cut ends the store's stream, standbys
+delete their copies as they apply it, and adding the same store back fails
+until that cut. A standby that has applied the removal fails reads naming
+the store at once, also with a minimum sequence; one that has not yet
+applied a store's later re-adding does the same, so retry such a read. A call that fails after the unbind leaves
 the store taking no writes until it is retried.
 
 ## Phase 7 transaction qualification

@@ -23,6 +23,9 @@ type NamespaceSchema struct {
 	// Created lists, from version 1 on, the stores the namespace was
 	// created with: the ones its configuration declares.
 	Created []jlite.StoreSpec `json:"created_stores,omitempty"`
+	// Removed lists the stores RemoveStores removed and none added back
+	// since, so a standby fails a read of one instead of waiting for it.
+	Removed []jlite.StoreSpec `json:"removed_stores,omitempty"`
 	// raw is the stored form the schema was read from or written as.
 	raw string
 }
@@ -39,6 +42,11 @@ func (s NamespaceSchema) createdStores() []jlite.StoreSpec {
 // its stored form.
 func (s NamespaceSchema) next(stores []jlite.StoreSpec, tables []jlite.TableSpec) NamespaceSchema {
 	n := NamespaceSchema{Schema: jlite.Schema{Stores: stores, Tables: tables, Version: s.Version + 1}, Created: slices.Clone(s.createdStores())}
+	for _, st := range append(slices.Clone(s.Removed), s.Stores...) {
+		if !slices.Contains(stores, st) && !slices.Contains(n.Removed, st) {
+			n.Removed = append(n.Removed, st)
+		}
+	}
 	data, err := json.Marshal(n)
 	if err != nil {
 		panic(err) // plain strings and slices always encode

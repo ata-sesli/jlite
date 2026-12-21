@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -56,6 +57,14 @@ func TestRemoveStores(t *testing.T) {
 	if _, err = r.Get(jlite.ReadRequest{Namespace: ns, Store: "media", Object: object, Length: 8}); !errors.Is(err, jlite.ErrInvalidRequest) {
 		t.Fatalf("read of a removed store: %v", err)
 	}
+	// Zova leaves the file while handles may hold it; the next open
+	// deletes it.
+	main, err := namespacePath(dir, ns, false)
+	testkit.Check(t, err)
+	file := engine.StorePath(main, media)
+	if _, err = os.Stat(file); err != nil {
+		t.Fatalf("store file before reopen: %v", err)
+	}
 	testkit.Check(t, r.Close())
 
 	// The configuration keeps declaring the stores the namespace was
@@ -73,6 +82,12 @@ func TestRemoveStores(t *testing.T) {
 	testkit.Check(t, err)
 	if s, err = r.Schema(ns); err != nil || s.Version != 1 || !slices.Equal(s.Stores, want) {
 		t.Fatalf("reopened schema %+v %v", s, err)
+	}
+	if leftover, _ := filepath.Glob(file + "*"); len(leftover) != 0 {
+		t.Fatalf("reopen kept the removed store's files: %v", leftover)
+	}
+	if _, err = os.Stat(engine.StorePath(main, want[0])); err != nil {
+		t.Fatalf("kept store file: %v", err)
 	}
 
 	// Added back, the store starts empty with a new ledger.
@@ -100,7 +115,7 @@ func TestRemoveStoresReplicated(t *testing.T) {
 	media := jlite.StoreSpec{Role: "object", Name: "media"}
 	_, err := a.AddStores(ctx, ns, []jlite.StoreSpec{media, {Role: "vector"}})
 	testkit.Check(t, err)
-	_, reqs, err := jlite.ObjectRequests(ns, "media", "upload", []byte("data"), jlite.DefaultLimits())
+	id, reqs, err := jlite.ObjectRequests(ns, "media", "upload", []byte("data"), jlite.DefaultLimits())
 	testkit.Check(t, err)
 	last := sendWrite(t, ctx, a, reqs[0])
 	testkit.Check(t, b.WaitApplied(ctx, ns, last.CommitToken))
@@ -134,6 +149,13 @@ func TestRemoveStoresReplicated(t *testing.T) {
 	}
 	if kept := copies(); len(kept) != 1 {
 		t.Fatalf("standby kept the store: %v", kept)
+	}
+	// A read waiting for the store's writes fails at once.
+	short, stop := context.WithTimeout(ctx, 5*time.Second)
+	_, err = b.Read(short, jlite.ReadRequest{Namespace: ns, Store: "media", Object: id, Length: 4, MinSequence: last.Sequence})
+	stop()
+	if !errors.Is(err, jlite.ErrInvalidRequest) {
+		t.Fatalf("standby read of a removed store: %v", err)
 	}
 	vec := sendWrite(t, ctx, a, jlite.WriteRequest{RequestID: "vectors", Namespace: ns, Mutations: []jlite.Mutation{
 		{Operation: jlite.VectorCollectionCreate, Collection: "docs", Dimensions: 2, Metric: "l2"},

@@ -151,7 +151,7 @@ func TestNativeJetStream(t *testing.T) {
 	c, err = openController(dir, testkit.Config().Normalized())
 	testkit.Check(t, err)
 	defer c.close()
-	_, err = base.publishBootstrap(ctx, js, boot, 0, export, t.TempDir(), limit)
+	_, err = base.publishBootstrap(ctx, js, boot, 0, export, t.TempDir())
 	testkit.Check(t, err)
 	staged, _, err := base.stageBootstrap(ctx, boot, 0, t.TempDir(), limit)
 	testkit.Check(t, err)

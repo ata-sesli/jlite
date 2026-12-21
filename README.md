@@ -659,13 +659,17 @@ overlapping bootstrap exports.
 |---|---|
 | Zova producer copy lag | 128 MiB |
 | Zova retained history | 512 MiB |
-| Envelope and bootstrap streams | 1 GiB each, reject new data at capacity |
+| Envelope stream | 1 GiB, rejects new data at capacity |
+| Bootstrap stream | 1 GiB at first, grows to hold two exports |
 | Acknowledgement stream | 1 MiB, latest message per subject |
-| One bootstrap archive / one envelope | 256 MiB / 64 MiB |
+| One envelope | 64 MiB |
 
 Native limits apply backpressure at transaction boundaries. Allow disk space for
-whole history segments, in-flight work, staging and two generations. Oversized
-artifacts block replication. Resolve capacity problems before retrying writes
+whole history segments, in-flight work, staging and two generations. An
+oversized envelope blocks replication. A bootstrap export has no size limit:
+the broker needs room for two of them during a refresh, and a standby accepts
+one up to half its free disk space, since the download and its extracted copy
+coexist. A standby short of space reports it and retries. Resolve capacity problems before retrying writes
 with the same request ID.
 
 An online export normally starts at 256 MiB of envelope backlog, or 128 MiB

@@ -151,7 +151,7 @@ func TestPlannedSwitchover(t *testing.T) {
 	bootName := id.streamName() + "_" + id.history
 	boot, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: bootName, Subjects: []string{id.subject()}, Storage: jetstream.FileStorage, Replicas: 3, MaxBytes: streamLimit, Discard: jetstream.DiscardNew, MaxMsgSize: transferChunk + 4096, RePublish: republish(id.subject())})
 	testkit.Check(t, err)
-	uploaded, err := id.publishBootstrap(ctx, js, boot, 0, export, t.TempDir(), bootstrapLimit)
+	uploaded, err := id.publishBootstrap(ctx, js, boot, 0, export, t.TempDir())
 	testkit.Check(t, err)
 	nc, receiver, err := connectBroker(o.Broker, "_JLITE_REPLY.other")
 	testkit.Check(t, err)
@@ -160,10 +160,10 @@ func TestPlannedSwitchover(t *testing.T) {
 	testkit.Check(t, err)
 	stale := id
 	stale.epoch = p.OwnershipEpoch
-	if _, _, err = stale.stageBootstrap(ctx, incoming, 0, t.TempDir(), bootstrapLimit); err == nil {
+	if _, _, err = stale.stageBootstrap(ctx, incoming, 0, t.TempDir(), streamLimit); err == nil {
 		t.Fatal("accepted old epoch")
 	}
-	staged, downloaded, err := id.stageBootstrap(ctx, incoming, 0, t.TempDir(), bootstrapLimit)
+	staged, downloaded, err := id.stageBootstrap(ctx, incoming, 0, t.TempDir(), streamLimit)
 	testkit.Check(t, err)
 	if uploaded != downloaded {
 		t.Fatal("incomplete bootstrap")

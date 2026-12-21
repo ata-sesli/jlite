@@ -39,6 +39,9 @@ func getChunk(ctx context.Context, stream jetstream.Stream, seq uint64) (*jetstr
 
 var errTransfer = errors.New("invalid or incomplete transfer")
 
+// errOversized marks a transfer larger than its receiver accepts.
+var errOversized = fmt.Errorf("%w: larger than the receiver accepts", errTransfer)
+
 // errBootstrapInvalid marks a downloaded copy that failed verification.
 var errBootstrapInvalid = errors.New("bootstrap copy failed verification")
 
@@ -197,8 +200,11 @@ func (id transferID) receive(dst io.Writer, limit int64, next func() ([]byte, er
 		data := header[16+sha256.Size:]
 		if offset == 0 {
 			size, digest = total, sum
+			if size > uint64(limit) {
+				return fmt.Errorf("%w: %d bytes, limit %d", errOversized, size, limit)
+			}
 		}
-		if size > uint64(limit) || size != total || pos != offset || sum != digest ||
+		if size != total || pos != offset || sum != digest ||
 			uint64(len(data)) != min(size-offset, transferChunk) {
 			return errTransfer
 		}

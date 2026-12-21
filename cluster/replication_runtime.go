@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,9 +20,10 @@ import (
 )
 
 const (
-	bootstrapLimit = 256 << 20
-	envelopeLimit  = 64 << 20
-	streamLimit    = 1 << 30
+	envelopeLimit = 64 << 20
+	// streamLimit is an envelope stream's capacity and a bootstrap
+	// stream's initial one.
+	streamLimit = 1 << 30
 )
 
 // One static history per namespace. The bootstrap stream advertises the exact
@@ -476,7 +478,7 @@ func (l *replicationLink) shipExport(ctx context.Context, w *engine.Writer, path
 	if err != nil {
 		return err
 	}
-	if _, err = l.base.publishBootstrap(ctx, l.js, boot, 0, filepath.Join(tmp, "data"), filepath.Dir(path), bootstrapLimit); err != nil {
+	if _, err = l.base.publishBootstrap(ctx, l.js, boot, 0, filepath.Join(tmp, "data"), filepath.Dir(path)); err != nil {
 		return err
 	}
 	if err = engine.ExecuteSQL(l.ctl.db, "UPDATE replication_work SET pending_export='' WHERE namespace=?", l.base.namespace); err != nil {
@@ -585,6 +587,7 @@ func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
 			if n != nil {
 				l.metrics.rebootstraps.Add(1)
 			}
+		case errors.Is(err, errOversized):
 		case errors.Is(err, errTransfer) || errors.Is(err, errBootstrapInvalid):
 			l.metrics.verifyFailures.Add(1)
 		}
@@ -625,8 +628,17 @@ func (l *replicationLink) install(ctx context.Context, n *Node) (err error) {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	export, _, err := candidate.base.stageBootstrap(ctx, boot, b.Start, tmp, bootstrapLimit)
+	free, err := freeBytes(l.path)
 	if err != nil {
+		return err
+	}
+	// The download and its extracted copy coexist until activation.
+	export, _, err := candidate.base.stageBootstrap(ctx, boot, b.Start, tmp, int64(max(free/2, 1)))
+	if err != nil {
+		// A fresh export would be no smaller. Free disk space instead.
+		if errors.Is(err, errOversized) {
+			return fmt.Errorf("%w: half the free disk space", err)
+		}
 		if errors.Is(err, errTransfer) || errors.Is(err, jlite.ErrSequenceGap) {
 			return errors.Join(err, l.requestRefresh(ctx, b))
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -347,11 +348,11 @@ func (l *replicationLink) finishRefresh(ctx context.Context, n *Node) error {
 		return jlite.ErrStreamIdentity
 	}
 	tmp := filepath.Join(filepath.Dir(l.path), work.Dir)
-	end, err := id.publishBootstrap(ctx, l.js, boot, next.Start, filepath.Join(tmp, "data"), tmp, bootstrapLimit)
+	end, err := id.publishBootstrap(ctx, l.js, boot, next.Start, filepath.Join(tmp, "data"), tmp)
 	if err != nil {
 		return err
 	}
-	verified, err := id.fetch(ctx, boot, next.Start, io.Discard, bootstrapLimit)
+	verified, err := id.fetch(ctx, boot, next.Start, io.Discard, math.MaxInt64)
 	if err != nil || verified != end {
 		return errors.Join(err, errTransfer)
 	}

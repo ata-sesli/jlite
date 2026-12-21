@@ -3,9 +3,11 @@ package cluster
 import (
 	"archive/tar"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,14 +25,13 @@ func validBootstrapPath(name string) bool {
 		!strings.ContainsAny(name, "\\\x00") && filepath.IsLocal(name)
 }
 
-func packBootstrap(ctx context.Context, dir string, file *os.File, limit int64) error {
+func packBootstrap(ctx context.Context, dir string, file *os.File) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	budget := &bootstrapWriter{file, limit}
-	w := tar.NewWriter(budget)
+	w := tar.NewWriter(file)
 	entries := 0
 	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || name == "." {
@@ -50,7 +51,7 @@ func packBootstrap(ctx context.Context, dir string, file *os.File, limit int64) 
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || info.Size() > budget.left {
+		if !info.Mode().IsRegular() {
 			return errTransfer
 		}
 		if err := w.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0600, Size: info.Size()}); err != nil {
@@ -72,22 +73,9 @@ func packBootstrap(ctx context.Context, dir string, file *os.File, limit int64) 
 	return w.Close()
 }
 
-// Include headers, padding and the end marker in the on-disk byte limit.
-type bootstrapWriter struct {
-	dst  io.Writer
-	left int64
-}
-
-func (w *bootstrapWriter) Write(p []byte) (int, error) {
-	if int64(len(p)) > w.left {
-		return 0, errTransfer
-	}
-	n, err := w.dst.Write(p)
-	w.left -= int64(n)
-	return n, err
-}
-
-func (id transferID) publishBootstrap(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, previous uint64, export, staging string, limit int64) (uint64, error) {
+// publishBootstrap uploads an export of any size. The stream grows to hold it
+// beside the generation it replaces; receivers bound what they accept.
+func (id transferID) publishBootstrap(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, previous uint64, export, staging string) (uint64, error) {
 	if !id.bootstrap {
 		return previous, errTransfer
 	}
@@ -97,10 +85,42 @@ func (id transferID) publishBootstrap(ctx context.Context, js jetstream.JetStrea
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	if err := packBootstrap(ctx, export, f, limit); err != nil {
+	if err := packBootstrap(ctx, export, f); err != nil {
 		return previous, err
 	}
-	return id.publish(ctx, js, stream, previous, f, limit)
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return previous, err
+	}
+	if err = id.reserve(ctx, js, stream, size); err != nil {
+		return previous, err
+	}
+	return id.publish(ctx, js, stream, previous, f, math.MaxInt64)
+}
+
+// frameOverhead covers the broker's per-message framing in stored bytes.
+const frameOverhead = 256
+
+// reserve raises the stream's byte limit, if needed, so size payload bytes
+// fit after the messages it already holds.
+func (id transferID) reserve(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, size int64) error {
+	prefix, err := id.prefix()
+	if err != nil {
+		return err
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		return err
+	}
+	frames := max(1, (size+transferChunk-1)/transferChunk)
+	need := int64(info.State.Bytes) + size + frames*int64(len(id.subject())+len(prefix)+16+sha256.Size+frameOverhead)
+	cfg := info.Config
+	if cfg.MaxBytes >= need {
+		return nil
+	}
+	cfg.MaxBytes = need
+	_, err = js.UpdateStream(ctx, cfg)
+	return err
 }
 
 // stageBootstrap verifies the complete transfer before extraction. The

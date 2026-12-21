@@ -14,9 +14,10 @@ import (
 
 // runFailover is automatic failover. It takes the operator's path: a
 // nominated candidate revokes an owner that has been absent from the broker
-// for FailoverAfter, then promotes itself from the revoked cut. RevokeOwner
-// fixes the cut and the placement update admits one successor, so
-// candidates acting at once cannot produce two.
+// for FailoverAfter, or whose writer has been stuck in one commit that long,
+// then promotes itself from the revoked cut. RevokeOwner fixes the cut and
+// the placement update admits one successor, so candidates acting at once
+// cannot produce two.
 func (r *Runtime) runFailover() {
 	defer r.retries.Done()
 	ticker := time.NewTicker(max(min(r.options.FailoverAfter/4, time.Second), 10*time.Millisecond))
@@ -42,8 +43,8 @@ func (r *Runtime) runFailover() {
 	}
 }
 
-// failover takes one step for one namespace. absent records when this node
-// first found the owner missing.
+// failover takes one step for one namespace. absent records since when this
+// node has found the owner missing or stalled.
 func (r *Runtime) failover(name string, absent map[string]time.Time) error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
 	defer cancel()
@@ -72,16 +73,26 @@ func (r *Runtime) failover(name string, absent map[string]time.Time) error {
 		return nil
 	}
 	since, seen := absent[name]
-	if r.ownerPresent(ctx, p.Owner) {
+	switch present, stalled := r.ownerPresent(ctx, p.Owner, name); {
+	case stalled != 0:
+		// The stall reports when the commit in flight began, so a busy
+		// owner whose commits each finish is never counted absent.
+		since = time.Now().Add(-stalled)
+		absent[name] = since
+	case present:
 		delete(absent, name)
 		return nil
-	}
-	if !seen {
+	case !seen:
 		absent[name] = time.Now()
 		return nil
 	}
 	if time.Since(since) < r.options.FailoverAfter || !r.holdsCut(ctx, name) {
 		return nil
+	}
+	// Promote rejects a successor whose remaining standbys cannot meet the
+	// policy; revoking first would leave the namespace without an owner.
+	if err = successorAssignment(p, self).ValidatePolicy(); err != nil {
+		return err
 	}
 	if p, err = r.RevokeOwner(ctx, name, p.Revision); err != nil {
 		return err
@@ -103,18 +114,39 @@ func (r *Runtime) promote(name string, revision uint64) (jlite.Placement, error)
 
 // ownerPresent reports false only when the broker says no node serves the
 // owner's subject. A timeout or this node's own lost connection proves
-// nothing about the owner.
-func (r *Runtime) ownerPresent(ctx context.Context, owner string) bool {
+// nothing about the owner. stalled is how long the owner reports the
+// namespace's writer stuck in one commit.
+func (r *Runtime) ownerPresent(ctx context.Context, owner, name string) (present bool, stalled time.Duration) {
 	nc := r.rpcConn()
 	if nc == nil {
-		return true
+		return true, 0
 	}
-	data, err := json.Marshal(rpcCall{Version: jlite.ProtocolVersion, Ping: true})
+	data, err := json.Marshal(rpcCall{Version: jlite.ProtocolVersion, Ping: true, Namespace: name})
 	if err != nil {
-		return true
+		return true, 0
 	}
-	_, err = nc.RequestWithContext(ctx, rpcSubject(owner), data)
-	return !errors.Is(err, nats.ErrNoResponders)
+	m, err := nc.RequestWithContext(ctx, rpcSubject(owner), data)
+	if err != nil {
+		return !errors.Is(err, nats.ErrNoResponders), 0
+	}
+	var reply rpcReply
+	if json.Unmarshal(m.Data, &reply) != nil || reply.StalledMS <= 0 {
+		return true, 0
+	}
+	return true, time.Duration(reply.StalledMS) * time.Millisecond
+}
+
+// stalled reports how long the writer of the namespace this node owns has
+// been stuck in one commit; zero for a namespace it does not own.
+func (r *Runtime) stalled(name string) time.Duration {
+	if name == "" {
+		return 0
+	}
+	n, err := r.node(name)
+	if err != nil || n.writer == nil {
+		return 0
+	}
+	return n.writer.Stalled()
 }
 
 // holdsCut reports whether this standby has received and applied the

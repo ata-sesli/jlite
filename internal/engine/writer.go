@@ -65,6 +65,15 @@ type Writer struct {
 	// changed fires on each commit of main or a store.
 	changed Broadcast
 
+	// committing is when the batch commit in flight began, in Unix
+	// nanoseconds, or zero. It is set once the batch holds mu, so time
+	// spent waiting for an export or a transaction step does not count.
+	committing atomic.Int64
+	// holdMu guards held, a channel the next commit waits for; see
+	// HoldCommits.
+	holdMu sync.Mutex
+	held   <-chan struct{}
+
 	// readMu guards the reader pool: readers hold it shared while a handle
 	// is checked out, so Close waits for them before closing the pool.
 	readMu     sync.RWMutex
@@ -359,6 +368,29 @@ func (w *Writer) Status(replication bool) (s WriterStatus, err error) {
 	return s, err
 }
 
+// Stalled reports how long the longest batch commit in flight on main or a
+// store has run, or zero when none is in flight. A commit that runs for
+// seconds means the disk or the engine stopped making progress: batches are
+// bounded, and waiting for the writer lock does not count.
+func (w *Writer) Stalled() time.Duration {
+	now := time.Now().UnixNano()
+	var stalled time.Duration
+	for _, c := range append([]*Writer{w}, w.storeWriters()...) {
+		if start := c.committing.Load(); start != 0 {
+			stalled = max(stalled, time.Duration(now-start))
+		}
+	}
+	return stalled
+}
+
+// HoldCommits makes the next batch commit of main wait inside its commit
+// until release is closed, for failure tests that need a stalled writer.
+func (w *Writer) HoldCommits(release <-chan struct{}) {
+	w.holdMu.Lock()
+	w.held = release
+	w.holdMu.Unlock()
+}
+
 // Stopped is closed once the writer stops admitting writes.
 func (w *Writer) Stopped() <-chan struct{} { return w.stop }
 
@@ -496,7 +528,16 @@ func (w *Writer) run() {
 			timer.Stop()
 		}
 		w.mu.Lock()
+		w.committing.Store(time.Now().UnixNano())
+		w.holdMu.Lock()
+		held := w.held
+		w.held = nil
+		w.holdMu.Unlock()
+		if held != nil {
+			<-held
+		}
 		outcomes := w.applyBatch(batch)
+		w.committing.Store(0)
 		// Release admission before the signal: WaitIdle reads the pending
 		// count and the change channel together under admitMu.
 		w.admitMu.Lock()

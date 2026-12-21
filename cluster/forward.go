@@ -32,8 +32,10 @@ type rpcCall struct {
 	Write     *jlite.WriteRequest `json:"write,omitempty"`
 	Read      *jlite.ReadRequest  `json:"read,omitempty"`
 	Wait      bool                `json:"wait,omitempty"`
-	// Ping asks only whether the node is present.
-	Ping bool `json:"ping,omitempty"`
+	// Ping asks only whether the node is present, and with Namespace how
+	// long that namespace's writer has been stuck in one commit.
+	Ping      bool   `json:"ping,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 type rpcReply struct {
@@ -41,6 +43,8 @@ type rpcReply struct {
 	Read  jlite.ReadResult  `json:"read"`
 	Codes []string          `json:"codes,omitempty"`
 	Error string            `json:"error,omitempty"`
+	// StalledMS answers a ping that names a namespace.
+	StalledMS int64 `json:"stalled_ms,omitempty"`
 }
 
 // wireErrors names the errors a forwarded request can return, so callers can
@@ -297,7 +301,7 @@ func (r *Runtime) serveRPC(data []byte) []byte {
 		return encodeReply(rpcReply{}, jlite.ErrUnsupportedVersion)
 	}
 	if call.Ping {
-		return encodeReply(rpcReply{}, nil)
+		return encodeReply(rpcReply{StalledMS: r.stalled(call.Namespace).Milliseconds()}, nil)
 	}
 	if call.TimeoutMS <= 0 || (call.Write == nil) == (call.Read == nil) {
 		return encodeReply(rpcReply{}, fmt.Errorf("%w: forwarded request shape", jlite.ErrInvalidRequest))

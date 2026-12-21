@@ -180,7 +180,12 @@ func (r *Runtime) open(p jlite.Placement) error {
 			return errors.Join(e, n.Close())
 		}
 		if p.Grant != nil && p.Prepared != nil {
-			n.writer.SetTxHeld(true)
+			// The inherited transaction holds its member until it completes.
+			m, e := n.writer.Member(p.Prepared.Store)
+			if e != nil {
+				return errors.Join(e, n.Close())
+			}
+			m.SetTxHeld(true)
 		}
 	}
 	if err := r.controller.recordOpen(a.Namespace, failure); err != nil {

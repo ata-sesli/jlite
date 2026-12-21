@@ -28,7 +28,8 @@ type TransactionRequest struct {
 	Writes []TransactionWrite `json:"writes"`
 }
 
-// TransactionWrite is one participant's ordered mutations.
+// TransactionWrite is one participant's ordered mutations of one member:
+// main or one store.
 type TransactionWrite struct {
 	Namespace string     `json:"namespace"`
 	Mutations []Mutation `json:"mutations"`
@@ -87,12 +88,9 @@ func (r TransactionRequest) Validate(l Limits) error {
 			return fmt.Errorf("%w: namespace %s appears twice", ErrInvalidRequest, w.Namespace)
 		}
 		seen[w.Namespace] = true
+		// Like a write, each changes one member: main or one store.
 		if err := (WriteRequest{Namespace: w.Namespace, RequestID: r.ID, Mutations: w.Mutations}).Validate(l); err != nil {
 			return err
-		}
-		// A participant prepares only its main member.
-		if _, ok := (WriteRequest{Mutations: w.Mutations}).Store(); ok {
-			return fmt.Errorf("%w: a transaction changes records and rows, not stores", ErrInvalidRequest)
 		}
 	}
 	return nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
@@ -14,12 +15,28 @@ import (
 // Caller holds Runtime.reconcile and verified the authority revision. The
 // writer lock excludes regular mutation batches, including canceled callers.
 func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) error {
-	c, w := t.r.controller, n.writer
-	return w.Serving(func(db *zova.DB, _ engine.NamespaceSchema) error {
-		h, err := c.hold(w.Name())
-		if err != nil {
+	c, name := t.r.controller, n.writer.Name()
+	// The reconcile lock serializes every change of the hold.
+	h, err := c.hold(name)
+	if err != nil {
+		return err
+	}
+	// The participant acts on the member the transaction writes: the one its
+	// hold records, or for a new prepare the one its mutations name.
+	store, unknown := h.Store, false
+	if h.Key != d.key() {
+		if st, ok := (jlite.WriteRequest{Mutations: p.Mutations}).Store(); ok {
+			store, unknown = &st, !slices.Contains(n.writer.LiveSchema().Stores, st)
+		}
+	}
+	w := n.writer
+	if !unknown {
+		if w, err = n.writer.Member(store); err != nil {
 			return err
 		}
+	}
+	return w.Serving(func(db *zova.DB, _ engine.NamespaceSchema) error {
+		var err error
 		// Reclaim as soon as this participant's resolution is recorded.
 		done := d.Complete || p.Resolved
 		if h.Key != d.key() {
@@ -33,16 +50,17 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 			if d.Decision != "" || p.PrepareToken != "" {
 				return engine.ErrTxInvariant
 			}
-			// The hold closes admission at once: no write may queue between
-			// this check and the prepare.
-			if h.Key != "" || !w.HoldLocked() {
+			// A store the namespace lacks is a deterministic no. The hold
+			// closes the member's admission at once: no write may queue
+			// between this check and the prepare.
+			if unknown || h.Key != "" || !w.HoldLocked() {
 				p.Rejected = true
 				return nil
 			}
-			h = txHold{Key: d.key(), Database: status.DatabaseID, History: status.HistoryID, Revision: n.link.revision}
+			h = txHold{Key: d.key(), Database: status.DatabaseID, History: status.HistoryID, Revision: n.link.revision, Store: store}
 			data, err := json.Marshal(h)
 			if err == nil {
-				err = engine.ExecuteSQL(c.db, "INSERT INTO transaction_work VALUES(?,?)", "hold."+w.Name(), string(data))
+				err = engine.ExecuteSQL(c.db, "INSERT INTO transaction_work VALUES(?,?)", "hold."+name, string(data))
 			}
 			if err != nil {
 				w.SetTxHeldLocked(false)
@@ -58,7 +76,7 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 			if _, err = db.ForgetPrepared(d.ID); err != nil {
 				return engine.TxNativeError(err)
 			}
-			if err = engine.ExecuteSQL(c.db, "DELETE FROM transaction_work WHERE name=?", "hold."+w.Name()); err != nil {
+			if err = engine.ExecuteSQL(c.db, "DELETE FROM transaction_work WHERE name=?", "hold."+name); err != nil {
 				return err
 			}
 			w.SetTxHeldLocked(false)

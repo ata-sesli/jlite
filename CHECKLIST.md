@@ -70,6 +70,36 @@ item when its code and tests are on `main`.
   promotable membership changes, decision storage on independent failure
   domains and stable Zova 2.0.
 
+Store transactions, stage A (one store per transaction write; main stays
+writable):
+
+- [x] Request: a transaction write targets main or one bound store; `Validate`
+  refuses mixed members, and a participant votes no on a store it lacks.
+- [x] Participant prepares on the store's writer with scope `Writes: [store]`
+  only, no read members; request bookkeeping in the store's ledger; nothing
+  reads or writes main.
+- [x] Resolution runs on the same store writer.
+- [x] `txHold` and `PreparedTransfer` record the held member; `checkPrepared`
+  checks it.
+- [x] Admission per member: only the held member refuses writes; tracking
+  pauses only on a held main; `ChangeSchema` checks main; `AddStores` and
+  `RemoveStores` refuse while any member is held.
+- [x] Switchover, `resolvePromoted` and the promoted node restore the hold on
+  the recorded member; a store commit leaves main's sequence alone.
+- [x] Tests: `TestStoreTransaction` (main writable beside a prepared store
+  transaction, across an owner restart; held store refuses; unknown store
+  votes no); `TestSuccessorPrepared` store variants (commit and abort through
+  switchover); the mixed-member refusal in `TestVectorStore`.
+
+Store transactions, stage B (only if one namespace needs concurrent
+transactions):
+
+- [ ] Hold key per namespace and member, up to Zova's eight hold slots.
+- [ ] `Placement.Prepared` as a list; the switchover cut check matches its
+  length.
+- [ ] Tests: two transactions on disjoint stores of one namespace prepare and
+  resolve concurrently; a held or exhausted member votes no.
+
 ## Phase 8 — Ownership transfer and failover
 
 - [x] Public planned switchover through `Runtime` and the CLI. Experimental.

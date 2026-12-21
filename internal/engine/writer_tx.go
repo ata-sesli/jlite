@@ -39,9 +39,11 @@ func txToken(db *zova.DB, t zova.PreparedToken, history string) (string, error) 
 	return base64.RawURLEncoding.EncodeToString(t.Token[:]), nil
 }
 
-// PrepareTx prepares one bounded mutation batch of the namespace and returns
-// its token, or reports a deterministic no. The XID is the retry identity,
-// separate from the ordinary write request window. The caller holds w.mu.
+// PrepareTx prepares one bounded mutation batch of the writer's member, main
+// or one store, and returns its token, or reports a deterministic no. It
+// declares only that member: Zova holds every member a prepared transaction
+// declares, read or written. The XID is the retry identity, separate from
+// the ordinary write request window. The caller holds w.mu.
 func (w *Writer) PrepareTx(id zova.PreparedXID, batch []jlite.Mutation, history string) (token string, rejected bool, err error) {
 	outcome, err := w.db.PreparedOutcome(id)
 	if err != nil {
@@ -55,15 +57,15 @@ func (w *Writer) PrepareTx(id zova.PreparedXID, batch []jlite.Mutation, history 
 		if w.schema.CheckMutations(batch) != nil {
 			return "", true, nil
 		}
-		if err = w.db.BeginPreparable(zova.PreparableScope{Writes: []zova.PreparedMember{zova.PreparedMain}}); err != nil {
+		if err = w.db.BeginPreparable(w.scope); err != nil {
 			return "", false, TxNativeError(err)
 		}
 		if err = w.txMutate(batch); err != nil {
 			if rollback := w.db.Rollback(); rollback != nil {
 				return "", false, w.fail(errors.Join(err, rollback))
 			}
-			// A row rejection is deterministic: vote no rather than retry.
-			if errors.Is(err, jlite.ErrSequenceExhausted) || errors.Is(err, jlite.ErrRowExists) || errors.Is(err, jlite.ErrRowNotFound) {
+			// A rejected mutation is deterministic: vote no rather than retry.
+			if errors.Is(err, jlite.ErrSequenceExhausted) || rejectsRequest(err) {
 				return "", true, nil
 			}
 			return "", false, TxNativeError(err)
@@ -100,7 +102,12 @@ func (w *Writer) txMutate(batch []jlite.Mutation) error {
 		return jlite.ErrSequenceExhausted
 	}
 	for _, m := range batch {
-		if err = w.applyMutation(m); err != nil {
+		if w.store != nil {
+			err = w.applyStore(m)
+		} else {
+			err = w.applyMutation(m)
+		}
+		if err != nil {
 			return err
 		}
 	}

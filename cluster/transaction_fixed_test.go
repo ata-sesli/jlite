@@ -19,16 +19,23 @@ type fixedRig struct {
 	a, b        *Runtime
 	ad          string
 	o           NodeOptions
+	config      func(node string) jlite.Config
 	left, right *txSite
 }
 
 func openFixed(t *testing.T) *fixedRig {
 	t.Helper()
-	o, _ := txBrokers(t)
+	return openFixedWith(t, txConfig)
+}
+
+func openFixedWith(t *testing.T, config func(node string) jlite.Config) *fixedRig {
+	t.Helper()
+	o, _ := threeBrokers(t)
+	replicatedControl(t, o, config("owner"))
 	ad := t.TempDir()
-	x := &fixedRig{ad: ad, o: o}
-	x.a = managedOpen(t, ad, txConfig("owner"), o)
-	x.b = managedOpen(t, t.TempDir(), txConfig("other"), o)
+	x := &fixedRig{ad: ad, o: o, config: config}
+	x.a = managedOpen(t, ad, config("owner"), o)
+	x.b = managedOpen(t, t.TempDir(), config("other"), o)
 	provisionDecisions(t, x.a)
 	x.left, x.right = txOpen(t, x.a), txOpen(t, x.b)
 	return x
@@ -122,7 +129,7 @@ func (x *fixedRig) commitStands(t *testing.T, key string) {
 		t.Fatalf("alpha hold %q", h)
 	}
 	testkit.Check(t, x.a.Close())
-	x.a = managedOpen(t, x.ad, txConfig("owner"), x.o)
+	x.a = managedOpen(t, x.ad, x.config("owner"), x.o)
 	if h := holdKey(t, x.a, "alpha"); h != key {
 		t.Fatalf("alpha hold after restart %q", h)
 	}

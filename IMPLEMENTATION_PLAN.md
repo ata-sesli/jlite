@@ -638,6 +638,85 @@ A decided commit must never become an abort. Start with explicit, bounded transa
 
 **Completion criterion** — Cross-namespace transactions retain one authoritative outcome through coordinator crashes, owner restarts, message duplication, and eligible participant failover.
 
+#### Store transactions
+
+Before stage A, a participant prepared only main, and a prepared transaction
+froze it: writes to main, change tracking, `AddStores`, `RemoveStores` and
+`ChangeSchema` refused with `ErrTxHeld` until the transaction completed. Zova holds a
+prepared transaction's whole member: a write to it returns `BUSY` at once. A
+member is one SQLite file under CWAL, so Zova won't offer row or table holds.
+Zova's own advice is to split independently written data into bound stores (up
+to 30 per set), and to run transactions only on the stores they write. That is
+the fix for the freeze, not a stopgap.
+
+Two Zova facts shape the design:
+
+- A prepared transaction holds the members it reads as well as those it
+  writes. So a store transaction declares only its store, as a write, and no
+  read members.
+- `PreparedTransactions` lists XIDs only, not members. jlite records which
+  member each prepared transaction holds.
+
+**Stage A — a transaction write may target one store.** Still at most one
+outstanding transaction per namespace.
+
+1. Request. A `TransactionWrite` changes exactly one member of its namespace:
+   main or one bound store. `TransactionRequest.Validate` drops the "records and
+   rows, not stores" refusal. It requires every mutation of a write to name
+   the same member and the store to exist in the namespace's schema.
+2. Prepare on the store's writer. The participant prepares through
+   `storeWriter(spec)`, under that writer's lock. Its scope is
+   `Writes: [PreparedStore(kind, name)]` and nothing else. The mutations go
+   through `applyStore`. The request sequence goes to the store's ledger:
+   `sequence` and `advanceSequence` already route there on a store writer.
+   Nothing in a store transaction may read or write main.
+3. Resolve on the same store writer. Its batches serialize with the
+   resolution, and its tokens cover it. Ordinary writes to main continue.
+4. Hold records the member. `txHold` and `PreparedTransfer` gain the held
+   member. `checkPrepared` compares Zova's installed XIDs with the recorded
+   hold.
+5. Admission per member. Only the held member's writer refuses writes:
+   `Admit` on main, or that store's writer. Change tracking pauses only on a
+   held main. `ChangeSchema` refuses only while main is held. `AddStores`
+   and `RemoveStores` rewrite main's schema, so they refuse while any member
+   is held.
+6. Handover. Switchover, `resolvePromoted` and the promoted node
+   (`runtime.open`, which marks the writer held today) restore the hold on the
+   recorded member, not on main. Failover keeps refusing a namespace with a
+   prepared participant; lifting that is a separate Phase 8 item.
+
+**Stage B — several transactions on disjoint members of one namespace.** Up
+to Zova's eight hold slots per set.
+
+1. The controller hold key becomes namespace plus member, and
+   `requireFree` checks the member.
+2. `Placement.Prepared` becomes a list, one entry per held member. The
+   switchover cut check compares `OpenPreparedRecords` with the list's length
+   instead of expecting one.
+3. A transaction whose member is already held votes no, as today. One that
+   would exceed the hold slots votes no too.
+
+Stage A is useful on its own. Stage B only matters when one namespace runs
+concurrent transactions.
+
+**Stage A status.** Implemented. A participant prepares on its member's
+writer and records the member in its hold and in a prepared transfer; an
+unknown store votes no. `TestStoreTransaction` covers main writes beside a
+prepared store transaction, across an owner restart, and the no vote.
+`TestSuccessorPrepared` covers a store transaction inherited through
+switchover, committed and aborted.
+
+#### Cross-namespace reads and control-record signing
+
+- Cross-namespace snapshot reads stay out of scope. Zova has no reads at a past
+  position, and its consistent cuts stop at one set. If a caller needs
+  read-your-writes across namespaces, add a multi-namespace read that takes a
+  commit token per namespace. That is causal, not a snapshot.
+- Signed control records wait until nodes or broker accounts aren't equally
+  trusted. Until then, broker permissions are the control. Signatures protect
+  content, not availability, so they wouldn't replace those permissions.
+
+
 ### Phase 8 — Ownership transfer and failover
 
 Move writable ownership without losing required committed or prepared state.
@@ -751,7 +830,7 @@ Expose Zova's broader capabilities through the existing replication infrastructu
 
 Each new store is a member with its own batching writer and request bookkeeping. Writes to different stores of one namespace commit concurrently.
 
-**Phase 10 implementation status.** A write changes one member. Object writes go to their store's writer, opened on first use on its own handle after replication setup. It declares only its store in `BeginPreparable` and keeps its own request ledger and progress. Draining and closing reach every store writer, so the final cut of a drain covers store commits. Commit tokens are set-wide, so confirmation, durability waits and switchover need no store-specific path. Objects use whole puts, or 64 KiB content-addressed chunks plus an assembly that Zova verifies. `ObjectRequests` builds those writes within the request limits. `ObjectStream` uploads from a reader, and `object_chunk_delete` removes loose chunks. Vector stores hold float32 collections with exact search; `Runtime.SearchVectors` merges searches of up to 16 namespaces after checking that the collections match. Graph stores hold typed nodes and edges, read as one node, its neighbours or a bounded walk. Tables answer controlled queries: equality filters, half-open column ranges, primary-key order or one order column (ties by primary key, either direction, NULL first ascending) with keyset paging, pages bounded in rows and bytes. Cross-namespace row mutations use the transaction API, which rejects store mutations because a participant prepares only main. Every read of a store or query runs on the owner or a standby and is bounded to fit a forwarded reply. The CLI exposes writes, reads, queries and federated search (`ctl write`, `read`, `search`). Open: multi-host qualification. Arbitrary SQL, cross-namespace graph traversal and distributed query planning stay out of scope.
+**Phase 10 implementation status.** A write changes one member. Object writes go to their store's writer, opened on first use on its own handle after replication setup. It declares only its store in `BeginPreparable` and keeps its own request ledger and progress. Draining and closing reach every store writer, so the final cut of a drain covers store commits. Commit tokens are set-wide, so confirmation, durability waits and switchover need no store-specific path. Objects use whole puts, or 64 KiB content-addressed chunks plus an assembly that Zova verifies. `ObjectRequests` builds those writes within the request limits. `ObjectStream` uploads from a reader, and `object_chunk_delete` removes loose chunks. Vector stores hold float32 collections with exact search; `Runtime.SearchVectors` merges searches of up to 16 namespaces after checking that the collections match. Graph stores hold typed nodes and edges, read as one node, its neighbours or a bounded walk. Tables answer controlled queries: equality filters, half-open column ranges, primary-key order or one order column (ties by primary key, either direction, NULL first ascending) with keyset paging, pages bounded in rows and bytes. Cross-namespace writes use the transaction API; each namespace's batch changes main or one store (Phase 7, store transactions). Every read of a store or query runs on the owner or a standby and is bounded to fit a forwarded reply. The CLI exposes writes, reads, queries and federated search (`ctl write`, `read`, `search`). Open: multi-host qualification. Arbitrary SQL, cross-namespace graph traversal and distributed query planning stay out of scope.
 
 Keep the replication layer independent of these storage types. Treat cross-namespace graph traversal and distributed query planning as separate future projects.
 

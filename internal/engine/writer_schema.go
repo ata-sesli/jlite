@@ -49,7 +49,8 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 	if w.draining {
 		return result, false, jlite.ErrDraining
 	}
-	if w.txHeld {
+	// A store change rewrites main's schema: refuse while main or any store is held.
+	if len(w.TxHeldMembers()) != 0 {
 		return result, false, ErrTxHeld
 	}
 	bound, err := w.db.ListStores()
@@ -117,7 +118,8 @@ func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResu
 	if w.draining {
 		return result, false, jlite.ErrDraining
 	}
-	if w.txHeld {
+	// A store change rewrites main's schema: refuse while main or any store is held.
+	if len(w.TxHeldMembers()) != 0 {
 		return result, false, ErrTxHeld
 	}
 	bound, err := w.db.ListStores()

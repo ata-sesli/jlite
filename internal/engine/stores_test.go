@@ -105,12 +105,15 @@ func TestVectorStore(t *testing.T) {
 		t.Fatalf("main ledger moved: %+v %v", state, err)
 	}
 
+	// A transaction write changes main or one store, not both.
 	tx := jlite.TransactionRequest{ID: jlite.NewTransactionID(), Writes: []jlite.TransactionWrite{
 		{Namespace: "alpha", Mutations: []jlite.Mutation{put("a", 1, 2, 3)}},
 		{Namespace: "beta", Mutations: []jlite.Mutation{{Operation: jlite.Put, Key: "k"}}},
 	}}
+	testkit.Check(t, tx.Validate(cfg.Limits))
+	tx.Writes[0].Mutations = append(tx.Writes[0].Mutations, jlite.Mutation{Operation: jlite.Put, Key: "k"})
 	if err := tx.Validate(cfg.Limits); !errors.Is(err, jlite.ErrInvalidRequest) {
-		t.Fatalf("store mutation in a transaction: %v", err)
+		t.Fatalf("main and store in one transaction write: %v", err)
 	}
 }
 

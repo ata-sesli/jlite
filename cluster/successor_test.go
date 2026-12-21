@@ -132,130 +132,168 @@ func TestSuccessorRouting(t *testing.T) {
 	}
 }
 
+// The successor resolves a prepared transaction it inherits. One on main
+// holds main until the transaction completes; one on a store holds only
+// that store.
 func TestSuccessorPrepared(t *testing.T) {
-	for _, choice := range []string{txCommit, txAbort} {
-		t.Run(choice, func(t *testing.T) {
-			o, restart := processBrokers(t)
-			cfg := func(node string) jlite.Config {
-				c := txConfig(node)
-				c.Namespaces[0].Replicas = []string{"replica", "other"}
-				return c
-			}
-			replicatedControl(t, o, cfg("owner"))
-			ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
-			defer cancel()
-			ad, bd, cd := t.TempDir(), t.TempDir(), t.TempDir()
-			a := switchOpen(t, ad, cfg("owner"), o)
-			b := switchOpen(t, bd, cfg("replica"), o)
-			c := switchOpen(t, cd, cfg("other"), o)
-			provisionDecisions(t, a)
-			left, right := txOpen(t, a), txOpen(t, c)
-			p, err := a.Placement(ctx, "alpha")
-			testkit.Check(t, err)
-			for {
-				nomin, e := a.NominateStandby(ctx, "alpha", "replica", p.Revision)
-				if e == nil {
-					p = nomin
-					break
-				}
-				if !errors.Is(e, jlite.ErrStandbyBehind) || ctx.Err() != nil {
-					t.Fatal(e)
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
-			d, err := right.begin(ctx, newXID(), txBatch("handoff"))
-			testkit.Check(t, err)
-			testkit.Check(t, right.step(ctx, d.key()))
-			voted := txAwait(t, left, d.key(), func(v txRecord) bool { return v.Parts[0].PrepareToken != "" })
-			for {
-				if e := b.RetryOpen("alpha"); e != nil {
-					t.Fatal(e)
-				}
-				err = b.WaitApplied(ctx, "alpha", voted.Parts[0].PrepareToken)
-				if !errors.Is(err, jlite.ErrPlacementConflict) {
-					break
-				}
-			}
-			testkit.Check(t, err)
-			testkit.Check(t, a.Drain(ctx))
-			for {
-				_, err = a.fenceOwner(ctx, "alpha", p.Revision, "replica")
-				if !errors.Is(err, jlite.ErrStandbyBehind) || ctx.Err() != nil {
-					break
-				}
-				time.Sleep(80 * time.Millisecond)
-			}
-			if !errors.Is(err, errTxPending) {
-				t.Fatalf("undecided: %v", err)
-			}
-			_, err = right.decide(ctx, voted, choice)
-			testkit.Check(t, err)
-			testkit.Check(t, b.Close())
-			for {
-				_, err = a.fenceOwner(ctx, "alpha", p.Revision, "replica")
-				if !errors.Is(err, jlite.ErrStandbyBehind) || ctx.Err() != nil {
-					break
-				}
-				time.Sleep(80 * time.Millisecond)
-			}
-			testkit.Check(t, err)
-			testkit.Check(t, a.Close())
-			if choice == txCommit {
-				testkit.Check(t, c.Close())
-				restart(controlName, txStream)
-				c = switchOpen(t, cd, cfg("other"), o)
-				right = txOpen(t, c)
-				persisted, e := right.read(ctx, d.key())
-				testkit.Check(t, e)
-				if persisted.Decision != choice || persisted.Parts[0].Resolved {
-					t.Fatal("lost decision or resolved prematurely")
-				}
-				_, e = right.takeover(ctx, d.key(), persisted.revision)
-				testkit.Check(t, e)
-			}
-			b = switchOpen(t, bd, cfg("replica"), o)
-			want := ""
-			if choice == txCommit {
-				want = "handoff"
-			}
+	for _, member := range []string{"main", "store"} {
+		for _, choice := range []string{txCommit, txAbort} {
+			t.Run(member+"/"+choice, func(t *testing.T) { successorPrepared(t, member == "store", choice) })
+		}
+	}
+}
+
+func successorPrepared(t *testing.T, store bool, choice string) {
+	o, restart := processBrokers(t)
+	cfg := func(node string) jlite.Config {
+		c := txConfig(node)
+		if store {
+			c = txStoreConfig(node)
+		}
+		c.Namespaces[0].Replicas = []string{"replica", "other"}
+		return c
+	}
+	replicatedControl(t, o, cfg("owner"))
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	ad, bd, cd := t.TempDir(), t.TempDir(), t.TempDir()
+	a := switchOpen(t, ad, cfg("owner"), o)
+	b := switchOpen(t, bd, cfg("replica"), o)
+	c := switchOpen(t, cd, cfg("other"), o)
+	provisionDecisions(t, a)
+	left, right := txOpen(t, a), txOpen(t, c)
+	p, err := a.Placement(ctx, "alpha")
+	testkit.Check(t, err)
+	for {
+		nomin, e := a.NominateStandby(ctx, "alpha", "replica", p.Revision)
+		if e == nil {
+			p = nomin
+			break
+		}
+		if !errors.Is(e, jlite.ErrStandbyBehind) || ctx.Err() != nil {
+			t.Fatal(e)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	batch := txBatch("handoff")
+	object, id := txObject(t, "handoff")
+	if store {
+		batch["alpha"] = []jlite.Mutation{object}
+	}
+	d, err := right.begin(ctx, newXID(), batch)
+	testkit.Check(t, err)
+	testkit.Check(t, right.step(ctx, d.key()))
+	voted := txAwait(t, left, d.key(), func(v txRecord) bool { return v.Parts[0].PrepareToken != "" })
+	for {
+		if e := b.RetryOpen("alpha"); e != nil {
+			t.Fatal(e)
+		}
+		err = b.WaitApplied(ctx, "alpha", voted.Parts[0].PrepareToken)
+		if !errors.Is(err, jlite.ErrPlacementConflict) {
+			break
+		}
+	}
+	testkit.Check(t, err)
+	testkit.Check(t, a.Drain(ctx))
+	for {
+		_, err = a.fenceOwner(ctx, "alpha", p.Revision, "replica")
+		if !errors.Is(err, jlite.ErrStandbyBehind) || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !errors.Is(err, errTxPending) {
+		t.Fatalf("undecided: %v", err)
+	}
+	_, err = right.decide(ctx, voted, choice)
+	testkit.Check(t, err)
+	testkit.Check(t, b.Close())
+	for {
+		_, err = a.fenceOwner(ctx, "alpha", p.Revision, "replica")
+		if !errors.Is(err, jlite.ErrStandbyBehind) || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	testkit.Check(t, err)
+	testkit.Check(t, a.Close())
+	if choice == txCommit {
+		testkit.Check(t, c.Close())
+		restart(controlName, txStream)
+		c = switchOpen(t, cd, cfg("other"), o)
+		right = txOpen(t, c)
+		persisted, e := right.read(ctx, d.key())
+		testkit.Check(t, e)
+		if persisted.Decision != choice || persisted.Parts[0].Resolved {
+			t.Fatal("lost decision or resolved prematurely")
+		}
+		_, e = right.takeover(ctx, d.key(), persisted.revision)
+		testkit.Check(t, e)
+	}
+	b = switchOpen(t, bd, cfg("replica"), o)
+	want := ""
+	if choice == txCommit {
+		want = "handoff"
+	}
+	// alpha checks the transaction's effect on the successor.
+	alpha := func() {
+		t.Helper()
+		if !store {
 			txRead(t, &txSite{r: b}, "alpha", want)
-			if _, err = b.Write(ctx, jlite.WriteRequest{Namespace: "alpha", RequestID: "too-early", Mutations: txBatch("blocked")["alpha"]}); !errors.Is(err, engine.ErrTxHeld) {
-				t.Fatalf("admitted before coordinated completion: %v", err)
+		} else if txObjectFound(t, b, id) != (choice == txCommit) {
+			t.Fatalf("object after %s", choice)
+		}
+	}
+	alpha()
+	early := jlite.WriteRequest{Namespace: "alpha", RequestID: "too-early", Mutations: txBatch("blocked")["alpha"]}
+	if store {
+		// Main is free; the store stays held until completion.
+		beside := jlite.WriteRequest{Namespace: "alpha", RequestID: "beside", Mutations: []jlite.Mutation{{Operation: jlite.Put, Key: "beside", Value: []byte("main")}}}
+		_, err = b.Write(ctx, beside)
+		testkit.Check(t, err)
+		other, _ := txObject(t, "blocked")
+		early.Mutations = []jlite.Mutation{other}
+	}
+	if _, err = b.Write(ctx, early); !errors.Is(err, engine.ErrTxHeld) {
+		t.Fatalf("admitted before coordinated completion: %v", err)
+	}
+	for {
+		testkit.Check(t, b.RetryOpen("alpha"))
+		current, e := right.read(ctx, d.key())
+		testkit.Check(t, e)
+		if current.Parts[0].Resolved {
+			if current.Parts[0].ResolutionGrant == nil || current.Parts[0].ResolutionGrant.History == current.Parts[0].History {
+				t.Fatal("wrong resolution lineage")
 			}
-			for {
-				testkit.Check(t, b.RetryOpen("alpha"))
-				current, e := right.read(ctx, d.key())
-				testkit.Check(t, e)
-				if current.Parts[0].Resolved {
-					if current.Parts[0].ResolutionGrant == nil || current.Parts[0].ResolutionGrant.History == current.Parts[0].History {
-						t.Fatal("wrong resolution lineage")
-					}
-					break
-				}
-				if ctx.Err() != nil {
-					t.Fatal(ctx.Err())
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			done := txProgress(t, d.key(), right)
-			if done.Decision != choice {
-				t.Fatal(done)
-			}
-			testkit.Check(t, b.RetryOpen("alpha"))
-			testkit.Check(t, b.Close())
-			b = switchOpen(t, bd, cfg("replica"), o)
-			txRead(t, &txSite{r: b}, "alpha", want)
-			txRead(t, right, "beta", want)
-			_, err = b.Write(ctx, jlite.WriteRequest{Namespace: "alpha", RequestID: "next", Mutations: txBatch("next")["alpha"]})
-			testkit.Check(t, err)
-			a = switchOpen(t, ad, cfg("owner"), o)
-			if _, err = a.node("alpha"); !errors.Is(err, jlite.ErrNotAssigned) {
-				t.Fatal(err)
-			}
-			if final, e := b.Placement(ctx, "alpha"); e != nil || final.Prepared != nil || final.Owner != "replica" {
-				t.Fatal(final, e)
-			}
-		})
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	done := txProgress(t, d.key(), right)
+	if done.Decision != choice {
+		t.Fatal(done)
+	}
+	testkit.Check(t, b.RetryOpen("alpha"))
+	testkit.Check(t, b.Close())
+	b = switchOpen(t, bd, cfg("replica"), o)
+	alpha()
+	txRead(t, right, "beta", want)
+	_, err = b.Write(ctx, jlite.WriteRequest{Namespace: "alpha", RequestID: "next", Mutations: txBatch("next")["alpha"]})
+	testkit.Check(t, err)
+	if store {
+		next, _ := txObject(t, "next")
+		_, err = b.Write(ctx, jlite.WriteRequest{Namespace: "alpha", RequestID: "next-object", Mutations: []jlite.Mutation{next}})
+		testkit.Check(t, err)
+	}
+	a = switchOpen(t, ad, cfg("owner"), o)
+	if _, err = a.node("alpha"); !errors.Is(err, jlite.ErrNotAssigned) {
+		t.Fatal(err)
+	}
+	if final, e := b.Placement(ctx, "alpha"); e != nil || final.Prepared != nil || final.Owner != "replica" {
+		t.Fatal(final, e)
 	}
 }
 

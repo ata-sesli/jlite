@@ -21,7 +21,7 @@ func (r *Runtime) pinPrepared(ctx context.Context, n *Node, fence *jlite.Placeme
 	if stream == "" || fence.Policy.Write == "published" || len(fence.Candidates) != 1 || fence.Candidates[0].Node != fence.Successor {
 		return engine.ErrTxHeld
 	}
-	fence.Prepared = &jlite.PreparedTransfer{Key: h.Key, Stream: stream, Revision: h.Revision}
+	fence.Prepared = &jlite.PreparedTransfer{Key: h.Key, Stream: stream, Revision: h.Revision, Store: h.Store}
 	d, i, err := r.transferDecision(ctx, *fence, h.Database)
 	if err != nil {
 		return err
@@ -75,8 +75,9 @@ func (r *Runtime) transferDecision(ctx context.Context, p jlite.Placement, datab
 }
 
 // Zova cannot enable a new history while a prepared member is held.
-// Resolve on the promoted set before changing jlite_state. The ordinary
-// request sequence advances only if the prepared batch committed.
+// Resolve on the promoted set before changing jlite_state. Main's request
+// sequence advances only if a prepared batch of main committed; a store's
+// batch advances the store's own ledger.
 func (r *Runtime) resolvePromoted(ctx context.Context, db *zova.DB, p jlite.Placement, w *promotionWork) error {
 	d, _, err := r.transferDecision(ctx, p, w.database)
 	if err != nil {
@@ -85,7 +86,9 @@ func (r *Runtime) resolvePromoted(ctx context.Context, db *zova.DB, p jlite.Plac
 	decision, want := zova.PreparedAbort, zova.PreparedOutcomeAborted
 	if d.Decision == txCommit {
 		decision, want = zova.PreparedCommit, zova.PreparedOutcomeCommitted
-		w.sequence++
+		if p.Prepared.Store == nil {
+			w.sequence++
+		}
 	}
 	state, err := engine.ReadState(db)
 	if err != nil {

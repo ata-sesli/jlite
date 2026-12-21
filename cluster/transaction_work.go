@@ -16,9 +16,11 @@ import (
 )
 
 // Only a durable local interlock. A row never authorizes commit or abort.
+// Store names the store the transaction holds; nil means main.
 type txHold struct {
 	Key, Database, History string
 	Revision               uint64
+	Store                  *jlite.StoreSpec `json:",omitempty"`
 }
 
 func (c *controller) txValue(key string) (value string, err error) {
@@ -50,13 +52,22 @@ func (c *controller) hold(name string) (h txHold, err error) {
 }
 
 // A controller hold can precede prepare or outlive resolution. The reverse
-// is unsafe: an installed native prepare must always have its exact hold.
+// is unsafe: an installed native prepare must always have its exact hold,
+// and only the member the hold records is held.
 func (n *Node) checkPrepared(h txHold) error {
 	status, err := n.Status()
 	if err != nil {
 		return err
 	}
-	w := n.writer
+	w, err := n.writer.Member(h.Store)
+	if err != nil {
+		return err
+	}
+	for _, held := range n.writer.TxHeldMembers() {
+		if held != w {
+			return engine.ErrTxInvariant
+		}
+	}
 	return w.Locked(func(db *zova.DB) error {
 		if w.TxHeldLocked() && h.Key == "" || h.Key != "" && (h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != status.AssignmentRevision) {
 			return engine.ErrTxInvariant

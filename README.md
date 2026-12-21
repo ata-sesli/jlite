@@ -497,9 +497,12 @@ resumes its transaction. `Transact` returns once the decision is durable, and
 participants apply it afterwards, so readers can see namespaces at different
 stages.
 
-A namespace holds one outstanding transaction, and the hold blocks its
-ordinary writes. Transactions cover records and table rows of the main
-database, not store mutations.
+Each namespace's batch changes one member: the keyed records and table rows
+of the main database, or one bound store. A namespace holds one outstanding
+transaction. Until it completes, that member refuses ordinary writes
+(`ErrTxHeld`), as do adding and removing stores. The namespace's other
+members keep accepting writes. To keep a namespace writable during
+transactions, put the transactional data in its own store.
 
 If an owner is revoked before the decision, the transaction aborts. A recorded
 commit stays: the revoked participant keeps its hold offline until the
@@ -724,8 +727,8 @@ restored.
   control stream orders records but doesn't authenticate their contents.
 - **One writer per namespace.** No multi-owner writes, and no cross-namespace
   reads at one snapshot.
-- **Transactions** run under fixed ownership, cover the main database only,
-  and admit one outstanding transaction per namespace.
+- **Transactions** run under fixed ownership, change one member (main or one
+  store) per namespace, and admit one outstanding transaction per namespace.
 - **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are
   rejected. Start from fresh directories.

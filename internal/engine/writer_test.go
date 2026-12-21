@@ -28,6 +28,16 @@ func openTestWriter(t *testing.T, path string, cfg jlite.Config, options jlite.W
 	return w
 }
 
+// queued builds a write as Admit queues it.
+func queued(t *testing.T, r jlite.WriteRequest) *QueuedWrite {
+	t.Helper()
+	fingerprint, err := r.Fingerprint(jlite.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &QueuedWrite{request: r.Normalized(), fingerprint: fingerprint}
+}
+
 func TestWriterSameBatchDuplicatesAndConflicts(t *testing.T) {
 	w := openTestWriter(t, filepath.Join(t.TempDir(), "batch.zova"), testkit.LocalConfig(), jlite.DefaultWriterOptions())
 	r := testkit.Write()
@@ -36,7 +46,7 @@ func TestWriterSameBatchDuplicatesAndConflicts(t *testing.T) {
 	other := r.Normalized()
 	other.RequestID, other.Mutations[0].Key = "req-2", "other"
 	w.mu.Lock()
-	results := w.applyBatch([]*QueuedWrite{{request: r}, {request: r}, {request: conflict}, {request: other}})
+	results := w.applyBatch([]*QueuedWrite{queued(t, r), queued(t, r), queued(t, conflict), queued(t, other)})
 	w.mu.Unlock()
 	if results[0].err != nil || results[1].err != nil || results[0].result != results[1].result ||
 		!errors.Is(results[2].err, jlite.ErrRequestConflict) || results[3].err != nil || results[3].result.Sequence != 2 {
@@ -60,7 +70,7 @@ func TestWriterRollsBackWholeBatchOnStorageError(t *testing.T) {
 	r := testkit.Write()
 	second := r.Normalized()
 	second.RequestID, second.Mutations[0].Key = "req-2", "other"
-	results := w.applyBatch([]*QueuedWrite{{request: r}, {request: second}})
+	results := w.applyBatch([]*QueuedWrite{queued(t, r), queued(t, second)})
 	w.mu.Unlock()
 	for _, result := range results {
 		if result.result.Sequence != 0 || !errors.Is(result.err, jlite.ErrWriterFailed) {

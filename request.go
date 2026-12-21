@@ -233,10 +233,17 @@ func (r WriteRequest) Fingerprint(l Limits) (string, error) {
 	if err := r.Validate(l); err != nil {
 		return "", err
 	}
+	// A shallow copy suffices: encoding only reads the mutations.
+	mutations := slices.Clone(r.Mutations)
+	for i := range mutations {
+		if len(mutations[i].Value) == 0 {
+			mutations[i].Value = []byte{}
+		}
+	}
 	payload := struct {
 		Namespace string     `json:"namespace"`
 		Mutations []Mutation `json:"mutations"`
-	}{r.Namespace, r.Normalized().Mutations}
+	}{r.Namespace, mutations}
 	wire, err := json.Marshal(payload)
 	if err != nil {
 		return "", err

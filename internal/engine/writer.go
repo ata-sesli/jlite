@@ -95,9 +95,10 @@ type writeOutcome struct {
 
 // QueuedWrite is a write the writer admitted.
 type QueuedWrite struct {
-	request jlite.WriteRequest
-	bytes   int
-	reply   chan writeOutcome
+	request     jlite.WriteRequest
+	fingerprint string
+	bytes       int
+	reply       chan writeOutcome
 }
 
 // OpenWriter creates or reopens a local owner database using Zova CWAL,
@@ -183,6 +184,23 @@ func (w *Writer) Admit(ctx context.Context, r jlite.WriteRequest) (*QueuedWrite,
 		}
 		return c.Admit(ctx, r)
 	}
+	// Validation, encoding and hashing run before admitMu, so concurrent
+	// callers do them in parallel and the commit only stores the fingerprint.
+	fingerprint, err := r.Fingerprint(w.cfg.Limits)
+	if err != nil {
+		return nil, err
+	}
+	if err := w.LiveSchema().CheckMutations(r.Mutations); err != nil {
+		return nil, err
+	}
+	wire, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	if len(wire) > w.cfg.Limits.MaxRequestBytes {
+		return nil, jlite.ErrInvalidRequest
+	}
+	q := &QueuedWrite{request: r.Normalized(), fingerprint: fingerprint, bytes: len(wire), reply: make(chan writeOutcome, 1)}
 	w.admitMu.Lock()
 	defer w.admitMu.Unlock()
 	if err := w.available(); err != nil {
@@ -203,24 +221,9 @@ func (w *Writer) Admit(ctx context.Context, r jlite.WriteRequest) (*QueuedWrite,
 	if w.pendingCount >= w.options.MaxPendingOperations {
 		return nil, jlite.ErrAdmissionFull
 	}
-	if err := r.Validate(w.cfg.Limits); err != nil {
-		return nil, err
-	}
-	if err := w.LiveSchema().CheckMutations(r.Mutations); err != nil {
-		return nil, err
-	}
-	wire, err := json.Marshal(r)
-	if err != nil {
-		return nil, err
-	}
-	if len(wire) > w.cfg.Limits.MaxRequestBytes {
-		return nil, jlite.ErrInvalidRequest
-	}
-	if len(wire) > w.options.MaxPendingBytes-w.pendingBytes {
+	if q.bytes > w.options.MaxPendingBytes-w.pendingBytes {
 		return nil, jlite.ErrAdmissionFull
 	}
-	r = r.Normalized()
-	q := &QueuedWrite{request: r, bytes: len(wire), reply: make(chan writeOutcome, 1)}
 	w.pendingCount++
 	w.pendingBytes += q.bytes
 	w.queue <- q
@@ -652,11 +655,7 @@ func (w *Writer) mutateBatch(batch []*QueuedWrite, outcomes []writeOutcome) erro
 			outcomes[i].err = rejected
 			continue
 		}
-		fingerprint, err := r.Fingerprint(w.cfg.Limits)
-		if err != nil {
-			return err
-		}
-		if err := w.exec("INSERT INTO "+w.ledger("jlite_requests")+" VALUES(?,?,?)", requestKey(r), fingerprint, int64(sequence+1)); err != nil {
+		if err := w.exec("INSERT INTO "+w.ledger("jlite_requests")+" VALUES(?,?,?)", requestKey(r), q.fingerprint, int64(sequence+1)); err != nil {
 			return err
 		}
 		sequence++

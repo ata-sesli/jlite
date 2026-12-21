@@ -77,7 +77,7 @@ func TestRelationalRows(t *testing.T) {
 	missing := testkit.RowWrite("missing", jlite.Mutation{Operation: jlite.Update, Table: "users", Row: testkit.Row(map[string]string{"id": "2", "name": `"Bob"`})})
 	bob := testkit.RowWrite("bob", jlite.Mutation{Operation: jlite.Upsert, Table: "users", Row: testkit.Row(map[string]string{"id": "2", "name": `"Bob"`, "score": "null"})})
 	w.mu.Lock()
-	results := w.applyBatch([]*QueuedWrite{{request: dup.Normalized()}, {request: missing.Normalized()}, {request: bob.Normalized()}})
+	results := w.applyBatch([]*QueuedWrite{queued(t, dup), queued(t, missing), queued(t, bob)})
 	w.mu.Unlock()
 	if !errors.Is(results[0].err, jlite.ErrRowExists) || !errors.Is(results[1].err, jlite.ErrRowNotFound) || results[2].err != nil || results[2].result.Sequence != 2 {
 		t.Fatalf("batch = %+v", results)

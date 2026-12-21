@@ -13,7 +13,7 @@ import (
 	"jlite"
 )
 
-const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file|remove-stores file"
+const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|await-transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file|remove-stores file"
 
 // parseCtl completes c, which holds the ctl flags, from the operation and
 // its arguments.
@@ -39,7 +39,7 @@ func parseCtl(a []string, c *command) error {
 		var t jlite.TransactionRequest
 		t, err = readTransaction(a[1])
 		c.Transaction = &t
-	case op == "transaction" && n == 2:
+	case (op == "transaction" || op == "await-transaction") && n == 2:
 		c.TransactionID = a[1]
 	case op == "write" && n == 2:
 		c.Write = new(jlite.WriteRequest)

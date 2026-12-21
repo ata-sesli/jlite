@@ -490,12 +490,20 @@ once per cluster).
 jlite ctl provision-transactions
 jlite ctl transact request.json      # {"id": "...", "writes": [{"namespace": "...", "mutations": [...]}]}
 jlite ctl transaction 0123456789abcdef0123456789abcdef
+jlite ctl await-transaction 0123456789abcdef0123456789abcdef
 ```
 
 The ID is 32 lowercase hex characters, chosen by the caller. Retrying an ID
 resumes its transaction. `Transact` returns once the decision is durable, and
 participants apply it afterwards, so readers can see namespaces at different
 stages.
+
+To read back what a transaction wrote, call `AwaitTransaction`. It returns
+once every participant has applied the commit, and its result carries a commit
+token per namespace (`tokens`). A read of a namespace with its token waits
+until the namespace includes the transaction, on the owner or a standby, as
+after an ordinary write. Each namespace is read on its own; reads of several
+namespaces don't form one snapshot.
 
 Each namespace's batch changes one member: the keyed records and table rows
 of the main database, or one bound store. A namespace holds one outstanding
@@ -629,7 +637,7 @@ jlite ctl [--socket PATH] [--namespace NS] COMMAND
 | Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby` |
 | Ownership | `drain`, `switchover`, `fence-owner`, `revoke-owner`, `promote` |
 | Maintenance | `retry-open`, `change-schema FILE`, `add-stores FILE`, `remove-stores FILE` |
-| Transactions | `provision-transactions`, `transact FILE`, `transaction ID` |
+| Transactions | `provision-transactions`, `transact FILE`, `transaction ID`, `await-transaction ID` |
 | Changes | `provision-changes`, `changes SUBSCRIPTION [TABLE]`, `unsubscribe SUBSCRIPTION [TABLE]` |
 
 `get` takes `--token` and `--ownership-epoch`; `put` and `delete` take

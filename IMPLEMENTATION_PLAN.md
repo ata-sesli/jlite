@@ -528,8 +528,9 @@ Support atomic commitment across independently owned Zova namespaces. Zova provi
 | `TestFixedRevokeRacesDecision` | Concurrent revocation and decision. Either outcome; a commit counted only votes within the cut. |
 | `TestFixedRevokeAfterCommit` | The commit stands and the record stays incomplete while the revoked participant is held. |
 | `TestTransactionAPI` | Round trip, idempotent retry, conflicting ID reuse, abort at the deadline and recovery when the offline participant returns. |
+| `TestTransactionTokens` | A committed transaction returns a commit token per namespace once applied; reads with those tokens wait on a paused standby; an abort returns none. |
 
-`Runtime.Transact`, `TransactionStatus`, `ProvisionTransactions`, the CLI commands and the managed transaction worker are experimental. The single-host tests above qualify them; they are not production-ready.
+`Runtime.Transact`, `TransactionStatus`, `AwaitTransaction`, `ProvisionTransactions`, the CLI commands and the managed transaction worker are experimental. The single-host tests above qualify them; they are not production-ready.
 
 The checklist below tracks release qualification. Production use of distributed transactions still waits for durability at each acknowledgement level, safe promotable membership changes, authoritative decision storage on independent failure domains and stable Zova 2.0. Production use of switchover, promotion and automatic failover also waits for multi-host qualification. Automatic failover is off by default. Revalidate all assumed APIs and guarantees against stable Zova 2.0.
 
@@ -722,9 +723,15 @@ switchover. `TestMayHold` covers the per-member and eight-hold limits.
 #### Cross-namespace reads and control-record signing
 
 - Cross-namespace snapshot reads stay out of scope. Zova has no reads at a past
-  position, and its consistent cuts stop at one set. If a caller needs
-  read-your-writes across namespaces, add a multi-namespace read that takes a
-  commit token per namespace. That is causal, not a snapshot.
+  position, and its consistent cuts stop at one set.
+- Read-your-writes across namespaces is implemented. A write returns its commit
+  token, and `AwaitTransaction` returns a token per namespace once every
+  participant has applied a commit (each participant's recorded resolution
+  token). A read with a namespace's token waits for that namespace. That is
+  causal, not a snapshot. A multi-namespace read call would only bundle these
+  reads and is not planned. `TestTransactionTokens` reads with the tokens on
+  a standby whose delivery is paused, and `TestStoreTransaction` reads a store
+  with one.
 - Signed control records wait until nodes or broker accounts aren't equally
   trusted. Until then, broker permissions are the control. Signatures protect
   content, not availability, so they wouldn't replace those permissions.

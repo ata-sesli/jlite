@@ -233,6 +233,7 @@ func TestParseCtl(t *testing.T) {
 		"promote":    {[]string{"promote", "4"}, command{}, command{Operation: "promote", Revision: 4}},
 		"changes":    {[]string{"changes", "sub", "users"}, command{}, command{Operation: "changes", Subscription: "sub", Table: "users"}},
 		"wait":       {[]string{"wait-applied", "tok"}, command{}, command{Operation: "wait-applied", CommitToken: "tok"}},
+		"await":      {[]string{"await-transaction", "id"}, command{}, command{Operation: "await-transaction", TransactionID: "id"}},
 	}
 	for name, tc := range valid {
 		c := tc.flags

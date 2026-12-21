@@ -37,11 +37,14 @@ type TransactionWrite struct {
 
 // TransactionResult reports the durable decision. Complete means every
 // participant resolved it; until then, participants can show different
-// stages of the outcome.
+// stages of the outcome. Tokens maps each namespace that has applied a
+// committed transaction to a commit token: a read of that namespace with the
+// token waits until it includes the transaction.
 type TransactionResult struct {
-	ID       string `json:"id"`
-	Decision string `json:"decision,omitempty"`
-	Complete bool   `json:"complete,omitempty"`
+	ID       string            `json:"id"`
+	Decision string            `json:"decision,omitempty"`
+	Complete bool              `json:"complete,omitempty"`
+	Tokens   map[string]string `json:"tokens,omitempty"`
 }
 
 // NewTransactionID returns a random transaction ID.

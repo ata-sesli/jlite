@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -185,5 +186,67 @@ func TestTransactionAPI(t *testing.T) {
 	}
 	if m, err = b.Metrics(); err != nil || m.Transactions.Prepare.Count == 0 || m.Transactions.Committed != 0 {
 		t.Fatalf("participant transaction metrics: %+v %v", m.Transactions, err)
+	}
+}
+
+// A committed transaction returns a commit token per namespace once every
+// participant applied it. A read with that token waits for the namespace,
+// also on a standby whose delivery is paused. An abort returns none.
+func TestTransactionTokens(t *testing.T) {
+	o, _ := threeBrokers(t)
+	replicatedControl(t, o, txTableConfig("owner"))
+	txWorkerOff = false
+	a := managedOpen(t, t.TempDir(), txTableConfig("owner"), o)
+	b := managedOpen(t, t.TempDir(), txTableConfig("other"), o)
+	sd := t.TempDir()
+	s := managedOpen(t, sd, txTableConfig("replica"), o)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	testkit.Check(t, a.ProvisionTransactions(ctx))
+	n, err := s.node("alpha")
+	testkit.Check(t, err)
+	l := n.link
+	l.cancel()
+	<-l.done
+
+	one := txRequest(jlite.NewTransactionID(), "one")
+	result, err := a.Transact(ctx, one)
+	if err != nil || result.Decision != txCommit {
+		t.Fatalf("commit: %+v %v", result, err)
+	}
+	// Any runtime can wait, also a participant that did not coordinate.
+	result, err = b.AwaitTransaction(ctx, one.ID)
+	if err != nil || len(result.Tokens) != 2 || result.Tokens["alpha"] == "" || result.Tokens["beta"] == "" {
+		t.Fatalf("await: %+v %v", result, err)
+	}
+	read := func(namespace string) jlite.ReadRequest {
+		return jlite.ReadRequest{Namespace: namespace, Key: "key", CommitToken: result.Tokens[namespace]}
+	}
+	if _, err = s.Get(read("alpha")); !errors.Is(err, jlite.ErrNotApplied) {
+		t.Fatalf("paused standby: %v", err)
+	}
+	if v, err := s.Read(ctx, read("beta")); err != nil || string(v.Value) != "one" {
+		t.Fatalf("beta standby: %+v %v", v, err)
+	}
+	testkit.Check(t, s.Close())
+	s = managedOpen(t, sd, txTableConfig("replica"), o)
+	if v, err := s.Read(ctx, read("alpha")); err != nil || string(v.Value) != "one" {
+		t.Fatalf("alpha standby: %+v %v", v, err)
+	}
+	status, err := a.TransactionStatus(ctx, one.ID)
+	if err != nil || !reflect.DeepEqual(status.Tokens, result.Tokens) {
+		t.Fatalf("status: %+v %v", status, err)
+	}
+
+	testkit.Check(t, b.Close())
+	two := txRequest(jlite.NewTransactionID(), "two")
+	wait, stop := context.WithTimeout(ctx, 2*time.Second)
+	_, err = a.Transact(wait, two)
+	stop()
+	if !errors.Is(err, jlite.ErrTransactionAborted) {
+		t.Fatalf("deadline: %v", err)
+	}
+	if result, err = a.AwaitTransaction(ctx, two.ID); !errors.Is(err, jlite.ErrTransactionAborted) || result.Decision != txAbort || result.Tokens != nil {
+		t.Fatalf("abort: %+v %v", result, err)
 	}
 }

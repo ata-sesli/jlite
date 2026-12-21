@@ -21,7 +21,8 @@ type command struct {
 	Key            string `json:"key,omitempty"`
 	Value          string `json:"value,omitempty"`
 	MinSequence    uint64 `json:"min_sequence,omitempty"`
-	// Transaction is set by "transact"; TransactionID by "transaction".
+	// Transaction is set by "transact"; TransactionID by "transaction" and
+	// "await-transaction".
 	Transaction   *jlite.TransactionRequest `json:"transaction,omitempty"`
 	TransactionID string                    `json:"transaction_id,omitempty"`
 	// Subscription and Table name a change subscription.
@@ -40,7 +41,7 @@ type command struct {
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "write", "change-schema", "add-stores", "remove-stores":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "await-transaction", "write", "change-schema", "add-stores", "remove-stores":
 		return true
 	}
 	return false
@@ -52,7 +53,7 @@ type response struct {
 	Write     *jlite.WriteResult `json:"write,omitempty"`
 	Read      *jlite.ReadResult  `json:"read,omitempty"`
 	Status    *jlite.NodeStatus  `json:"status,omitempty"`
-	// Transaction is set by "transact" and "transaction", also with an error.
+	// Transaction is set by the transaction commands, also with an error.
 	Transaction *jlite.TransactionResult `json:"transaction,omitempty"`
 	// Changes is set by "changes" when a batch arrived.
 	Changes *jlite.ChangeBatch `json:"changes,omitempty"`
@@ -113,7 +114,7 @@ func applyNodeCommand(ctx context.Context, n *cluster.Runtime, c command) (respo
 		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		err = n.ProvisionChanges(wait, jlite.ChangeStreamOptions{})
-	case "transact", "transaction":
+	case "transact", "transaction", "await-transaction":
 		return applyTransactionCommand(ctx, n, c), true
 	case "search":
 		// Each search names its namespace.
@@ -129,12 +130,13 @@ func applyNodeCommand(ctx context.Context, n *cluster.Runtime, c command) (respo
 	return r, true
 }
 
-// applyTransactionCommand runs or looks up a transaction. Its result is
-// reported also with an error.
+// applyTransactionCommand runs, looks up or waits for a transaction. Its
+// result is reported also with an error.
 func applyTransactionCommand(ctx context.Context, n *cluster.Runtime, c command) response {
 	var t jlite.TransactionResult
 	var err error
-	if c.Operation == "transact" {
+	switch c.Operation {
+	case "transact":
 		if c.Transaction == nil {
 			return response{Error: "transaction required"}
 		}
@@ -142,7 +144,11 @@ func applyTransactionCommand(ctx context.Context, n *cluster.Runtime, c command)
 		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		t, err = n.Transact(wait, *c.Transaction)
-	} else {
+	case "await-transaction":
+		wait, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		t, err = n.AwaitTransaction(wait, c.TransactionID)
+	default:
 		wait, cancel := context.WithTimeout(ctx, readWait)
 		defer cancel()
 		t, err = n.TransactionStatus(wait, c.TransactionID)

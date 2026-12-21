@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
@@ -21,7 +22,19 @@ func transactionBatches(r jlite.TransactionRequest) map[string][]jlite.Mutation 
 }
 
 func txResult(d txRecord) jlite.TransactionResult {
-	return jlite.TransactionResult{ID: d.key(), Decision: d.Decision, Complete: d.Complete}
+	result := jlite.TransactionResult{ID: d.key(), Decision: d.Decision, Complete: d.Complete}
+	if d.Decision != txCommit {
+		return result
+	}
+	for _, p := range d.Parts {
+		if p.ResolutionToken != "" {
+			if result.Tokens == nil {
+				result.Tokens = map[string]string{}
+			}
+			result.Tokens[p.Placement.Namespace] = p.ResolutionToken
+		}
+	}
+	return result
 }
 
 // matches reports whether a stored record carries this request. A completed
@@ -201,6 +214,41 @@ func (t *txSite) await(ctx context.Context, d txRecord) (jlite.TransactionResult
 		return txResult(d), jlite.ErrTransactionAborted
 	}
 	return txResult(d), nil
+}
+
+// AwaitTransaction waits until every participant has applied a committed
+// transaction, so the result carries a commit token for each namespace. An
+// abort returns at its decision with ErrTransactionAborted. Unlike Transact,
+// it never decides: an undecided transaction stays undecided when ctx ends.
+func (r *Runtime) AwaitTransaction(ctx context.Context, id string) (jlite.TransactionResult, error) {
+	if _, err := jlite.ParseTransactionID(id); err != nil {
+		return jlite.TransactionResult{ID: id}, err
+	}
+	s, err := r.txSite(ctx)
+	if err != nil {
+		return jlite.TransactionResult{ID: id}, err
+	}
+	for {
+		changed := r.txChanged.Wait()
+		d, err := s.read(ctx, id)
+		if err != nil {
+			return jlite.TransactionResult{ID: id}, err
+		}
+		if d.Decision == txAbort {
+			return txResult(d), jlite.ErrTransactionAborted
+		}
+		if d.Decision == txCommit && !slices.ContainsFunc(d.Parts, func(p txPart) bool { return !p.Resolved }) {
+			return txResult(d), nil
+		}
+		// A resolution is a new record. Check again after a second in case
+		// a notification was dropped.
+		select {
+		case <-ctx.Done():
+			return txResult(d), ctx.Err()
+		case <-changed:
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // abandon records an abort for an undecided transaction. The conditional

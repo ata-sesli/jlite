@@ -66,6 +66,9 @@ item when its code and tests are on `main`.
   namespaces with no pinned standby.
 - [x] Revocation tests before prepare, after prepare, during decision
   recording and after commit.
+- [x] Read-your-writes after a transaction: `AwaitTransaction` (and
+  `ctl await-transaction`) returns a commit token per namespace once every
+  participant applied the commit. `TestTransactionTokens`.
 - [ ] Production qualification: durability at each acknowledgement level, safe
   promotable membership changes, decision storage on independent failure
   domains and stable Zova 2.0.

@@ -92,6 +92,11 @@ func TestStoreTransaction(t *testing.T) {
 	if !txObjectFound(t, x.a, "alpha", id) {
 		t.Fatal("committed object missing")
 	}
+	// The store read accepts the namespace's resolution token.
+	token := txResult(done).Tokens["alpha"]
+	if v, err := x.a.Get(jlite.ReadRequest{Namespace: "alpha", Store: txStoreName, Object: id, CommitToken: token}); err != nil || !v.Found {
+		t.Fatalf("store read at %q: %+v %v", token, v, err)
+	}
 	txRead(t, x.left, "alpha", "main")
 	txRead(t, x.right, "beta", "one")
 	awaitFree(t, x.a, "alpha")
@@ -107,7 +112,7 @@ func TestStoreTransaction(t *testing.T) {
 	d, err = x.left.begin(ctx, newXID(), batch)
 	testkit.Check(t, err)
 	done = txProgress(t, d.key(), x.left, x.right)
-	if done.Decision != txAbort || !done.Parts[0].Rejected {
+	if done.Decision != txAbort || !done.Parts[0].Rejected || txResult(done).Tokens != nil {
 		t.Fatalf("unknown store: %+v", done)
 	}
 	if txObjectFound(t, x.a, "alpha", missingID) {

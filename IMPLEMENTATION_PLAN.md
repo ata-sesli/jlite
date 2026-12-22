@@ -6,7 +6,7 @@
 
 **Stack** — Go, Zova 2.0, and NATS JetStream
 
-The approved scope covers one concrete strategy, owner–standby. Keep **v0.4** as the first major engineering checkpoint. Implement the existing phases without adding strategies, speculative abstractions, or features.
+The approved scope covers one concrete strategy, owner–standby. Keep **v0.4** as the first major engineering checkpoint. Implement the existing phases without adding strategies, speculative abstractions, or features. Phase 13 is the one extension: writes across members, namespace changes at runtime, replica choice for reads, and policy presets.
 
 **Implementation update — 2026-12-12.** The v2 replication implementation was removed before native replication was available. This supersedes the original removal sequence in section 8. The experimental runtime uses the [Zova Gate A revision](https://github.com/ata-sesli/zova/issues/369) for local namespaces and static owner–standby operation. It transfers a native bootstrap and opaque envelopes through authenticated JetStream. Controller Zova stores the history binding and transfer checkpoints. Reads on standbys see applied data. Writes default to local commit. The Phase 4 experiment adds native acknowledgements, bounded history, online bootstrap refresh and automatic recovery of expired standbys. Phase 5 adds experimental per-namespace acknowledgements, token reads and a bounded retry window. Phase 6 adds opt-in managed standby placement under a fixed owner. Stable qualification and distributed correctness gates remain open.
 
@@ -114,7 +114,7 @@ Resolve four decisions from the namespace definition. Keep the decisions explici
 
 Keep namespace identity, request validation, controller persistence, transport, and lifecycle management shared. Resolve routing and completion through the namespace's selected behavior. Keep owner lookup, standby counts, history positions, and promotion rules inside the operations that need them.
 
-Validate the combination at assignment time and when policies change. For example, reject a receipt requirement that exceeds the assigned standby count. If an assigned standby later becomes unavailable, honor the configured timeout without weakening the guarantee. Future namespaces may select different compatible combinations in the same cluster. Start with concrete Go functions and configuration checks. Defer additional strategies, a registry, and plugin APIs.
+Validate the combination at assignment time and when policies change. For example, reject a receipt requirement that exceeds the assigned standby count. If an assigned standby later becomes unavailable, honor the configured timeout without weakening the guarantee. Future namespaces may select different compatible combinations in the same cluster. Start with concrete Go functions and configuration checks. Defer additional strategies, a registry, and plugin APIs. The presets of Phase 13 only name combinations of these settings.
 
 ## 4. Storage model
 
@@ -221,7 +221,7 @@ Build a reliable standalone storage node before introducing distributed behavior
 - [ ] Implement bounded write admission and transaction batching.
 - [ ] Serve reads from read-only handles independent of the write path.
 - [ ] Keep request bookkeeping per member, so disjoint writes share no rows.
-- [ ] Run one batching writer per written member and declare footprints for requests that span members.
+- [ ] Run one batching writer per written member and declare footprints for requests that span members. The writers exist; requests that span members are designed in Phase 13.
 - [ ] Handle Zova `Conflict` by retrying the complete transaction.
 - [ ] Implement graceful shutdown and recovery of interrupted local operations.
 
@@ -1127,6 +1127,367 @@ Establish operational correctness and measurable performance. Add diagnostics an
 
 Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) to inform engine requirements. Qualify JLite separately for network and distributed failures.
 
+### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
+
+**Status: task 1 is implemented; nothing else here is.** The user chose these
+four items and their order on 2026-12-22, and approved the design of writes
+across members with its two decisions. Tasks 6 to 8 wait for the decisions
+listed after them.
+
+A *member* is main (keyed records and tables) or one bound store (object,
+vector or graph). A *spanning write* changes several members of one namespace.
+
+#### Writes across members
+
+**Problem.** A request changes one member. An application that stores a
+document's row in main, its content in an object store and its embedding in a
+vector store needs three requests. A crash or a refusal between them leaves a
+row without its object, or a vector for a document that doesn't exist.
+
+**Guarantee.** One `WriteRequest` may change any members of its namespace:
+
+- All its mutations commit together or none does, also across a crash.
+- A rejected mutation, such as `ErrRowExists`, leaves no change in any member.
+- Retrying the same request returns its first result and writes nothing.
+- Its `CommitToken` covers every member. A standby shows the write in all of
+  them or in none, because one replication envelope carries the whole commit.
+
+Unchanged: two reads are still two moments, even in one namespace, and requests
+queued for different members have no order between them. `MaxRequestBytes`
+(128 KiB by default) still bounds a request. For a large object, upload its
+chunks first; the last request then creates the object together with its row
+and vector.
+
+**Approach.** Zova already commits a transaction over several members of a CWAL
+set atomically. `BeginPreparable` takes the members it will write and reserves
+only those. JLite adds a third path beside the two it has:
+
+| Request | Path |
+|---|---|
+| One member | Today's batching writer of that member, unchanged |
+| Several members of one namespace | New spanning writer, one native transaction |
+| Several namespaces | Two-phase commit, as today |
+
+The request format stays the same. `WriteRequest.Validate` stops refusing mixed
+members, and the member set is derived from the mutations in one fixed order:
+main, then stores by role and name.
+
+**Request identity.** Each member has its own ledger of request IDs, its own
+sequence and its own request epoch. A spanning request is recorded once, in its
+*home member*: main if it writes main, otherwise its first store in the fixed
+order.
+
+- `RequestEpoch` in the request and `Sequence` in the result are the home
+  member's. For a write that includes main, clients use `NodeStatus.RequestEpoch`
+  as they do now.
+- Every other member it writes advances its sequence by one without a ledger
+  row, as a transaction's prepare does today (`txMutate`). Whoever compares
+  sequences to detect changes, such as the snapshot read design, sees it.
+- An identical retry has the same members, so it finds the same home. Reusing a
+  request ID for different members with a different home isn't detected, as is
+  already the case for one ID used on two members.
+
+**The spanning writer.** One per namespace, opened on first use like a store
+writer, with its own Zova handle and a view of each store it needs. It reuses
+the queue, batching, savepoint, ledger and retry code of `Writer`.
+
+1. Take the next request and any queued behind it with the *same* member set, up
+   to the batch limits. A different set starts the next batch.
+2. Lock the writers of those members in the fixed order. Their own commits are
+   excluded, so nothing in the process competes for Zova's reservations. Writers
+   of other members keep committing.
+3. Check that each member still exists and hasn't failed.
+4. Begin with `Writes` naming those members, apply each request in a savepoint,
+   update the ledger and sequences, and commit.
+5. Release admission in every member, wake waiters, then answer.
+
+Main's schema can change only under main's lock, so a batch that includes main
+uses the schema it finds there. The writer drops cached statements and store
+views when the schema version moved since its last batch.
+
+The new lock order is main, stores in the fixed order, then admission locks in
+the same order. `storeMu` stays between main and the stores. A batch without
+main never asks for main's lock while it holds a store's.
+
+**Admission.** An admitted spanning request counts as pending, in operations and
+bytes, in every member it writes and in the spanning writer. The counts change
+together or not at all. What follows from this:
+
+- A prepared transaction can't take a member that a queued spanning write
+  needs, and a spanning write to a held member is refused with `ErrTxHeld`.
+- `Drain`, `DrainNamespace`, `WaitIdle` and the pending limits work per member
+  as they do now. `NodeStatus` must count each request once.
+- `Stalled`, `Close` and `Status` must include the spanning writer. `Close`
+  finishes its queue before it closes the store writers.
+- `RemoveStores` doesn't wait for queued spanning writes, because it holds
+  main's lock and they may need it. Step 3 refuses those that name the removed
+  store, with nothing committed.
+
+**Failure.** `Busy`, `Conflict` and replication backpressure commit nothing and
+leave every writer healthy, as today. Any other failure stops the spanning
+writer and the writers of the members it was writing, since the state of their
+last commit is unknown.
+
+**A new crash risk.** A commit over several files has a case that a commit to
+one file doesn't. If the process dies inside it, Zova removes the partial commit
+on the next open, but in rare cases it can't prove that this is safe and refuses
+the set for good (`CommitSetNeedsRepair`, `CommitSetBroken`). Zova documents one
+such case for a crash of every process using the set, which is the normal crash
+of a JLite node: the lowest page written to a member had no earlier version in
+its log and hadn't changed. Nothing repairs such a set.
+
+- With a nominated standby that holds the last confirmed commit: it can take
+  over, and the old owner rejoins with a new copy. Automatic failover doesn't
+  notice this case today, because the restarted node answers on the broker while
+  the namespace is blocked. An operator has to revoke and promote until task 2
+  changes that.
+- Otherwise: restore a backup. Writes made after it are lost.
+- Single-member writes are not exposed, so only namespaces that use spanning
+  writes take the risk.
+
+The README must say this. The kill test below measures how often it happens in
+practice; if it is not rare, the spanning writer stays off until Zova changes.
+
+**Transactions with spanning writes (second stage).** A `TransactionWrite` may
+then change several members of its namespace. The hold and the carried transfer
+name a list of members instead of one:
+
+- `txHold.Store` and `PreparedTransfer.Store` become `Members`. Two holds of a
+  namespace never share a member. The limit of eight counts transactions, as
+  Zova's does.
+- The participant prepares and resolves on the spanning writer under the locks
+  of all its members, with `Writes` naming them and no `Reads`. All or none are
+  held, and a held or missing member is a no vote.
+- `resolveRevoked` and `resolveTransfer` count one step of main's sequence for
+  each commit whose members include main, not only for those without a store.
+- A transaction that writes main and a store closes both to ordinary writes
+  until it completes. The README advice to keep transactional data in its own
+  store stays.
+
+**Costs.** A spanning batch blocks ordinary commits of all its members while it
+commits, and it syncs several files. Its latency is unmeasured; task 2 measures
+it. Applications should span members only where they need atomicity.
+
+**Alternatives considered.**
+
+| Alternative | Why not |
+|---|---|
+| Record the request in every member it writes | One `RequestEpoch` can't match several members' epochs |
+| Always record it in main | Writes that touch only stores would queue behind main |
+| Run it on main's handle | Same: main stops for writes that don't touch it |
+| Two-phase commit between members | Zova already commits them atomically, without a decision record |
+| Undeclared members, retried on conflict | A busy member could starve it, and the plan forbids it for spanning requests |
+
+**Decisions (approved 2026-12-22).**
+
+1. The home member's identity: `Sequence` and `RequestEpoch` mean main's
+   whenever main is written.
+2. The crash risk is acceptable, limited to namespaces that use spanning
+   writes, provided that the kill test supports it.
+
+#### Implementation tasks
+
+Constraints for every task: test first; build and test on Fedora in Podman only;
+no compatibility with older data or streams; subscribe rather than poll. Each
+task ends with vet, the full race suite, and its README and `CHECKLIST.md` items.
+
+```bash
+./run.sh 'cd /src && sh scripts/go.sh vet ./... && sh scripts/go.sh test -race -count=1 -timeout 30m ./...'
+```
+
+Task 1 comes first; 2 and 3 need it. Tasks 4 to 8 don't need 1 to 3. Task 5
+needs the shared change flow of 4, 6 needs the catalogue of 5, and 8 needs the
+setting of 7. Cross-namespace snapshot reads (Phase 7) fit after task 3, once
+their own four decisions are made.
+
+**Task 1. Spanning writes in the engine.** Outcome: a local namespace accepts
+them.
+
+- Files: `request.go`, `stores.go` (member set and home of a request);
+  `internal/engine/writer.go`, `writer_stores.go`, `writer_schema.go`; new
+  `internal/engine/writer_span.go`.
+- First test, before any production code: on one handle with several store views,
+  a savepoint rolled back inside a `BeginPreparable` transaction undoes its
+  changes in main and in every store. Zova's documents don't state this for
+  several members, and the design depends on it. If it fails, stop and revise.
+- Tests in `internal/engine/writer_test.go` and `stores_test.go`: atomic commit
+  over main, object, vector and graph; rejection in the last member leaves
+  nothing; retry, changed payload and expired epoch; single-member writers
+  committing at the same time; a held member; full admission in one member
+  leaves the others' counts unchanged; drain, close and `WaitIdle` with queued
+  spanning writes; `RemoveStores` and `ChangeSchema` racing them.
+- `TestVectorStore` expects the mixed-member refusal today and changes.
+
+*Done.* `writer_span.go` holds the spanning writer and `writer_span_test.go` its
+tests. Zova undoes a savepoint in every member (`TestSavepointSpansMembers`). A
+transaction still refuses a write to several members until task 3. A replicated
+namespace accepts spanning writes through the same path, but no cluster test
+covers them until task 2.
+
+**Task 2. Spanning writes in a cluster.** Outcome: they replicate, survive
+failover, and their cost and crash behaviour are known.
+
+- Files: `cluster/failover.go`, `cluster/forward.go`, `cluster/failure_test.go`,
+  `cluster/stores_test.go`,
+  `cluster/failover_test.go`, `cluster/benchmark_matrix_test.go`,
+  `scripts/qualify-cluster.sh`, `benchmarks/native.md`, `README.md`.
+- Tests: a standby never shows a part of a write while it applies; a token read
+  finds every member; forwarding from another node; switchover and failover; a
+  stalled spanning commit counts as stalled.
+- Kill test, with the child process pattern of `startFailureProcess`: kill the
+  owner at random points of spanning commits, reopen, and require each write to
+  be whole or absent and each acknowledged one present. Record how many of at
+  least 500 kills leave a set that Zova refuses.
+- An owner whose set Zova refuses to open reports it in its answer to the
+  failover ping, and a candidate replaces it as it does a stalled owner
+  (`cluster/failover.go`, `forward.go`).
+- `crash` drill: the client also sends spanning writes.
+- Benchmark: a spanning row beside row 15, against the same data in separate
+  requests.
+
+**Task 3. Spanning writes in transactions.** Outcome: the second stage above.
+
+- Files: `ownership.go`, `transaction_api.go`; `internal/engine/writer_tx.go`,
+  `writer_span.go`; `cluster/transaction_work.go`, `transaction_participant.go`,
+  `transaction_api.go`, `promoted_transaction.go`, `fencing.go`, `reconcile.go`,
+  `runtime.go`, `rejoin.go`, `switchover.go`, `placement.go`.
+- Tests: extend `TestStoreTransaction`, `TestConcurrentMemberTransactions`,
+  `TestMayHold`, `TestSuccessorPrepared` and `TestFailoverPreparedStore` with
+  main plus a store, for commit and abort; two transactions that share one of
+  several members, where the second aborts.
+- Also run the `transaction` drill.
+
+**Task 4. Change a policy at runtime.** Outcome: `Runtime.ChangePolicy(ctx, name,
+policy, expected)` and `ctl change-policy FILE REV` on the owner of a managed
+namespace. Static clusters return `ErrStaticPlacement`, as for other placement
+changes.
+
+- Files: `cluster/placement.go`, `cluster/forward.go`, `cmd/jlite/ctl.go`,
+  `cmd/jlite/commands.go`.
+- `changeStandby`'s sequence (check, drain, compare-and-set, apply) becomes a
+  shared function that takes the edit, so both follow the same rules. Writes
+  already admitted finish under the old policy.
+- `checkPlacement` stops requiring the seed's policy and validates the record's
+  own policy against its replicas. `forward` takes its timeout from the
+  placement, not the seed.
+- Tests: raise and lower durability under concurrent writes; refuse a policy the
+  replicas can't meet and a stale revision; the policy survives a restart, a
+  switchover and a failover.
+
+**Task 5. Create a namespace at runtime.** Outcome:
+`Runtime.CreateNamespace(ctx, assignment)` and `ctl create-namespace FILE`, run
+on the intended owner.
+
+- Files: `cluster/placement.go`, `reconcile.go`, `runtime.go`, `cluster.go`,
+  `controller.go`, `forward.go`, `failover.go`, `authority.go`, `changes.go`,
+  `subscription.go`, `maintenance.go`, `transaction_api.go`, `cmd/jlite/`.
+- The seed file stays unchanged and keeps nodes, limits and the first
+  namespaces. A new namespace is a first placement record, stored only if the
+  subject is empty. No second record type is needed: other nodes wake on the
+  assignment notifications they already subscribe to.
+- Each node keeps a catalogue: the seed's namespaces plus the subjects under
+  `jlite.v3.control.assignment.*`, listed at start and on each reconcile. Lookups
+  through `r.cfg.Assignment` and loops over `r.cfg.Namespaces` in managed mode
+  use it. An unknown name is looked up once at the broker before it is refused.
+- For a namespace outside the seed, `checkPlacement` has no seed to compare
+  with. It compares the schema with the record this node last accepted, and
+  `validEpoch` already ties a record without a grant to its owner's registration.
+- `Tracking` stays in the record of such a namespace, so a successor publishes
+  changes too. `Restore` is a path on the owner, so it goes in the owner's
+  controller before the record is stored, and an interrupted create resumes.
+- The broker must already permit the namespace's subjects. JLite can't grant
+  that, and a missing permission fails the call.
+- Tests: create with replicas and use it from every node; two owners race for one
+  name; crash after the record and before the files; restart of every node; a
+  node offline during the create; failover, a transaction and a subscription on
+  a created namespace.
+
+**Task 6. Delete a namespace at runtime.** Outcome:
+`Runtime.DeleteNamespace(ctx, name, expected)` and `ctl delete-namespace REV` on
+the owner, for seed and created namespaces alike.
+
+- Files: as task 5, plus `placement.go`, `cluster/fencing.go`,
+  `cluster/rejoin.go`, `cluster/promoted_transaction.go`.
+- Drain the namespace, refuse while a transaction holds it, then store a
+  placement record marked deleted. That record is the point of no return; every
+  later step repeats after a crash. Each host closes its copy and moves it to
+  `retired/`, and the owner deletes the history's streams with `dropHistory`.
+- The deleted record stays, because the control stream denies deletes. It
+  overrides the seed, and the name can't be used again: an old node or stream
+  could otherwise be mistaken for the new namespace.
+- Requests then fail with a new `ErrNamespaceDeleted`. A transaction that names
+  the namespace and isn't decided aborts, as for a revoked owner. Change batches
+  already published expire normally.
+- Tests: delete under writes; with a prepared transaction; with a standby that is
+  offline and returns later; crash after each step; recreate is refused; other
+  namespaces keep serving.
+
+**Task 7. Choose a replica for reads.** Outcome: a node without a copy can send
+reads to a standby. Nodes with a copy keep reading it, and the `owner` read
+policy keeps going to the owner.
+
+- Files: `config.go`, `cluster/forward.go`, `cluster/reconcile.go`,
+  `cluster/runtime.go`, `cluster/node.go`, `metrics.go`.
+- New policy field `read_from`: `owner` (default, today's behaviour) or `any`.
+- Replies to forwarded reads carry the server's applied position. The sending
+  node remembers the last position per namespace and node, and a standby's lag is
+  its distance from the highest position seen, in commits. Nothing polls. An
+  entry older than five seconds counts as unknown and is tried next, which
+  refreshes it.
+- A read without a token goes to the standby with the least lag, ties to the one
+  with fewest requests in flight from this node. A read with a token goes to a
+  standby known to have it, otherwise to the owner. A read with `MinSequence`
+  goes to the owner. If the standby doesn't answer, lags or no longer hosts the
+  namespace, the owner is asked once within the same deadline.
+- What `any` gives up: two reads without a token can reach different standbys, so
+  the second can be older than the first. A client that needs order passes a
+  token. The README must say so.
+- Tests: reads spread over two standbys; a lagging standby is avoided; a token
+  read never returns older data; a stopped standby costs one fallback; `owner`
+  still reaches only the owner; a placement change during reads. Metrics count
+  reads by target.
+
+**Task 8. Presets.** Outcome: `"preset": "read-heavy"` in a namespace's policy
+stands for explicit settings.
+
+- Files: `config.go`, `config_file.go`, `cluster/placement.go`, `cmd/jlite/`.
+- A preset is a name for policy fields and nothing more. `Normalized` expands it
+  before validation, before the seed is hashed and before a record is stored, so
+  records and `ctl placement` show only explicit fields. A preset combined with a
+  field it sets to a different value is refused. `ChangePolicy` accepts one.
+- Proposed contents:
+
+| Preset | `write` | `required_standbys` | `read` | `read_from` | Meaning |
+|---|---|---|---|---|---|
+| none | `local` | 0 | `local` | `owner` | Today's defaults |
+| `read-heavy` | `local` | 0 | `local` | `any` | Reads spread over standbys and may be old |
+| `balanced` | `replicated` | 1 | `local` | `owner` | An acknowledged write is on a second node |
+
+- Tests: expansion, conflicts, too few replicas, and equal seed hashes for a
+  preset and its explicit form.
+
+**Final check.** The full race suite, then `crash`, `partition` and `transaction`
+of `scripts/qualify-cluster.sh`, on one Fedora host. That doesn't establish
+multi-host behaviour.
+
+**Decisions needed before tasks 6 to 8.**
+
+1. Task 6: does a deleted namespace's data move to `retired/`, for the operator
+   to remove, or is it erased at once? This plan recommends `retired/`.
+2. Task 6: may a deleted name never be used again? This plan recommends yes.
+3. Task 7: is `owner` the right default, with `any` opt-in? This plan recommends
+   yes, because `any` can return older data on a later read.
+4. Task 8: are the two presets and their contents right?
+
+**Not included.** Adding or removing nodes at runtime (the node list stays in the
+seed), several owners writing one namespace, automatic placement and
+rebalancing, and a framework for strategies.
+
+**Completion criterion** — A namespace can be created, given another policy and
+deleted without restarting a node; one request changes any of its members
+atomically, on its own or in a transaction; and standbys can serve reads for
+nodes without a copy.
+
 ## 7. Go project structure
 
 The public data types sit at the root, and the implementation sits in packages that depend on it. Dependencies run one way: `jlite` ← `internal/engine` ← `internal/transfer` ← `cluster` ← `cmd/jlite`.
@@ -1174,6 +1535,7 @@ Keep the public package small and application-oriented. Root tests are the exter
 | v0.7 | Phase 8 | Safe ownership transfer |
 | v0.8 | Phase 9 | Durable change subscriptions |
 | v0.9 | Phases 10–11 | Rich storage and online operations |
+| v0.10 | Phase 13 | Spanning writes, namespace lifecycle, read routing and presets |
 | v1.0 | Phase 12 | Qualified distributed storage system |
 
 Testing, observability, and crash recovery accompany every milestone.

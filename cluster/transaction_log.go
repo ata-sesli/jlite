@@ -165,6 +165,9 @@ func (t *txSite) validate(d txRecord) error {
 			if err := request.Validate(t.r.cfg.Limits); err != nil {
 				return err
 			}
+			if len(request.Members()) != 1 {
+				return jlite.ErrInvalidRequest
+			}
 		}
 		if p.PrepareToken != "" {
 			pos, err := engine.DecodeToken(p.PrepareToken)

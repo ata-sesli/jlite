@@ -339,7 +339,15 @@ func clearSet(main string) error {
 	return SyncDir(dir)
 }
 
-// applyMutation applies one mutation inside the writer's transaction.
+// apply applies one validated mutation inside the writer's transaction.
+func (w *Writer) apply(m jlite.Mutation) error {
+	if st := m.Member(); st.Role != "" {
+		return w.views[st].apply(m)
+	}
+	return w.applyMutation(m)
+}
+
+// applyMutation applies one mutation of main.
 func (w *Writer) applyMutation(m jlite.Mutation) error {
 	if m.Table != "" {
 		return w.schema.applyRow(w, m)
@@ -412,9 +420,9 @@ func (w *Writer) exists(sql string, args ...any) (found bool, err error) {
 	return found, err
 }
 
-// sequence reads the last sequence of the member the writer writes.
-func (w *Writer) sequence() (uint64, error) {
-	if w.store == nil {
+// sequence reads the last sequence of the member store names, nil for main.
+func (w *Writer) sequence(store *jlite.StoreSpec) (uint64, error) {
+	if store == nil {
 		var state WriterState
 		err := w.withStmt(stateSQL, nil, func(s *zova.Stmt) (err error) {
 			state, err = scanState(s)
@@ -424,7 +432,7 @@ func (w *Writer) sequence() (uint64, error) {
 	}
 	var v int64
 	var found bool
-	err := w.withStmt("SELECT sequence FROM "+w.ledger("jlite_progress")+" WHERE singleton=1", nil, func(s *zova.Stmt) (err error) {
+	err := w.withStmt("SELECT sequence FROM "+ledger(store, "jlite_progress")+" WHERE singleton=1", nil, func(s *zova.Stmt) (err error) {
 		v, found, err = scanInt(s)
 		return err
 	})
@@ -544,9 +552,9 @@ func scanState(s *zova.Stmt) (state WriterState, err error) {
 	return state, nil
 }
 
-// findStoredWrite looks the request up in the ledger of the writer's member.
+// findStoredWrite looks the request up in the ledger of its home member.
 func (w *Writer) findStoredWrite(request jlite.WriteRequest) (stored jlite.StoredWrite, found bool, err error) {
-	err = w.withStmt("SELECT fingerprint,sequence FROM "+w.ledger("jlite_requests")+" WHERE request_id=?", []any{requestKey(request)}, func(s *zova.Stmt) error {
+	err = w.withStmt("SELECT fingerprint,sequence FROM "+ledger(w.store, "jlite_requests")+" WHERE request_id=?", []any{requestKey(request)}, func(s *zova.Stmt) error {
 		step, err := s.Step()
 		if err != nil || step == zova.StepDone {
 			return err

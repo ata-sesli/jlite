@@ -91,9 +91,12 @@ func (r TransactionRequest) Validate(l Limits) error {
 			return fmt.Errorf("%w: namespace %s appears twice", ErrInvalidRequest, w.Namespace)
 		}
 		seen[w.Namespace] = true
-		// Like a write, each changes one member: main or one store.
-		if err := (WriteRequest{Namespace: w.Namespace, RequestID: r.ID, Mutations: w.Mutations}).Validate(l); err != nil {
+		write := WriteRequest{Namespace: w.Namespace, RequestID: r.ID, Mutations: w.Mutations}
+		if err := write.Validate(l); err != nil {
 			return err
+		}
+		if len(write.Members()) != 1 {
+			return fmt.Errorf("%w: a transaction changes one member of a namespace", ErrInvalidRequest)
 		}
 	}
 	return nil

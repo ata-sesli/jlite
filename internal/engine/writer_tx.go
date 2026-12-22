@@ -94,7 +94,7 @@ func (w *Writer) PrepareTx(id zova.PreparedXID, batch []jlite.Mutation, history 
 }
 
 func (w *Writer) txMutate(batch []jlite.Mutation) error {
-	sequence, err := w.sequence()
+	sequence, err := w.sequence(w.store)
 	if err != nil {
 		return err
 	}
@@ -102,16 +102,11 @@ func (w *Writer) txMutate(batch []jlite.Mutation) error {
 		return jlite.ErrSequenceExhausted
 	}
 	for _, m := range batch {
-		if w.store != nil {
-			err = w.applyStore(m)
-		} else {
-			err = w.applyMutation(m)
-		}
-		if err != nil {
+		if err = w.apply(m); err != nil {
 			return err
 		}
 	}
-	return w.advanceSequence(sequence + 1)
+	return w.advanceSequence(w.store, sequence+1)
 }
 
 // ResolveTx applies the decision to a prepared transaction and returns the

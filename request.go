@@ -89,7 +89,7 @@ type Mutation struct {
 }
 
 func (m Mutation) validate(l Limits) error {
-	switch m.member().Role {
+	switch m.Member().Role {
 	case "object":
 		return m.validateObject(l)
 	case "vector":
@@ -137,9 +137,11 @@ func (m Mutation) validate(l Limits) error {
 }
 
 // WriteRequest is an ordered list of mutations that commit together or not at
-// all on the local owner. All of them change one member: the main database
-// (records and rows) or one store. RequestID is scoped to Namespace
-// and that member, and must be reused unchanged when retrying the same write.
+// all on the local owner. They may change several members of the namespace:
+// the main database (records and rows) and its stores. RequestID and
+// RequestEpoch are scoped to Namespace and the write's home member, main when
+// the write changes it (see Members). Reuse them unchanged when retrying the
+// same write.
 type WriteRequest struct {
 	OwnershipEpoch uint64     `json:"ownership_epoch,omitempty"`
 	RequestEpoch   uint64     `json:"request_epoch,omitempty"`
@@ -163,11 +165,7 @@ func (r WriteRequest) Validate(l Limits) error {
 	// Bound aggregate input before allocating an encoded request. Each
 	// mutation contributes at least 32 bytes of JSON field names and syntax.
 	left := l.MaxRequestBytes
-	target := r.Mutations[0].member()
 	for _, m := range r.Mutations {
-		if m.member() != target {
-			return fmt.Errorf("%w: a write changes one member", ErrInvalidRequest)
-		}
 		size := 32 + len(m.Key) + len(m.Value) + len(m.Table) + len(m.Store) + 96*len(m.Chunks) +
 			len(m.Collection) + len(m.Metric) + 16*len(m.Vector) + len(m.Graph) + len(m.Kind) + len(m.EdgeType) + len(m.To)
 		for name, raw := range m.Row {

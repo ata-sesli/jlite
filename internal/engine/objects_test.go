@@ -77,7 +77,6 @@ func TestObjectStoreWrites(t *testing.T) {
 	for name, r := range map[string]jlite.WriteRequest{
 		"unknown store": {RequestID: "x", Namespace: ns, Mutations: []jlite.Mutation{{Operation: jlite.ObjectPut, Key: jlite.ObjectID(nil), Store: "nope"}}},
 		"wrong key":     {RequestID: "x", Namespace: ns, Mutations: []jlite.Mutation{{Operation: jlite.ObjectPut, Key: jlite.ObjectID(nil), Value: []byte("x"), Store: "media"}}},
-		"two members":   {RequestID: "x", Namespace: ns, Mutations: []jlite.Mutation{{Operation: jlite.ObjectDelete, Key: id, Store: "media"}, {Operation: jlite.Put, Key: "k"}}},
 		"vector store":  {RequestID: "x", Namespace: ns, Mutations: []jlite.Mutation{{Operation: jlite.ObjectDelete, Key: id}}},
 	} {
 		if _, err := w.Write(ctx, r); !errors.Is(err, jlite.ErrInvalidRequest) {

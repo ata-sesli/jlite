@@ -70,7 +70,6 @@ func TestVectorStore(t *testing.T) {
 	missing.Collection = "missing"
 	rejected(t, w, "missing-collection", missing)
 	// Shapes rejected before admission.
-	rejected(t, w, "two-members", put("d", 1, 2, 3), jlite.Mutation{Operation: jlite.Put, Key: "k"})
 	rejected(t, w, "metric", jlite.Mutation{Operation: jlite.VectorCollectionCreate, Collection: "x", Dimensions: 2, Metric: "manhattan"})
 	rejected(t, w, "store-field", jlite.Mutation{Operation: jlite.VectorPut, Collection: "docs", Key: "d", Vector: []float32{1, 2, 3}, Graph: "g"})
 	rejected(t, w, "main-field", jlite.Mutation{Operation: jlite.Put, Key: "k", Collection: "docs"})

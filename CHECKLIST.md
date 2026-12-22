@@ -264,3 +264,19 @@ namespace):
   `TestFailureExpiredTrackingConsumerAcrossRestart`.
 - [x] Rerun all 15 benchmark rows on native replication.
   `TestBenchmarkMatrix`, [benchmarks/native.md](benchmarks/native.md).
+
+## Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
+
+Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. The writes across members are
+approved, and their first task is implemented. The rest is not started.
+
+- [x] Writes across members in the engine: one request changes main and stores
+  atomically. `writer_span_test.go`. Tested on a local namespace only.
+- [ ] Writes across members in a cluster: replication, failover, a kill test
+  that counts sets Zova refuses to reopen, and a benchmark row.
+- [ ] Transactions whose writes span members of a namespace.
+- [ ] Change a namespace's policy at runtime.
+- [ ] Create a namespace at runtime.
+- [ ] Delete a namespace at runtime.
+- [ ] Choose a standby for forwarded reads by replication lag.
+- [ ] Policy presets.

@@ -3,6 +3,7 @@ package jlite_test
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -107,5 +108,26 @@ func TestRetryRejectsUncommittedStoredPosition(t *testing.T) {
 	stored := jlite.StoredWrite{RequestID: r.RequestID, Fingerprint: fingerprint, Result: jlite.WriteResult{Namespace: r.Namespace}}
 	if _, err := jlite.RetryResult(r, stored, jlite.DefaultLimits()); !errors.Is(err, jlite.ErrInvalidRequest) {
 		t.Fatalf("zero stored position accepted: %v", err)
+	}
+}
+
+// The first member records a write, so the order must not depend on the order
+// of the mutations: a retry would miss its first result.
+func TestWriteRequestMembers(t *testing.T) {
+	put := jlite.Mutation{Operation: jlite.Put, Key: "k"}
+	object := func(store string) jlite.Mutation { return jlite.Mutation{Operation: jlite.ObjectDelete, Store: store} }
+	node := jlite.Mutation{Operation: jlite.GraphNodePut, Graph: "g", Key: "k"}
+	graph := jlite.StoreOf("graph", "")
+	for _, c := range []struct {
+		mutations []jlite.Mutation
+		want      []jlite.StoreSpec
+	}{
+		{[]jlite.Mutation{object("b"), node, object("a"), object("b"), put}, []jlite.StoreSpec{{}, graph, jlite.StoreOf("object", "a"), jlite.StoreOf("object", "b")}},
+		{[]jlite.Mutation{object("a"), node}, []jlite.StoreSpec{graph, jlite.StoreOf("object", "a")}},
+		{[]jlite.Mutation{put, put}, []jlite.StoreSpec{{}}},
+	} {
+		if got := (jlite.WriteRequest{Mutations: c.mutations}).Members(); !slices.Equal(got, c.want) {
+			t.Errorf("members = %v, want %v", got, c.want)
+		}
 	}
 }

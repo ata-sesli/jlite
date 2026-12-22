@@ -272,6 +272,20 @@ batching writer, request ledger and sequence. Store writes therefore commit
 concurrently with main writes and with other stores. Take a store's request
 epoch from `NodeStatus.Stores`, not from `RequestEpoch`.
 
+### Writes across main and stores
+
+One `WriteRequest` may change main and several stores of its namespace, for
+example a document's row, its object and its vector. All its mutations commit
+together or none does, and one rejected mutation rejects them all.
+
+- The request is recorded once: in main when it writes main, otherwise in the
+  first store it writes, ordered by role (`graph`, `object`, `vector`) and then
+  by name. Its `RequestEpoch` and its result's `Sequence` are that member's.
+- While it commits, other writes to the same main and stores wait. Span them
+  only where you need the write to be atomic.
+- Such a commit changes several files, which adds a crash risk: see
+  [Current boundaries](#current-boundaries).
+
 ## Replication
 
 ### Two nodes
@@ -754,6 +768,13 @@ restored.
   undecided transaction waits while its coordinator hangs with its broker
   connection open. A planned switchover that carries a prepared transaction can't
   be followed by a failover until that transaction completes.
+- **Writes across main and stores** carry a crash risk that other writes don't.
+  If the process dies inside such a commit, Zova can in rare cases be unable to
+  prove that undoing it is safe, and then refuses to open the namespace for
+  good. Restore a backup, or revoke the owner and promote a standby. How often
+  it happens is not measured yet, and automatic failover doesn't notice it.
+  These writes are tested on a single node only, not yet under replication or
+  failover.
 - **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are
   rejected. Start from fresh directories.

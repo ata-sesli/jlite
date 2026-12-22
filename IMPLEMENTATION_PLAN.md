@@ -722,8 +722,7 @@ switchover. `TestMayHold` covers the per-member and eight-hold limits.
 
 #### Cross-namespace reads and control-record signing
 
-- Cross-namespace snapshot reads stay out of scope. Zova has no reads at a past
-  position, and its consistent cuts stop at one set.
+- Cross-namespace snapshot reads are designed below and not implemented.
 - Read-your-writes across namespaces is implemented. A write returns its commit
   token, and `AwaitTransaction` returns a token per namespace once every
   participant has applied a commit (each participant's recorded resolution
@@ -735,6 +734,187 @@ switchover. `TestMayHold` covers the per-member and eight-hold limits.
 - Signed control records wait until nodes or broker accounts aren't equally
   trusted. Until then, broker permissions are the control. Signatures protect
   content, not availability, so they wouldn't replace those permissions.
+
+#### Cross-namespace snapshot reads
+
+**Status: design only. Nothing here is implemented.**
+
+**Problem.** Each namespace is read on its own. After a transaction commits,
+its participants apply it at slightly different times, so a reader can see a
+transfer debited in one namespace and not yet credited in another.
+`AwaitTransaction` avoids this only for a caller that knows the transaction's
+ID.
+
+**Guarantee.** `ReadSnapshot` returns results that were all current at one
+moment between the call and its return. It follows that:
+
+- a transaction is visible in every namespace read or in none;
+- if one write finished before another began, a result with the second also has
+  the first;
+- everything returned is confirmed by its namespace's authority chain.
+
+It covers one call. Two calls can see different moments, and a write based on
+the result isn't protected against changes made since. That would need
+transactions that validate what they read.
+
+**Approach: read, then check that nothing moved.** The method is the "double
+collect" used for [atomic snapshots](https://en.wikipedia.org/wiki/Shared_snapshot_objects):
+if a second look finds every part unchanged, all parts were current together
+between the two looks.
+
+```mermaid
+sequenceDiagram
+    participant R as Node serving the call
+    participant A as Owner of accounts
+    participant B as Owner of orders
+    par Round 1: read
+        R->>A: Reads
+        A-->>R: Results, marks
+    and
+        R->>B: Reads
+        B-->>R: Results, marks
+    end
+    Note over R,B: The snapshot's moment
+    par Round 2: check
+        R->>A: Unchanged since these marks?
+        A-->>R: Yes, plus unresolved transactions
+    and
+        R->>B: Unchanged since these marks?
+        B-->>R: Yes, plus unresolved transactions
+    end
+    Note over R: Return round 1, or retry
+```
+
+1. **Read.** One request per namespace goes to its owner, all in parallel. The
+   owner runs that namespace's reads in one read transaction and returns the
+   results with their *marks*: ownership epoch, database ID, schema, and the
+   request sequence of each member read. Zova already shows such a transaction
+   every member of a set at one commit.
+2. **Check.** After every round 1 reply has arrived, each owner is asked
+   whether its marks still hold. It first lists the unresolved transactions on
+   the members read, and then compares the marks in a new read transaction. The
+   order matters: a transaction that commits between the two steps changes a
+   sequence.
+3. **Confirm.** The owner also waits until its current position is confirmed,
+   then reads the authority head and requires it to be its own grant's record.
+4. **Decide.** The call succeeds if every mark holds and no unresolved
+   transaction could be half visible. Otherwise it retries until the context's
+   deadline, then returns `ErrSnapshotConflict`.
+
+The marks use per-member sequences, not the set's commit position, so writes to
+a store that isn't read don't cause a retry. The schema is compared separately
+because `ChangeSchema`, `AddStores` and `RemoveStores` don't advance a sequence.
+
+**Transactions in flight.** Unchanged marks aren't enough. Between a
+transaction's first and last resolution, every namespace can be still while one
+shows the transaction and another doesn't. The one that doesn't still has it
+prepared, so round 2 reports each such transaction with one of two states:
+
+| State | Meaning |
+|---|---|
+| `prepared` | Not applied here |
+| `resolving` | The native commit or abort has started and may be visible |
+
+The writer sets `prepared` before its vote can be recorded, `resolving` before
+it calls Zova to resolve, and clears the entry after that call returns. For
+each reported transaction, consider the members read that it writes:
+
+- `prepared` in all of them: nobody had applied it, so it is invisible
+  everywhere. Accept.
+- Otherwise one of them may have applied it. Retry the namespaces that report
+  it, after they have resolved it.
+- It writes only one of the members read: no half is visible. Accept.
+
+The controller's hold can't supply these states, because it stays until every
+replica has the resolution, long after the commit is visible. The hold does
+need the transaction's participants and members, which it doesn't record today,
+so that the check needs no read of the decision stream.
+
+**Why it is correct.** Take a moment after the last round 1 read and before the
+first round 2 check. Every mark held at both ends and sequences only grow, so
+each result was current at that moment. Suppose transaction T was visible in A
+and not in B. A commit is decided only after every vote, so B had prepared T by
+then. If B resolved T before listing, its sequence moved and the marks fail. If
+not, B lists T. A had already applied T, so A lists it as `resolving` or not at
+all, and the call retries.
+
+**Waiting.** A retry waits on the owner's commit signal rather than polling:
+round 1 names the transactions to wait for. An undecided transaction therefore
+delays the read until it is decided. The abort for lost coordinators above
+bounds that delay, except for a coordinator that hangs while connected.
+
+**Busy namespaces.** Any write to a member read between the two rounds forces a
+retry, so a constantly written member could starve the call. If measurements
+show that it does, the last attempts ask owners to pause commits on the members
+read from round 1 until round 2, for a short fixed limit. The check stays the
+same, so an expired pause costs a retry and never a wrong result. The pause
+also delays resolutions, and overlapping pauses could starve writers, so an
+owner must space them out.
+
+**Costs and limits.**
+
+- Two parallel round trips to the owners, plus one authority read per
+  namespace. Nothing is written to the broker or the namespaces.
+- Owners only. A standby may be past or short of the moment and can't return to
+  it, so naming one is refused rather than served inconsistently.
+- Every namespace must have a reachable owner. A move or failover during the
+  call changes the epoch and forces a retry.
+- No read transaction stays open between rounds, so checkpoints aren't held up.
+- The authority head is read from the stream's leader, and a deposed NATS
+  leader can briefly answer with old data. Excluding that would take a
+  conditional append per namespace per call. The same limit applies to today's
+  single reads, which don't check authority at all.
+
+**Interface (proposed).**
+
+```go
+// ReadSnapshot runs reads of up to 16 namespaces as of one moment.
+func (r *Runtime) ReadSnapshot(ctx context.Context, reads []jlite.ReadRequest) ([]jlite.ReadResult, error)
+```
+
+A read may carry a `CommitToken`; the snapshot then includes that commit. `ctl`
+gets a matching command that takes a JSON file, as `transact` does.
+
+**Alternatives considered.**
+
+| Alternative | Why not |
+|---|---|
+| Hold every member through a read-only transaction | Blocks writers on every read and adds replicated decision records |
+| Global timestamps, as in [Spanner](https://pdos.csail.mit.edu/6.824/notes/l-spanner.txt) | Needs old versions of rows. Zova can't read at a past position |
+| Version metadata per item, as in [RAMP](https://www.bailis.org/blog/scalable-atomic-visibility-with-ramp-transactions/) | Also needs old versions, and gives whole transactions but not one moment |
+| Keep a [SQLite snapshot](https://www.sqlite.org/wal.html) open per namespace | The snapshots start at different moments, so the check is still needed, and long ones hold up checkpoints |
+
+**Stages.**
+
+1. *One namespace.* Run several reads in one read transaction on the owner and
+   return marks. Today a table read opens its own transaction, so that moves
+   to the caller.
+2. *Snapshot.* Transaction states on the writer, participants in the hold, the
+   check request, `ReadSnapshot`, waiting and `ctl`.
+3. *Pause.* Only if stage 2's measurements show starvation.
+
+**Tests.**
+
+- Concurrent transfers between two namespaces while snapshots check that the
+  total never changes. The same test with single reads must fail, to show that
+  it can detect the problem.
+- Stop one participant between a recorded commit and its native commit: the
+  call waits, then sees the transaction in both namespaces.
+- A transaction prepared in both and undecided: the call returns without it.
+- Two ordinary writes in order, to two namespaces: never the second alone.
+- A schema change, switchover, failover and owner restart between the rounds.
+- An owner whose grant was revoked: never a successful result.
+- Retries and latency against write rate, which decides stage 3.
+
+**Decisions needed before stage 2.**
+
+1. Is the guarantee right? "Whole transactions only" is weaker, but needs the
+   same two rounds here, so this design recommends one moment.
+2. Is reading only from owners acceptable? This design recommends yes.
+3. Is the leader's authority head enough, or must each call pay for an append?
+   This design recommends the head.
+4. What caps the number of reads and the reply size per call? The reply must
+   fit in one broker message per namespace.
 
 
 ### Phase 8 — Ownership transfer and failover

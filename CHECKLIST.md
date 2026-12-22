@@ -140,6 +140,8 @@ namespace):
 - [x] Container drill: kill an owner with a transaction prepared, as a
   participant and as the coordinator. `scripts/qualify-cluster.sh transaction`,
   an occasional check.
+- [ ] Reads across namespaces at one point in time. Designed, not implemented:
+  "Cross-namespace snapshot reads" in `IMPLEMENTATION_PLAN.md`.
 - [ ] Multi-host qualification of switchover and promotion, and validation
   against stable Zova 2.0.
 

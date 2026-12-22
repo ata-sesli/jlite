@@ -108,7 +108,7 @@ func (id ID) reserve(ctx context.Context, js jetstream.JetStream, stream jetstre
 	if err != nil {
 		return err
 	}
-	info, err := stream.Info(ctx)
+	info, err := streamInfo(ctx, stream)
 	if err != nil {
 		return err
 	}

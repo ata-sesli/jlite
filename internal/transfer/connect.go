@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -52,5 +53,17 @@ func ConnectBroker(o jlite.ConnectionOptions, inbox string) (*nats.Conn, jetstre
 		nc.Close()
 		return nil, nil, err
 	}
-	return nc, js, nil
+	return nc, client{js}, nil
+}
+
+// client resends stream lookups and creations that get no reply. Repeating a
+// creation with the same configuration returns the stream it created.
+type client struct{ jetstream.JetStream }
+
+func (c client) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	return Resend(ctx, func(ctx context.Context) (jetstream.Stream, error) { return c.JetStream.Stream(ctx, name) })
+}
+
+func (c client) CreateStream(ctx context.Context, cfg jetstream.StreamConfig) (jetstream.Stream, error) {
+	return Resend(ctx, func(ctx context.Context) (jetstream.Stream, error) { return c.JetStream.CreateStream(ctx, cfg) })
 }

@@ -257,6 +257,9 @@ namespace):
   containers and networks: `scripts/qualify-cluster.sh partition`. Also
   `crash`, `netem` (delay, jitter, loss) and `stall` (hung disk); all four
   passed on Fedora on 2026-12-21.
+- [x] A successor's first write no longer stalls for a minute when a broker
+  leaves a stream request unanswered. `TestUnansweredStreamRequest`; in 12
+  `partition` runs on 2026-12-22 it took 0 to 24 seconds.
 - [x] Failure test: expired change-tracking consumer.
   `TestFailureExpiredTrackingConsumerAcrossRestart`.
 - [x] Rerun all 15 benchmark rows on native replication.

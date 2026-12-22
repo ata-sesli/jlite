@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -276,6 +277,17 @@ func successorPrepared(t *testing.T, members, choice string) {
 			_, e = right.takeover(ctx, h.d.key(), persisted.revision)
 			testkit.Check(t, e)
 		}
+	}
+	if members == "main" && choice == txAbort {
+		// A successor can need longer than one request to open its history,
+		// for example while its new streams elect leaders.
+		var slow sync.Once
+		setAuthorityFault(t, func(a authorityRecord, _ bool) error {
+			if a.Owner == "replica" && a.Kind == confirmRecord {
+				slow.Do(func() { time.Sleep(o.Broker.RequestTimeout + time.Second) })
+			}
+			return nil
+		})
 	}
 	b = switchOpen(t, bd, cfg("replica"), o)
 	// alpha checks the transactions' effects on the successor.

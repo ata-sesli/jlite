@@ -136,6 +136,8 @@ successor() {
 }
 
 add_a() {
+  # An earlier attempt can store the change and still report an error.
+  ctl "$1" placement | jq -e '.placement.replicas | index("a")' >/dev/null && return
   ctl "$1" add-standby a "$(revision "$1")"
 }
 
@@ -169,12 +171,14 @@ partition() {
   fi
   next=$(successor a)
   step "$next took over; a acknowledged nothing"
-  # The successor creates its streams while the brokers still elect leaders
-  # without a, which can outlast one request's deadline. The retries share a
-  # request ID.
+  # The successor creates three streams in turn while the brokers miss a,
+  # and each can need up to 9s to elect a leader. A request ID covers the
+  # retries. A longer wait means a node hangs on an unanswered request.
   start=$(date +%s)
   eventually "first write on the successor $next" put "$next" k2 v2
-  step "$next accepted its first write after $(($(date +%s) - start))s"
+  took=$(($(date +%s) - start))
+  step "$next accepted its first write after ${took}s"
+  [ "$took" -le 45 ] || fail "first write on the successor $next took ${took}s"
   token=$(put "$next" k3 v3) || fail "second write on the successor $next failed"
   expect "$next" stale ""
   step "heal and rejoin a as a standby"

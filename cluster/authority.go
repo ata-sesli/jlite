@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
+	"jlite/internal/transfer"
 )
 
 const (
@@ -63,7 +64,9 @@ func (r *Runtime) authorityHead(ctx context.Context, name string) (uint64, autho
 		return 0, a, err
 	}
 	subject := authoritySubject(name)
-	msg, err := s.GetLastMsgForSubject(ctx, subject)
+	msg, err := transfer.Resend(ctx, func(ctx context.Context) (*jetstream.RawStreamMsg, error) {
+		return s.GetLastMsgForSubject(ctx, subject)
+	})
 	if errors.Is(err, jetstream.ErrMsgNotFound) {
 		return 0, a, nil
 	}

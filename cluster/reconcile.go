@@ -184,6 +184,9 @@ func (r *Runtime) syncNamespace(name string) error {
 		}
 	}
 	if len(p.Prepared) != 0 && !fenced(p) && p.Owner == r.cfg.NodeID {
+		// Opening the namespace can outlast ctx, which predates it.
+		ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
+		defer cancel()
 		return r.confirmPromoted(ctx, p)
 	}
 	return nil

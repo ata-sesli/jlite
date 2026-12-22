@@ -20,22 +20,30 @@ import (
 // Only the transport sees fragments. Standbys require a complete verified envelope.
 const Chunk = 256 << 10
 
-// transferRead bounds one chunk read. JetStream can leave an API request
-// unanswered, for example while a new stream elects its leader, so a read
-// that gets no reply is sent again instead of waiting out the caller's
-// whole deadline.
+// transferRead bounds one attempt at a repeatable JetStream request.
 const transferRead = 5 * time.Second
 
-func getChunk(ctx context.Context, stream jetstream.Stream, seq uint64) (*jetstream.RawStreamMsg, error) {
+// Resend repeats request while it gets no reply, until ctx ends. JetStream
+// can leave an API request unanswered, for example while a new stream elects
+// its leader, and would otherwise use up the caller's whole deadline.
+func Resend[T any](ctx context.Context, request func(context.Context) (T, error)) (T, error) {
 	for {
 		try, cancel := context.WithTimeout(ctx, transferRead)
-		msg, err := stream.GetMsg(try, seq)
+		v, err := request(try)
 		expired := try.Err() != nil
 		cancel()
 		if err == nil || !expired || ctx.Err() != nil {
-			return msg, err
+			return v, err
 		}
 	}
+}
+
+func getChunk(ctx context.Context, stream jetstream.Stream, seq uint64) (*jetstream.RawStreamMsg, error) {
+	return Resend(ctx, func(ctx context.Context) (*jetstream.RawStreamMsg, error) { return stream.GetMsg(ctx, seq) })
+}
+
+func streamInfo(ctx context.Context, stream jetstream.Stream) (*jetstream.StreamInfo, error) {
+	return Resend(ctx, func(ctx context.Context) (*jetstream.StreamInfo, error) { return stream.Info(ctx) })
 }
 
 var ErrTransfer = errors.New("invalid or incomplete transfer")
@@ -232,7 +240,7 @@ func (id ID) receive(dst io.Writer, limit int64, next func() ([]byte, error)) er
 var ErrForeignFragment = fmt.Errorf("%w: foreign message in the envelope stream", jlite.ErrStreamIdentity)
 
 func (id ID) Publish(ctx context.Context, js jetstream.JetStream, stream jetstream.Stream, previous uint64, src io.ReadSeeker, limit int64) (uint64, error) {
-	info, err := stream.Info(ctx)
+	info, err := streamInfo(ctx, stream)
 	if err != nil {
 		return previous, err
 	}

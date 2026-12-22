@@ -398,7 +398,7 @@ and checks what clients and the successor see. It needs `jq`.
 
 | Scenario | Fault | Expected |
 |---|---|---|
-| `crash` | Kill owner `a` | A standby takes over with every acknowledged write; `a` rejoins as a standby |
+| `crash` | Kill owner `a` while a client sends writes that span main and stores | A standby takes over with every acknowledged write, each of them whole; `a` rejoins as a standby |
 | `partition` | Cut `a`'s broker off the other two | `a` acknowledges nothing; a standby takes over; `a`'s unconfirmed write appears nowhere after healing |
 | `netem` | Delay, jitter and loss on every broker link (`NETEM`) | Writes succeed and the owner stays |
 | `stall` | Throttle `a`'s disk writes until its commits hang | A standby takes over while `a` stays on the broker |
@@ -479,9 +479,10 @@ unreachable owner. The standby must have applied exactly the revoked
 `serve --failover-after 10s` (Go: `NodeOptions.FailoverAfter`) does this
 automatically. A nominated candidate pings the owner over the broker. If no
 node has served the owner's subject for that long, or the owner reports that
-the namespace's writer has been stuck in one commit for that long (a hung
-disk, for example), a candidate holding the last confirmed commit revokes and
-promotes. Conditional updates admit one successor when several candidates act
+it has been unable to commit for that long, a candidate holding the last
+confirmed commit revokes and promotes. An owner is unable to commit while its
+writer is stuck in one commit (a hung disk, for example), or once Zova refuses
+to open its database for good after a crash. Conditional updates admit one successor when several candidates act
 at once. A ping timeout, or the candidate losing its own broker connection,
 never counts as an absent owner. Waiting for the writer lock, during an
 export for example, never counts as a stall. Automatic failover is off by
@@ -771,10 +772,11 @@ restored.
 - **Writes across main and stores** carry a crash risk that other writes don't.
   If the process dies inside such a commit, Zova can in rare cases be unable to
   prove that undoing it is safe, and then refuses to open the namespace for
-  good. Restore a backup, or revoke the owner and promote a standby. How often
-  it happens is not measured yet, and automatic failover doesn't notice it.
-  These writes are tested on a single node only, not yet under replication or
-  failover.
+  good. Automatic failover replaces such an owner; without it, revoke the
+  owner and promote a standby, or restore a backup. `TestFailureSpanningCommitKill`
+  killed an owner 1,000 times while it committed such writes: no acknowledged
+  write was lost, none was torn, and Zova refused no namespace. The risk is
+  therefore small but not zero, and power loss is not tested.
 - **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are
   rejected. Start from fresh directories.
@@ -787,14 +789,16 @@ sh scripts/go.sh test -race -count=1 ./...
 ```
 
 The race suite starts its own JetStream servers, including three-broker
-clusters for qualification tests, and takes about six minutes. Two tests are
-opt-in:
+clusters for qualification tests, and takes about eleven minutes. Two tests are
+opt-in, and one has a longer form:
 
 - `TestFailureDiskExhaustion` needs a small dedicated file system, named by
   `JLITE_FULL_DISK` (for example a 128 MiB tmpfs mounted at `/full`).
 - `TestBenchmarkMatrix` writes the benchmark matrix in
   [benchmarks/native.md](benchmarks/native.md) to the file named by
   `JLITE_BENCHMARK_OUTPUT`.
+- `TestFailureSpanningCommitKill` kills an owner 10 times per case, or as often
+  as `JLITE_CRASH_KILLS` says.
 
 [CHECKLIST.md](CHECKLIST.md) tracks what is implemented and qualified, and
 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) describes the design and the

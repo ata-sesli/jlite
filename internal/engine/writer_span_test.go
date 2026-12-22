@@ -324,7 +324,7 @@ func TestSpanningWriteStall(t *testing.T) {
 	_, err := w.Write(t.Context(), testkit.RowWrite("first", spanPut("first")...))
 	testkit.Check(t, err)
 	release := make(chan struct{})
-	w.span.HoldCommits(release)
+	w.HoldCommits(release)
 	q := admitSpan(t, w, "stuck", spanPut("stuck")...)
 	for w.Stalled() == 0 {
 		if err := t.Context().Err(); err != nil {

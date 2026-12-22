@@ -4,8 +4,10 @@
 # starts from a fresh cluster, where node a owns project:alpha with standbys
 # b and c, both nominated, and checks what clients and the successor see:
 #
-#   crash      a is killed; a standby takes over with every acknowledged
-#              write, and a rejoins as a standby after it restarts.
+#   crash      a is killed while a client sends writes that span main and
+#              stores; a standby takes over with every acknowledged write,
+#              each of them whole, and a rejoins as a standby after it
+#              restarts.
 #   partition  a's broker loses its routes; a acknowledges nothing, a
 #              standby takes over, and after the partition heals a's
 #              unconfirmed write appears nowhere.
@@ -148,18 +150,82 @@ rejoin() {
   eventually "a applies the successor's history" applied a "$2"
 }
 
+# span writes key $2 on node $1 to main and to every store of alpha, in one
+# request.
+span() {
+  value=$(printf %s "$2" | base64 -w0)
+  object=$(printf %s "$2" | sha256sum | cut -d' ' -f1)
+  printf '{"request_id":"%s","namespace":"project:alpha","mutations":[
+    {"operation":"put","key":"%s","value":"%s"},
+    {"operation":"object_put","key":"%s","value":"%s"},
+    {"operation":"vector_put","collection":"docs","key":"%s","vector":[1,2]},
+    {"operation":"graph_node_put","graph":"links","key":"%s","kind":"doc"}]}' \
+    "$2" "$2" "$value" "$object" "$value" "$2" "$2" |
+    podman exec -i "jlite-$1" /cluster/bin/jlite ctl write -
+}
+
+span_setup() {
+  printf '{"request_id":"setup","namespace":"project:alpha","mutations":[
+    {"operation":"vector_collection_create","collection":"docs","dimensions":2,"metric":"l2"},
+    {"operation":"graph_create","graph":"links"}]}' |
+    podman exec -i "jlite-$1" /cluster/bin/jlite ctl write -
+}
+
+# spans sends spanning writes s1, s2, ... on node $1 until one fails, and
+# keeps the number of the last acknowledged one in file $2.
+spans() {
+  i=1
+  while span "$1" "s$i" >/dev/null 2>&1; do
+    echo "$i" >"$2"
+    i=$((i + 1))
+  done
+}
+
+# holders prints how many of the four members hold key $2 on node $1.
+holders() {
+  object=$(printf %s "$2" | sha256sum | cut -d' ' -f1)
+  count=0
+  for q in "\"Key\":\"$2\"" "\"Object\":\"$object\"" "\"Collection\":\"docs\",\"Key\":\"$2\"" "\"Graph\":\"links\",\"Key\":\"$2\""; do
+    out=$(printf '{"Namespace":"project:alpha",%s}' "$q" |
+      podman exec -i "jlite-$1" /cluster/bin/jlite ctl read -) || fail "$1 cannot read $q: $out"
+    if [ "$(echo "$out" | jq -r .read.Found)" = true ]; then
+      count=$((count + 1))
+    fi
+  done
+  echo "$count"
+}
+
 crash() {
   fresh
-  step "kill a"
+  eventually "create the collection and the graph" span_setup a
+  sent=$(mktemp)
+  step "kill a while a client sends writes that span main and stores"
+  spans a "$sent" &
+  client=$!
+  sleep 5
   $cluster kill a >/dev/null
+  wait "$client"
+  acked=$(cat "$sent")
+  rm -f "$sent"
+  [ -n "$acked" ] || fail "a acknowledged no spanning write"
   next=$(successor a)
-  step "$next took over"
+  step "$next took over after $acked acknowledged spanning writes"
   expect "$next" k1 v1
+  for i in $(seq "$acked"); do
+    [ "$(holders "$next" "s$i")" = 4 ] || fail "$next lacks a part of spanning write s$i"
+  done
+  # The write in flight has an unknown outcome, but never a part.
+  case "$(holders "$next" "s$((acked + 1))")" in
+    0) step "the write in flight is absent" ;;
+    4) step "the write in flight is there, whole" ;;
+    *) fail "$next holds a part of spanning write s$((acked + 1))" ;;
+  esac
   token=$(put "$next" k2 v2) || fail "first write on the successor $next failed"
   step "restart a and rejoin it as a standby"
   $cluster start a >/dev/null
   rejoin "$next" "$token"
   expect a k2 v2
+  [ "$(holders a s1)" = 4 ] || fail "a lacks a part of spanning write s1"
 }
 
 partition() {

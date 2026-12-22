@@ -66,6 +66,7 @@ configure() {
   "cluster_id": "lab",
   "nodes": ["a", "b", "c"],
   "namespaces": [{"namespace": "project:alpha", "owner": "a", "replicas": ["b", "c"],
+    "stores": [{"role": "object", "name": "default"}, {"role": "vector", "name": "default"}, {"role": "graph", "name": "default"}],
     "policy": {"write": "applied", "required_standbys": 1, "timeout_ms": 15000}}$beta]
 }
 EOF

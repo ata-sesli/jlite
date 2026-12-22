@@ -1129,7 +1129,7 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: task 1 is implemented; nothing else here is.** The user chose these
+**Status: tasks 1 and 2 are implemented; nothing else here is.** The user chose these
 four items and their order on 2026-12-22, and approved the design of writes
 across members with its two decisions. Tasks 6 to 8 wait for the decisions
 listed after them.
@@ -1237,10 +1237,8 @@ of a JLite node: the lowest page written to a member had no earlier version in
 its log and hadn't changed. Nothing repairs such a set.
 
 - With a nominated standby that holds the last confirmed commit: it can take
-  over, and the old owner rejoins with a new copy. Automatic failover doesn't
-  notice this case today, because the restarted node answers on the broker while
-  the namespace is blocked. An operator has to revoke and promote until task 2
-  changes that.
+  over, and the old owner rejoins with a new copy. Automatic failover does so
+  although the restarted node answers on the broker (task 2).
 - Otherwise: restore a backup. Writes made after it are lost.
 - Single-member writes are not exposed, so only namespaces that use spanning
   writes take the risk.
@@ -1320,9 +1318,7 @@ them.
 
 *Done.* `writer_span.go` holds the spanning writer and `writer_span_test.go` its
 tests. Zova undoes a savepoint in every member (`TestSavepointSpansMembers`). A
-transaction still refuses a write to several members until task 3. A replicated
-namespace accepts spanning writes through the same path, but no cluster test
-covers them until task 2.
+transaction still refuses a write to several members until task 3.
 
 **Task 2. Spanning writes in a cluster.** Outcome: they replicate, survive
 failover, and their cost and crash behaviour are known.
@@ -1344,6 +1340,18 @@ failover, and their cost and crash behaviour are known.
 - `crash` drill: the client also sends spanning writes.
 - Benchmark: a spanning row beside row 15, against the same data in separate
   requests.
+
+*Done.* `TestFailureSpanningCommitKill` killed the owner 1,000 times on
+2026-12-22, 500 times each for a local and a replicating namespace, with four
+callers writing. All 50,016 acknowledged writes were there and whole, 109
+unacknowledged ones were there whole, and Zova refused no set. If kills are
+independent, that puts the rate below 0.3% per kill with 95% confidence, for
+this workload. A kill ends the process only; power loss is not tested. Decision
+2 therefore stands. The runtime remembers since when Zova has refused a set
+(`CommitSetNeedsRepair` only) and reports it as a stall; other open failures may
+pass and don't cause a failover. The tests produce the refusal with a damaged
+header, because no kill produced one. Benchmark row 16 is in
+`benchmarks/native.md`.
 
 **Task 3. Spanning writes in transactions.** Outcome: the second stage above.
 

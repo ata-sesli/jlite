@@ -3,11 +3,13 @@
 The December 20, 2026 Fedora run measured all 15 rows of the Phase 12
 benchmark matrix on native Zova replication: 48 samples, three per case, all
 converged. These are single-host measurements of the current code. They
-compare configurations on one machine and are not performance targets.
+compare configurations on one machine and are not performance targets. Row 16
+was added on December 22, 2026 and measured alone on the same host, with Zova
+88b643f.
 
 Evidence for this run:
 
-- [Raw per-sample JSON](results/native.json)
+- [Raw per-sample JSON](results/native.json), and [row 16](results/spanning.json)
 - [Fedora/Podman environment](results/native-environment.json)
 - [Source checksums](results/native-source.sha256)
 
@@ -62,6 +64,8 @@ last write. "Replicated" runs until every running standby has applied it.
 | 14 | Reads under writes | 2,986 (2,971–3,129) | 1.87 / 5.55 / 19.31 | 0.19 | 0.19 |
 | 15 | Same member | 2,591 (2,434–2,726) | 2.83 / 5.09 / 6.67 | | |
 | 15 | Disjoint members | 5,416 (4,948–5,461) | 1.29 / 2.84 / 4.94 | | |
+| 16 | Four members, one spanning write | 1,257 (1,195–1,282) | 5.27 / 15.22 / 16.47 | 0.45 | 0.46 |
+| 16 | Four members, separate writes | 1,113 (1,111–1,130) | 4.40 / 35.57 / 39.63 | 0.50 | 0.51 |
 
 ### Row notes
 
@@ -117,6 +121,12 @@ last write. "Replicated" runs until every running standby has applied it.
     own writer. Callers put 256-byte objects either all into one store or
     spread over the four. Disjoint members gave about twice the throughput
     and lower latency.
+16. One standby. Each request puts a record, a 256-byte object, a vector of two
+    dimensions and a graph node, in main and three stores: either in one write
+    that commits all four atomically, or in four writes that the caller sends
+    in turn. Latency covers all four. The spanning write had about 13% more
+    throughput and less than half the P95 latency; its P50 was about 20%
+    higher.
 
 Rows 12 and 13 run four times as many requests as row 4, so their throughput
 is not directly comparable with it.

@@ -1,0 +1,98 @@
+[
+  {
+    "Row": 16,
+    "Case": "spanning-writes",
+    "Repetition": 0,
+    "Requests": 512,
+    "Callers": 8,
+    "Seconds": 0.407170531,
+    "RequestsPerSecond": 1257.458389099382,
+    "Latency": {
+      "P50MS": 5.266913,
+      "P95MS": 15.218428,
+      "P99MS": 15.990138
+    },
+    "PublishedSeconds": 0.450111205,
+    "ReplicatedSeconds": 0.459993008
+  },
+  {
+    "Row": 16,
+    "Case": "spanning-writes",
+    "Repetition": 1,
+    "Requests": 512,
+    "Callers": 8,
+    "Seconds": 0.399315096,
+    "RequestsPerSecond": 1282.1954519846151,
+    "Latency": {
+      "P50MS": 4.983644,
+      "P95MS": 15.053436,
+      "P99MS": 16.468577
+    },
+    "PublishedSeconds": 0.454715603,
+    "ReplicatedSeconds": 0.461582373
+  },
+  {
+    "Row": 16,
+    "Case": "spanning-writes",
+    "Repetition": 2,
+    "Requests": 512,
+    "Callers": 8,
+    "Seconds": 0.428628384,
+    "RequestsPerSecond": 1194.5079213419522,
+    "Latency": {
+      "P50MS": 5.333831,
+      "P95MS": 15.608849,
+      "P99MS": 18.937579
+    },
+    "PublishedSeconds": 0.459960026,
+    "ReplicatedSeconds": 0.466545674
+  },
+  {
+    "Row": 16,
+    "Case": "separate-writes",
+    "Repetition": 0,
+    "Requests": 512,
+    "Callers": 8,
+    "Seconds": 0.459952893,
+    "RequestsPerSecond": 1113.1574728458118,
+    "Latency": {
+      "P50MS": 4.356305,
+      "P95MS": 35.567723,
+      "P99MS": 41.043322
+    },
+    "PublishedSeconds": 0.507269318,
+    "ReplicatedSeconds": 0.51538625
+  },
+  {
+    "Row": 16,
+    "Case": "separate-writes",
+    "Repetition": 1,
+    "Requests": 512,
+    "Callers": 8,
+    "Seconds": 0.452897893,
+    "RequestsPerSecond": 1130.4976417719834,
+    "Latency": {
+      "P50MS": 4.456511,
+      "P95MS": 34.993777,
+      "P99MS": 39.601035
+    },
+    "PublishedSeconds": 0.49123163,
+    "ReplicatedSeconds": 0.497907128
+  },
+  {
+    "Row": 16,
+    "Case": "separate-writes",
+    "Repetition": 2,
+    "Requests": 512,
+    "Callers": 8,
+    "Seconds": 0.460869344,
+    "RequestsPerSecond": 1110.9439294795013,
+    "Latency": {
+      "P50MS": 4.401613,
+      "P95MS": 36.928386,
+      "P99MS": 39.632261
+    },
+    "PublishedSeconds": 0.503419934,
+    "ReplicatedSeconds": 0.510131075
+  }
+]

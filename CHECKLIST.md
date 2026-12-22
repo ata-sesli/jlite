@@ -268,12 +268,18 @@ namespace):
 ## Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
 Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. The writes across members are
-approved, and their first task is implemented. The rest is not started.
+approved and implemented, except in transactions. The rest is not started.
 
 - [x] Writes across members in the engine: one request changes main and stores
-  atomically. `writer_span_test.go`. Tested on a local namespace only.
-- [ ] Writes across members in a cluster: replication, failover, a kill test
-  that counts sets Zova refuses to reopen, and a benchmark row.
+  atomically. `writer_span_test.go`.
+- [x] Writes across members in a cluster: replication, forwarding and
+  switchover (`TestSpanningWriteReplication`), failover of a stalled commit
+  (`TestFailoverStalledOwner`), the `crash` drill, and benchmark row 16.
+- [x] Kill test: 1,000 kills on 2026-12-22, half of them on a replicating owner.
+  All 50,016 acknowledged writes were there and whole, and Zova refused no
+  set. `TestFailureSpanningCommitKill` with `JLITE_CRASH_KILLS=500`.
+- [x] Fail over an owner whose set Zova refuses to open.
+  `TestFailoverRefusedOwner`, `TestRefusedSetReportedAsStalled`.
 - [ ] Transactions whose writes span members of a namespace.
 - [ ] Change a namespace's policy at runtime.
 - [ ] Create a namespace at runtime.

@@ -7,19 +7,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"jlite"
 	"jlite/internal/testkit"
 	"jlite/internal/transfer"
 )
 
-type failureProcess struct{ Mode, Path, Broker string }
+type failureProcess struct {
+	Mode, Path, Broker string
+	// Acks is the file mode "spanning" appends each acknowledged write to,
+	// First the number of its first write.
+	Acks  string
+	First int
+}
 
 // The child reaches an explicit boundary, reports readiness through FD 3,
 // then waits on stdin. Only its parent kills it, and Wait proves SIGKILL.
@@ -150,6 +161,33 @@ func TestFailureProcess(t *testing.T) {
 		failureBarrier(t)
 		return
 	}
+	if args.Mode == "spanning" {
+		r, err := OpenRuntime(args.Path, spanCrashConfig(args.Broker), spanCrashOptions(args.Broker))
+		testkit.Check(t, err)
+		acks, err := os.OpenFile(args.Acks, os.O_WRONLY|os.O_APPEND, 0)
+		testkit.Check(t, err)
+		_, err = r.Write(ctx, spanSetup())
+		testkit.Check(t, err)
+		var next atomic.Int64
+		next.Store(int64(args.First))
+		for range spanCrashCallers {
+			go func() {
+				for {
+					i := int(next.Add(1)) - 1
+					_, err := r.Write(ctx, spanCrashWrite(i))
+					if err == nil {
+						_, err = fmt.Fprintln(acks, i)
+					}
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "write %d: %v\n", i, err)
+						os.Exit(1)
+					}
+				}
+			}()
+		}
+		failureBarrier(t)
+		return
+	}
 	w := openTestWriter(t, args.Path, testkit.LocalConfig(), jlite.DefaultWriterOptions())
 	if _, err := w.Write(ctx, testkit.Write()); err != nil {
 		t.Fatal(err)
@@ -195,4 +233,159 @@ func TestFailureOwnerCrashRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// spanCrashCallers is how many callers of the killed owner write at once.
+const spanCrashCallers = 4
+
+func spanCrashConfig(broker string) jlite.Config {
+	c := testkit.LocalConfig()
+	if broker != "" {
+		c = testkit.Config()
+	}
+	c.Namespaces[0].Stores = storesConfig("owner").Namespaces[0].Stores
+	return c
+}
+
+func spanCrashOptions(broker string) NodeOptions {
+	o := DefaultNodeOptions()
+	if broker != "" {
+		o.Broker.URL, o.Broker.Username, o.Broker.Password = broker, "test", "password"
+	}
+	return o
+}
+
+// spanCrashWrite puts write i in main and in one, two or all of the stores,
+// so that commits have every set of members with main.
+func spanCrashWrite(i int) jlite.WriteRequest {
+	req := spanWrite(fmt.Sprint("w", i))
+	stores := req.Mutations[1:]
+	req.Mutations = req.Mutations[:1:1]
+	for s, m := range stores {
+		if (i%7+1)&(1<<s) != 0 {
+			req.Mutations = append(req.Mutations, m)
+		}
+	}
+	return req
+}
+
+// The owner is killed at random points while it commits writes that span
+// main and stores, and its namespace opens again: each write is there whole
+// or not at all, and each acknowledged one is there. JLITE_CRASH_KILLS sets
+// the kills per case; the default is a smoke test. Zova documents that a
+// kill inside such a commit can leave a set it refuses to open for good
+// (docs/concurrency.md, "A crash that leaves a set unusable"). The test
+// counts those sets, and goes on with a new one.
+func TestFailureSpanningCommitKill(t *testing.T) {
+	kills := 10
+	if v := os.Getenv("JLITE_CRASH_KILLS"); v != "" {
+		var err error
+		kills, err = strconv.Atoi(v)
+		testkit.Check(t, err)
+	}
+	t.Run("local", func(t *testing.T) { testSpanningCommitKill(t, kills, false) })
+	t.Run("replicating", func(t *testing.T) { testSpanningCommitKill(t, kills, true) })
+}
+
+func testSpanningCommitKill(t *testing.T, kills int, replicating bool) {
+	// perSet bounds the kills one database takes, so that some hit a new
+	// database and some one with history.
+	const perSet = 50
+	var acknowledged, unacknowledged, refused, done int
+	start := time.Now()
+	for done < kills {
+		t.Run(fmt.Sprint("from-", done), func(t *testing.T) {
+			var broker string
+			if replicating {
+				o, _ := recoveryCluster(t)
+				broker = o.Broker.URL
+			}
+			dir, acks := t.TempDir(), filepath.Join(t.TempDir(), "acks")
+			first, acked := 0, map[int]bool{}
+			for range min(perSet, kills-done) {
+				testkit.Check(t, os.WriteFile(acks, nil, 0o600))
+				kill := startFailureProcess(t, failureProcess{Mode: "spanning", Path: dir, Broker: broker, Acks: acks, First: first})
+				// Half of the kills hit the first commits after an open.
+				time.Sleep(rand.N([]time.Duration{10 * time.Millisecond, 200 * time.Millisecond}[done%2]))
+				kill()
+				done++
+				data, err := os.ReadFile(acks)
+				testkit.Check(t, err)
+				lines := strings.Fields(string(data))
+				for _, line := range lines {
+					i, err := strconv.Atoi(line)
+					testkit.Check(t, err)
+					acked[i] = true
+				}
+				acknowledged += len(lines)
+
+				r, err := OpenRuntime(dir, spanCrashConfig(broker), spanCrashOptions(broker))
+				testkit.Check(t, err)
+				if _, err = r.node(testkit.Write().Namespace); err != nil {
+					testkit.Check(t, r.Close())
+					var refusal *zova.Error
+					if !errors.As(err, &refusal) || refusal.Status != zova.StatusCommitSetNeedsRepair {
+						t.Fatalf("open after kill %d: %v", done, err)
+					}
+					refused++
+					t.Logf("kill %d left a refused set: %v", done, err)
+					return
+				}
+				// Every caller can have had one write in flight.
+				last := first + len(lines) + spanCrashCallers
+				for i := first; i < last; i++ {
+					if checkSpanCrash(t, r, i, acked[i]) && !acked[i] {
+						unacknowledged++
+					}
+				}
+				first = last
+				testkit.Check(t, r.Close())
+				if done%25 == 0 {
+					t.Logf("progress: %d of %d kills, %d refused sets, %.0fs", done, kills, refused, time.Since(start).Seconds())
+				}
+			}
+			// Later crashes and recoveries kept the earlier writes whole.
+			r, err := OpenRuntime(dir, spanCrashConfig(broker), spanCrashOptions(broker))
+			testkit.Check(t, err)
+			defer func() { testkit.Check(t, r.Close()) }()
+			for i := range first {
+				checkSpanCrash(t, r, i, acked[i])
+			}
+		})
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+	t.Logf("%d kills: %d acknowledged writes present, %d unacknowledged ones present and whole, %d refused sets",
+		done, acknowledged, unacknowledged, refused)
+}
+
+// checkSpanCrash fails if a member of write i lacks it while another has it,
+// or if it is missing altogether but must exist.
+func checkSpanCrash(t *testing.T, r *Runtime, i int, must bool) (found bool) {
+	t.Helper()
+	key := fmt.Sprint("w", i)
+	reads := spanReads(key)
+	for at, m := range spanCrashWrite(i).Mutations {
+		var read jlite.ReadRequest
+		switch m.Operation {
+		case jlite.Put:
+			read = reads[0]
+		case jlite.ObjectPut:
+			read = reads[1]
+		case jlite.VectorPut:
+			read = reads[2]
+		default:
+			read = reads[3]
+		}
+		got, err := r.Get(read)
+		testkit.Check(t, err)
+		if at == 0 {
+			found = got.Found
+		}
+		if got.Found != found || must && !got.Found {
+			t.Fatalf("%s is torn or lost: found %v in %+v, main has it: %v, acknowledged: %v", key, got.Found, read, found, must)
+		}
+	}
+	return found
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	nats "github.com/nats-io/nats.go"
 	"jlite"
 	"jlite/internal/engine"
@@ -32,7 +33,7 @@ type Runtime struct {
 	// droppedHistory names, by namespace, the retired history of this
 	// former owner whose streams it deleted. Reconciliation serializes it.
 	droppedHistory map[string]string
-	mu             sync.RWMutex // protects hosted, nodes, failed and write admission
+	mu             sync.RWMutex // protects hosted, nodes, failed, refused and write admission
 	closed         bool
 	stop           chan struct{}
 	retries        sync.WaitGroup
@@ -50,9 +51,12 @@ type Runtime struct {
 	hosted         []string
 	nodes          map[string]*Node
 	failed         map[string]error
-	indexMu        sync.Mutex // protects indexRuns
-	indexRuns      map[string]*indexRun
-	metrics        *metrics
+	// refused holds, for each namespace this node owns, since when Zova has
+	// refused to open its set for good. It outlives the retries in between.
+	refused   map[string]time.Time
+	indexMu   sync.Mutex // protects indexRuns
+	indexRuns map[string]*indexRun
+	metrics   *metrics
 }
 
 // OpenRuntime reconciles file or JetStream assignments and reopens each hosted namespace. A namespace
@@ -94,7 +98,7 @@ func openRuntime(dir string, cfg jlite.Config, o NodeOptions, manualTx bool) (*R
 	if err != nil {
 		return nil, fmt.Errorf("open controller: %w", err)
 	}
-	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}, metrics: &metrics{}}
+	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}, refused: map[string]time.Time{}, metrics: &metrics{}}
 	r.options.writerMetrics = &r.metrics.writer
 	defer func() { r.metrics.open.Store(int64(time.Since(start))) }()
 	if r.forwarding() {
@@ -199,6 +203,11 @@ func (r *Runtime) open(p jlite.Placement) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer r.opened.Fire()
+	if a.Owner != r.cfg.NodeID || !setRefused(failure) {
+		delete(r.refused, a.Namespace)
+	} else if r.refused[a.Namespace].IsZero() {
+		r.refused[a.Namespace] = time.Now()
+	}
 	if failure != nil {
 		r.failed[a.Namespace] = failure
 	} else {
@@ -209,6 +218,13 @@ func (r *Runtime) open(p jlite.Placement) error {
 		r.nodes[a.Namespace] = n
 	}
 	return nil
+}
+
+// setRefused reports whether an open failed because Zova cannot bring the
+// database set to one consistent state. Opening it again does not help.
+func setRefused(err error) bool {
+	var refusal *zova.Error
+	return errors.As(err, &refusal) && refusal.Status == zova.StatusCommitSetNeedsRepair
 }
 
 // RetryOpen retries a failed local open or reconciles the current managed revision.

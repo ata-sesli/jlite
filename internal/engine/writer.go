@@ -464,11 +464,15 @@ func (w *Writer) Stalled() time.Duration {
 }
 
 // HoldCommits makes the next batch commit of main wait inside its commit
-// until release is closed, for failure tests that need a stalled writer.
+// until release is closed, for failure tests that need a stalled writer. It
+// does the same to the next spanning commit, once there has been one.
 func (w *Writer) HoldCommits(release <-chan struct{}) {
 	w.holdMu.Lock()
 	w.held = release
 	w.holdMu.Unlock()
+	if s := w.spanning(); s != nil {
+		s.HoldCommits(release)
+	}
 }
 
 // Stopped is closed once the writer stops admitting writes.

@@ -589,6 +589,32 @@ func benchMembers(disjoint bool) func(t *testing.T) benchSample {
 	}
 }
 
+// Row 16: a record, a 256-byte object, a vector and a graph node, either in
+// one request that commits all four atomically or in one request each, which
+// a caller sends in turn.
+func benchSpanning(spanning bool) func(t *testing.T) benchSample {
+	return func(t *testing.T) benchSample {
+		stores := []jlite.StoreSpec{{Role: "object", Name: "default"}, {Role: "vector", Name: "default"}, {Role: "graph", Name: "default"}}
+		create := spanSetup().Mutations
+		s, _ := benchStore(t, stores, create, benchRequests, benchCallers, func(i int) []jlite.WriteRequest {
+			key, value := fmt.Sprint("r", i), benchValue()
+			binary.LittleEndian.PutUint64(value, uint64(i))
+			ms := spanWrite(key).Mutations
+			ms[0].Value = value
+			ms[1].Key, ms[1].Value = jlite.ObjectID(value), value
+			if spanning {
+				return []jlite.WriteRequest{{RequestID: key, Namespace: benchNS, Mutations: ms}}
+			}
+			var reqs []jlite.WriteRequest
+			for _, m := range ms {
+				reqs = append(reqs, jlite.WriteRequest{RequestID: key, Namespace: benchNS, Mutations: []jlite.Mutation{m}})
+			}
+			return reqs
+		})
+		return s
+	}
+}
+
 func TestBenchmarkMatrix(t *testing.T) {
 	out := os.Getenv("JLITE_BENCHMARK_OUTPUT")
 	if out == "" {
@@ -630,6 +656,8 @@ func TestBenchmarkMatrix(t *testing.T) {
 		{14, "reads-under-writes", benchReads},
 		{15, "same-member", benchMembers(false)},
 		{15, "disjoint-members", benchMembers(true)},
+		{16, "spanning-writes", benchSpanning(true)},
+		{16, "separate-writes", benchSpanning(false)},
 	}
 	var results []benchSample
 	started := time.Now()

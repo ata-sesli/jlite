@@ -33,7 +33,7 @@ type rpcCall struct {
 	Read      *jlite.ReadRequest  `json:"read,omitempty"`
 	Wait      bool                `json:"wait,omitempty"`
 	// Ping asks only whether the node is present, and with Namespace how
-	// long that namespace's writer has been stuck in one commit.
+	// long it has been unable to commit to that namespace it owns.
 	Ping      bool   `json:"ping,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 }

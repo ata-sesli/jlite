@@ -219,10 +219,10 @@ func (t *txSite) participateLocked(ctx context.Context, d txRecord, p *txPart, k
 	if err != nil {
 		return true, err
 	}
-	if holding && current.OwnershipEpoch > p.Placement.OwnershipEpoch {
-		// This node's grant ended while it held the transaction. Its copy
-		// stays offline with the hold and native prepare, including after
-		// C5; a successor resolves the transaction on its own copy.
+	if (holding || p.PrepareToken != "") && current.OwnershipEpoch > p.Placement.OwnershipEpoch {
+		// This node's grant ended while it held the transaction. A
+		// successor resolves it on its own copy. This node's copy stays
+		// offline with the hold and native prepare until it rejoins.
 		return false, nil
 	}
 	if !reflect.DeepEqual(current, p.Placement) {

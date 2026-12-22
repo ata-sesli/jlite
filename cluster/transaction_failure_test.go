@@ -10,9 +10,11 @@ import (
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
+	nats "github.com/nats-io/nats.go"
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
+	"jlite/internal/transfer"
 )
 
 // Abrupt exit after the first yes and after commit, before any resolution.
@@ -161,6 +163,83 @@ func TestTransactionCompetingDecisions(t *testing.T) {
 	txProgress(t, d.key(), left, right)
 	txRead(t, left, "alpha", want)
 	txRead(t, right, "beta", want)
+}
+
+// A participant aborts a transaction whose coordinator is gone and that
+// nobody replaces. A coordinator that is only silent keeps it, and a
+// recorded commit stands.
+func TestTransactionLostCoordinator(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		decided, silent bool
+		decision        string
+	}{
+		{"undecided", false, false, txAbort},
+		{"committed", true, false, txCommit},
+		{"silent", false, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _ := txBrokers(t)
+			o.Broker.RequestTimeout = 2 * time.Second
+			ad := t.TempDir()
+			a := managedOpen(t, ad, txConfig("owner"), o)
+			b := managedOpen(t, t.TempDir(), txConfig("other"), o)
+			provisionDecisions(t, a)
+			left, right := txOpen(t, a), txOpen(t, b)
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			d, err := left.begin(ctx, newXID(), txBatch("value"))
+			testkit.Check(t, err)
+			testkit.Check(t, right.step(ctx, d.key()))
+			testkit.Check(t, left.step(ctx, d.key()))
+			if tc.decided {
+				testkit.Check(t, left.step(ctx, d.key()))
+			}
+			d, err = right.read(ctx, d.key())
+			testkit.Check(t, err)
+			if (d.Decision != "") != tc.decided || d.Parts[1].PrepareToken == "" {
+				t.Fatalf("setup: %+v", d)
+			}
+			testkit.Check(t, a.Close())
+			if tc.silent {
+				nc, _, err := transfer.ConnectBroker(o.Broker, "_JLITE_REPLY.silent")
+				testkit.Check(t, err)
+				defer nc.Close()
+				_, err = nc.Subscribe(rpcSubject("owner"), func(*nats.Msg) {})
+				testkit.Check(t, err)
+				testkit.Check(t, nc.Flush())
+			}
+			b.retries.Add(1)
+			go b.runTransactions()
+			if tc.silent {
+				time.Sleep(3 * o.Broker.RequestTimeout)
+				if d, err = right.read(ctx, d.key()); err != nil || d.Decision != "" || d.Coordinator != "owner" {
+					t.Fatalf("silent coordinator replaced: %+v %v", d, err)
+				}
+				return
+			}
+			awaitFree(t, b, "beta")
+			want := ""
+			if tc.decision == txCommit {
+				want = "value"
+			}
+			txRead(t, right, "beta", want)
+			_, err = b.Write(ctx, lostOwnerWrite("beta", "next"))
+			testkit.Check(t, err)
+
+			// The coordinator returns, accepts the outcome and applies it.
+			a = managedOpen(t, ad, txConfig("owner"), o)
+			a.retries.Add(1)
+			go a.runTransactions()
+			if result := awaitComplete(t, a, d.key()); result.Decision != tc.decision {
+				t.Fatalf("decision %q, want %q", result.Decision, tc.decision)
+			}
+			awaitFree(t, a, "alpha")
+			if v, err := a.Get(jlite.ReadRequest{Namespace: "alpha", Key: "key"}); err != nil || string(v.Value) != want {
+				t.Fatalf("alpha: %+v %v", v, err)
+			}
+		})
+	}
 }
 
 func TestTransactionQuorumLoss(t *testing.T) {

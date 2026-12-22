@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"jlite"
+	"jlite/internal/engine"
 	"jlite/internal/testkit"
 )
 
@@ -218,10 +220,34 @@ func (x *lostOwner) checkResolved(owner *Runtime, d txRecord, decision string) {
 	awaitFree(x.t, x.c, "beta")
 }
 
+// checkRejoined adds the returned owner a as a standby of owner and checks
+// that it follows the successor's history with its old copy set aside.
+func (x *lostOwner) checkRejoined(owner *Runtime) {
+	x.t.Helper()
+	x.retry("add the old owner", func() error {
+		p, err := owner.Placement(x.ctx, "alpha")
+		if err == nil {
+			_, err = owner.AddStandby(x.ctx, "alpha", "owner", p.Revision)
+		}
+		return err
+	})
+	var w jlite.WriteResult
+	x.retry("write after the rejoin", func() (err error) {
+		w, err = owner.Write(x.ctx, lostOwnerWrite("alpha", "rejoined"))
+		return err
+	})
+	x.retry("old owner follows", func() error { return x.a.WaitApplied(x.ctx, "alpha", w.CommitToken) })
+	awaitFree(x.t, x.a, "alpha")
+	retired, err := filepath.Glob(filepath.Join(x.ad, "retired", "alpha.*", "main.zova"))
+	if err != nil || len(retired) != 1 {
+		x.t.Fatalf("retired copies %v %v", retired, err)
+	}
+}
+
 // An owner that dies anywhere inside a transaction is replaced
 // automatically. The successor applies a recorded commit, aborts anything
 // undecided, accepts writes at once and completes the transaction, also when
-// the dead owner coordinated it.
+// the dead owner coordinated it. The old owner can then rejoin as a standby.
 func TestFailoverPreparedTransaction(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -302,8 +328,34 @@ func TestFailoverPreparedTransaction(t *testing.T) {
 				}
 				return nil
 			})
+			x.checkRejoined(x.b)
 		})
 	}
+}
+
+// The decision alone lets the old owner rejoin. The successor records its
+// resolution only after every standby received it, including the old owner.
+func TestFailoverPreparedRejoin(t *testing.T) {
+	x := openLostOwner(t)
+	d := x.run(x.left, txBatch("value"), lostVoted)
+	x.a.reconcile.Lock()
+	err := x.a.rejoin(x.ctx, "alpha")
+	x.a.reconcile.Unlock()
+	if !errors.Is(err, engine.ErrTxHeld) {
+		t.Fatalf("rejoin with an undecided transaction: %v", err)
+	}
+	testkit.Check(t, x.a.Close())
+	x.failover("replica")
+	x.a = managedOpen(t, x.ad, lostOwnerConfig("owner"), x.o)
+	x.start(x.a)
+	x.checkRejoined(x.b)
+	if d, err = x.right.read(x.ctx, d.key()); err != nil || d.Decision != txAbort || d.Parts[0].Resolved {
+		t.Fatalf("resolution recorded early: %+v %v", d, err)
+	}
+	x.start(x.b)
+	x.start(x.c)
+	x.checkResolved(x.b, d, txAbort)
+	x.value(x.b, "alpha", "")
 }
 
 // Transactions on main and on a store of one namespace fail over together

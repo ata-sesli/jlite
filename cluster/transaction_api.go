@@ -124,6 +124,8 @@ func (r *Runtime) runTransactions() {
 		<-r.stop
 		cancel()
 	}()
+	r.retries.Add(1)
+	go r.runOrphans(ctx)
 	for {
 		s, err := r.txSite(ctx)
 		if err == nil {
@@ -287,6 +289,91 @@ func (t *txSite) abortUndecided(ctx context.Context, key string) (txRecord, erro
 		return t.read(ctx, key)
 	}
 	return d, nil
+}
+
+// runOrphans frees members held by a transaction whose coordinator is gone.
+// Nothing announces an absence, so it asks the broker once a second.
+func (r *Runtime) runOrphans(ctx context.Context) {
+	defer r.retries.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var absent map[string]time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			absent = r.abortOrphans(ctx, absent)
+		}
+	}
+}
+
+// abortOrphans aborts the undecided transactions this node holds whose
+// coordinator has had no broker presence for a request timeout. before and
+// the result record since when each coordinator was found absent. Only the
+// broker's report that nobody serves the coordinator counts, as in failover.
+// A coordinator wrongly taken for lost costs its transaction, never its
+// outcome: the conditional append rejects whichever decision comes second.
+func (r *Runtime) abortOrphans(ctx context.Context, before map[string]time.Time) map[string]time.Time {
+	keys, err := r.heldKeys()
+	if err != nil || len(keys) == 0 {
+		return nil
+	}
+	s, err := r.txSite(ctx)
+	if err != nil {
+		return nil
+	}
+	absent, asked := map[string]time.Time{}, map[string]bool{}
+	for _, key := range keys {
+		d, err := s.read(ctx, key)
+		if err != nil || d.Decision != "" || d.Coordinator == r.cfg.NodeID {
+			continue
+		}
+		node := d.Coordinator
+		if !asked[node] {
+			asked[node] = true
+			ping, cancel := context.WithTimeout(ctx, time.Second)
+			present, _ := r.nodePresent(ping, node, "")
+			cancel()
+			if !present {
+				absent[node] = time.Now()
+				if since, ok := before[node]; ok {
+					absent[node] = since
+				}
+			}
+		}
+		since, gone := absent[node]
+		if !gone || time.Since(since) < r.options.Broker.RequestTimeout {
+			continue
+		}
+		r.reconcile.Lock()
+		if !r.closed {
+			// A failure is retried on the next pass.
+			_, _ = s.abortUndecided(ctx, key)
+		}
+		r.reconcile.Unlock()
+	}
+	return absent
+}
+
+// heldKeys lists the transactions holding a member on this node.
+func (r *Runtime) heldKeys() ([]string, error) {
+	r.reconcile.Lock()
+	defer r.reconcile.Unlock()
+	if r.closed {
+		return nil, jlite.ErrNodeClosed
+	}
+	var keys []string
+	for _, a := range r.cfg.Namespaces {
+		hs, err := r.controller.txHolds(a.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range hs {
+			keys = append(keys, h.Key)
+		}
+	}
+	return keys, nil
 }
 
 // adoptLocked takes over a transaction this node coordinated in an earlier

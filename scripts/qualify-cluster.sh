@@ -13,9 +13,15 @@
 #              succeed and the owner is not replaced.
 #   stall      a's disk writes are throttled until its commits hang while it
 #              stays on the broker; a standby takes over.
+#   transaction
+#              a is killed inside a transaction with project:beta, which c
+#              owns: after both could commit, with the transaction
+#              undecided, and as an undecided coordinator nobody replaces.
+#              Both namespaces take the same outcome and accept writes, and
+#              a rejoins although its copy held the transaction.
 #
-# Usage: sh scripts/qualify-cluster.sh [crash|partition|netem|stall ...]
-# Without arguments it runs all four. Needs jq, and the binaries from
+# Usage: sh scripts/qualify-cluster.sh [crash|partition|netem|stall|transaction ...]
+# Without arguments it runs all five. Needs jq, and the binaries from
 # `sh scripts/cluster.sh build`. The netem scenario builds a small image
 # with tc once. A failed scenario leaves the cluster up for inspection.
 #
@@ -42,12 +48,21 @@ fail() {
   exit 1
 }
 
-# ctl runs jlite ctl on a node and prints its JSON response; it fails when
-# the response holds an error.
+# ctl runs jlite ctl on a node for the namespace $ns and prints its JSON
+# response; it fails when the response holds an error.
+ns=project:alpha
 ctl() {
   node=$1
   shift
-  podman exec "jlite-$node" /cluster/bin/jlite ctl "$@"
+  podman exec "jlite-$node" /cluster/bin/jlite ctl --namespace "$ns" "$@"
+}
+
+# beta runs a command for project:beta.
+beta() {
+  ns=project:beta
+  if "$@"; then status=0; else status=$?; fi
+  ns=project:alpha
+  return $status
 }
 
 # eventually runs a command once a second until it succeeds or the deadline
@@ -120,11 +135,14 @@ successor() {
   owner b
 }
 
+add_a() {
+  ctl "$1" add-standby a "$(revision "$1")"
+}
+
 # rejoin brings the retired owner a back as a standby of $1 and checks that
 # it applies the token $2.
 rejoin() {
-  eventually "add a as standby" sh -c "podman exec jlite-$1 /cluster/bin/jlite ctl add-standby a \
-    \$(podman exec jlite-$1 /cluster/bin/jlite ctl placement | jq -r .placement.revision)"
+  eventually "add a as standby" add_a "$1"
   eventually "a applies the successor's history" applied a "$2"
 }
 
@@ -151,7 +169,13 @@ partition() {
   fi
   next=$(successor a)
   step "$next took over; a acknowledged nothing"
-  token=$(put "$next" k2 v2) || fail "first write on the successor $next failed"
+  # The successor creates its streams while the brokers still elect leaders
+  # without a, which can outlast one request's deadline. The retries share a
+  # request ID.
+  start=$(date +%s)
+  eventually "first write on the successor $next" put "$next" k2 v2
+  step "$next accepted its first write after $(($(date +%s) - start))s"
+  token=$(put "$next" k3 v3) || fail "second write on the successor $next failed"
   expect "$next" stale ""
   step "heal and rejoin a as a standby"
   $cluster heal a
@@ -218,12 +242,107 @@ stall() {
   expect a k2 v2
 }
 
+withdraw() {
+  ctl a withdraw-standby "$1" "$(revision a)"
+}
+
+# held succeeds once a transaction holds alpha on a.
+held() {
+  ctl a put "probe-$(date +%s%N)" probe p 2>&1 | grep -q "outstanding distributed transaction"
+}
+
+# decided succeeds once node $1 reads the decision $2 for transaction $tx,
+# and completed once every participant resolved it.
+decided() {
+  ctl "$1" transaction "$tx" | jq -e --arg want "$2" '.transaction.decision == $want' >/dev/null
+}
+
+completed() {
+  ctl "$1" transaction "$tx" | jq -e '.transaction.complete' >/dev/null
+}
+
+# interrupt starts a transaction on node $1 that writes key tx in both
+# namespaces, and kills a after it voted and before the decision: c is
+# paused, so beta's vote is missing until a is dead.
+interrupt() {
+  podman pause jlite-c >/dev/null
+  tx=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+  value=$(printf %s "$tx" | base64 -w0)
+  printf '{"id":"%s","writes":[
+    {"namespace":"project:alpha","mutations":[{"operation":"put","key":"tx","value":"%s"}]},
+    {"namespace":"project:beta","mutations":[{"operation":"put","key":"tx","value":"%s"}]}]}' "$tx" "$value" "$value" |
+    podman exec -i "jlite-$1" /cluster/bin/jlite ctl transact - >/dev/null 2>&1 &
+  eventually "a holds the transaction" held
+  # Nothing reports a vote; it follows the hold within milliseconds.
+  sleep 2
+  $cluster kill a >/dev/null
+  podman unpause jlite-c >/dev/null
+}
+
+# settled checks that the transaction ended with $2 on alpha's owner $1 and
+# beta's owner c, leaving the value $3, and that both accept writes.
+settled() {
+  decided c "$2" || fail "transaction $tx is not decided as $2"
+  eventually "first alpha write after the transaction" put "$1" k3 v3
+  eventually "first beta write after the transaction" beta put c k3 v3
+  expect "$1" tx "$3"
+  beta expect c tx "$3"
+}
+
+transaction() {
+  export BETA_OWNER=c
+  for stage in committed undecided unreplaced; do
+    fresh
+    eventually "provision transactions" ctl a provision-transactions
+    eventually "first beta write" beta put c k0 v0
+    # A vote waits for every nominated standby, and c is about to pause.
+    eventually "withdraw c" withdraw c
+    case "$stage" in
+      committed)
+        step "kill a after its vote, with coordinator b"
+        interrupt b
+        eventually "commit" decided b commit
+        next=$(successor a)
+        step "$next took over with the prepared transaction"
+        settled "$next" commit "$tx"
+        ;;
+      undecided)
+        step "kill a after its vote, as the coordinator"
+        interrupt a
+        next=$(successor a)
+        eventually "abort" decided b abort
+        step "$next took over and the transaction aborted"
+        settled "$next" abort ""
+        ;;
+      unreplaced)
+        eventually "withdraw b" withdraw b
+        step "kill a after its vote, as a coordinator without a successor"
+        interrupt a
+        eventually "abort" decided c abort
+        eventually "beta write without a" beta put c k2 v2
+        step "c aborted the transaction and beta accepts writes; restart a"
+        $cluster start a >/dev/null
+        settled a abort ""
+        eventually "completion" completed a
+        continue
+        ;;
+    esac
+    eventually "completion" completed "$next"
+    token=$(put "$next" k4 v4) || fail "write on the successor $next failed"
+    step "restart a, whose copy holds the transaction, and rejoin it"
+    $cluster start a >/dev/null
+    rejoin "$next" "$token"
+    expect a k4 v4
+  done
+  unset BETA_OWNER
+}
+
 command -v jq >/dev/null || fail "jq is required"
-scenarios=${*:-crash partition netem stall}
+scenarios=${*:-crash partition netem stall transaction}
 for s in $scenarios; do
   case "$s" in
-    crash | partition | netem | stall) ;;
-    *) fail "unknown scenario $s: use crash, partition, netem or stall" ;;
+    crash | partition | netem | stall | transaction) ;;
+    *) fail "unknown scenario $s: use crash, partition, netem, stall or transaction" ;;
   esac
 done
 for s in $scenarios; do

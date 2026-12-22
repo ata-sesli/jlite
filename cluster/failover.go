@@ -73,7 +73,7 @@ func (r *Runtime) failover(name string, absent map[string]time.Time) error {
 		return nil
 	}
 	since, seen := absent[name]
-	switch present, stalled := r.ownerPresent(ctx, p.Owner, name); {
+	switch present, stalled := r.nodePresent(ctx, p.Owner, name); {
 	case stalled != 0:
 		// The stall reports when the commit in flight began, so a busy
 		// owner whose commits each finish is never counted absent.
@@ -112,11 +112,11 @@ func (r *Runtime) promote(name string, revision uint64) (jlite.Placement, error)
 	return p, err
 }
 
-// ownerPresent reports false only when the broker says no node serves the
-// owner's subject. A timeout or this node's own lost connection proves
-// nothing about the owner. stalled is how long the owner reports the
-// namespace's writer stuck in one commit.
-func (r *Runtime) ownerPresent(ctx context.Context, owner, name string) (present bool, stalled time.Duration) {
+// nodePresent reports false only when the broker says nobody serves the
+// node's subject. A timeout or this node's own lost connection proves
+// nothing about the node. stalled is how long the node reports the writer of
+// name, if it owns that namespace, stuck in one commit.
+func (r *Runtime) nodePresent(ctx context.Context, node, name string) (present bool, stalled time.Duration) {
 	nc := r.rpcConn()
 	if nc == nil {
 		return true, 0
@@ -125,7 +125,7 @@ func (r *Runtime) ownerPresent(ctx context.Context, owner, name string) (present
 	if err != nil {
 		return true, 0
 	}
-	m, err := nc.RequestWithContext(ctx, rpcSubject(owner), data)
+	m, err := nc.RequestWithContext(ctx, rpcSubject(node), data)
 	if err != nil {
 		return !errors.Is(err, nats.ErrNoResponders), 0
 	}

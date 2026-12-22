@@ -131,8 +131,15 @@ namespace):
   resolutions and completes transactions the lost owner coordinated, also
   after a second failover. `TestFailoverPreparedTransaction`,
   `TestFailoverPreparedStore`, `TestFailoverPreparedTwice`.
-- [ ] Let a lost owner that still holds a prepared transaction rejoin as a
-  standby.
+- [x] Let a lost owner that still holds a prepared transaction rejoin as a
+  standby once the transaction's outcome is recorded; its old copy moves to
+  `retired/`. `TestFailoverPreparedRejoin`, `TestFailoverPreparedTransaction`.
+- [x] Abort an undecided transaction whose coordinator is absent from the
+  broker and has no successor. A silent coordinator is not absent, and a
+  recorded commit stands. `TestTransactionLostCoordinator`.
+- [x] Container drill: kill an owner with a transaction prepared, as a
+  participant and as the coordinator. `scripts/qualify-cluster.sh transaction`,
+  an occasional check.
 - [ ] Multi-host qualification of switchover and promotion, and validation
   against stable Zova 2.0.
 
@@ -208,7 +215,8 @@ namespace):
   `TestNamespaceMove`.
 - [x] A retired or revoked owner rejoins as a standby when a later owner adds
   it: its copy moves to `retired/` and it bootstraps like a new standby; a
-  node still holding a prepared transaction stays offline.
+  node holding an undecided prepared transaction stays offline until the
+  outcome is recorded.
   `TestNamespaceMove` (move away and back), `TestPromotionLineage`.
 - [x] Monitor storage capacity: `DiskBytes` and `FreeBytes` in `NodeStatus`.
 - [x] Coordinate schema-version transitions: `ChangeSchema` adds tables and

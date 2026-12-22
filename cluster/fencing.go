@@ -295,7 +295,7 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p jlit
 			return jlite.ErrOwnerFenced
 		case !fenced(p) && p.Hosts(self):
 			// A later lineage lists this node as a standby.
-			if err = r.rejoin(p.Namespace); err != nil {
+			if err = r.rejoin(ctx, p.Namespace); err != nil {
 				return err
 			}
 		}
@@ -311,7 +311,7 @@ func (r *Runtime) reconcileFence(ctx context.Context, s jetstream.Stream, p jlit
 			return err
 		}
 		if owned {
-			if err = r.rejoin(p.Namespace); err != nil {
+			if err = r.rejoin(ctx, p.Namespace); err != nil {
 				return err
 			}
 		}

@@ -25,6 +25,10 @@ failover_after=${FAILOVER_AFTER:-10s}
 # podman run flags to every node, e.g. "--device-write-bps /dev/sda:50mb".
 node_cpuset=${NODE_CPUSET:-}
 node_limits=${NODE_LIMITS:-}
+# BETA_OWNER=c adds the namespace project:beta, owned by that node with a
+# standby on b, for transactions across namespaces. It takes effect when the
+# configuration is written: on the first up, or the first after a reset.
+beta_owner=${BETA_OWNER:-}
 
 die() {
   echo "$*" >&2
@@ -54,12 +58,15 @@ configure() {
       -CAcreateserial -days 3650 -extfile "$state/nats-$n.ext" -out "$state/nats-$n.pem" 2>/dev/null
     rm -f "$state/nats-$n.csr" "$state/nats-$n.ext"
   done
-  cat >"$state/cluster.json" <<'EOF'
+  beta=
+  [ -z "$beta_owner" ] || beta=",
+    {\"namespace\": \"project:beta\", \"owner\": \"$beta_owner\", \"replicas\": [\"b\"]}"
+  cat >"$state/cluster.json" <<EOF
 {
   "cluster_id": "lab",
   "nodes": ["a", "b", "c"],
   "namespaces": [{"namespace": "project:alpha", "owner": "a", "replicas": ["b", "c"],
-    "policy": {"write": "applied", "required_standbys": 1, "timeout_ms": 15000}}]
+    "policy": {"write": "applied", "required_standbys": 1, "timeout_ms": 15000}}$beta]
 }
 EOF
   for n in $nodes; do

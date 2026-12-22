@@ -388,9 +388,10 @@ and checks what clients and the successor see. It needs `jq`.
 | `partition` | Cut `a`'s broker off the other two | `a` acknowledges nothing; a standby takes over; `a`'s unconfirmed write appears nowhere after healing |
 | `netem` | Delay, jitter and loss on every broker link (`NETEM`) | Writes succeed and the owner stays |
 | `stall` | Throttle `a`'s disk writes until its commits hang | A standby takes over while `a` stays on the broker |
+| `transaction` | Kill `a` with a transaction prepared: after a recorded commit, before a decision, and as a coordinator nobody replaces | The commit is applied by the successor; undecided transactions abort; `a` rejoins |
 
 ```sh
-sh scripts/qualify-cluster.sh               # all four; or name some: crash stall
+sh scripts/qualify-cluster.sh               # all five; or name some: crash stall
 ```
 
 ## Ownership
@@ -481,7 +482,8 @@ the rest.
 
 A retired owner never serves its old lineage again. `add-standby` brings it
 back as a standby: it moves its old copy to `DIR/retired/` and bootstraps
-from the current owner.
+from the current owner. If the old copy still holds a prepared transaction, the
+node waits until that transaction's outcome is recorded.
 
 ## Transactions
 
@@ -519,9 +521,14 @@ transactions, put the transactional data in its own store.
 
 If an owner is revoked before the decision, the transaction aborts. A recorded
 commit stays, and the namespace's next owner applies it before serving
-requests. It also completes transactions the lost owner coordinated. The lost
-owner's copy keeps its prepared transaction, so that node can't rejoin the
-namespace as a standby.
+requests. It also completes transactions the lost owner coordinated.
+
+If the node coordinating a transaction disappears before recording a decision,
+a participant records an abort, which frees the held members. It does so once
+the broker has reported the coordinator absent for the broker request timeout
+(`RequestTimeout`, 5 seconds by default). A coordinator that is only slow or
+silent isn't treated as absent. If it did record a commit just before, that
+commit stands, because the abort is refused.
 
 ## Change subscriptions
 
@@ -744,8 +751,8 @@ restored.
   reads at one snapshot.
 - **Transactions** change one member (main or one store) per namespace, and
   admit one outstanding transaction per member, up to eight per namespace. An
-  undecided transaction waits if its coordinator is lost and no successor
-  replaces it. A planned switchover that carries a prepared transaction can't
+  undecided transaction waits while its coordinator hangs with its broker
+  connection open. A planned switchover that carries a prepared transaction can't
   be followed by a failover until that transaction completes.
 - **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are

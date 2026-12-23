@@ -12,8 +12,8 @@ import (
 	"jlite/internal/engine"
 )
 
-// pinPrepared hands every held member's prepared transaction to the
-// successor named by the fence.
+// pinPrepared hands every prepared transaction to the successor named by the
+// fence.
 func (r *Runtime) pinPrepared(ctx context.Context, n *Node, fence *jlite.Placement, hs []txHold) error {
 	stream, err := r.controller.txValue("stream")
 	if err != nil {
@@ -26,7 +26,7 @@ func (r *Runtime) pinPrepared(ctx context.Context, n *Node, fence *jlite.Placeme
 	}
 	fence.Prepared = nil
 	for _, h := range hs {
-		fence.Prepared = append(fence.Prepared, jlite.PreparedTransfer{Key: h.Key, Stream: stream, Revision: h.Revision, Store: h.Store})
+		fence.Prepared = append(fence.Prepared, jlite.PreparedTransfer{Key: h.Key, Stream: stream, Revision: h.Revision, Members: h.Members})
 	}
 	for i, h := range hs {
 		d, j, err := r.transferDecision(ctx, *fence, fence.Prepared[i], h.Database)
@@ -136,8 +136,8 @@ func (r *Runtime) resolveRevoked(ctx context.Context, db *zova.DB, p jlite.Place
 	if err != nil {
 		return err
 	}
-	// Main's request sequence advances only if a prepared batch of main
-	// commits.
+	// Main's request sequence advances with each committed batch that
+	// changes main.
 	decided, sequence := make([]txRecord, len(list)), state.Sequence
 	for i, x := range list {
 		if !x.Installed {
@@ -157,7 +157,8 @@ func (r *Runtime) resolveRevoked(ctx context.Context, db *zova.DB, p jlite.Place
 		if d.Complete || d.Parts[j].Resolved {
 			return engine.ErrTxInvariant
 		}
-		if _, store := (jlite.WriteRequest{Mutations: d.Parts[j].Mutations}).Store(); !store && d.Decision == txCommit {
+		members := jlite.WriteRequest{Mutations: d.Parts[j].Mutations}.Members()
+		if d.Decision == txCommit && slices.Contains(members, jlite.StoreSpec{}) {
 			sequence++
 		}
 		decided[i] = d
@@ -307,8 +308,8 @@ func receivedByReplicas(s jlite.NodeStatus, p jlite.Placement, k uint64) bool {
 
 // Zova cannot enable a new history while a prepared member is held.
 // Resolve every transfer on the promoted set before changing jlite_state.
-// Main's request sequence advances only if a prepared batch of main
-// committed; a store's batch advances the store's own ledger.
+// Main's request sequence advances with each committed batch that changes
+// main. A store's ledger is part of the prepared batch itself.
 func (r *Runtime) resolvePromoted(ctx context.Context, db *zova.DB, p jlite.Placement, w *promotionWork) error {
 	state, err := engine.ReadState(db)
 	if err != nil {
@@ -342,7 +343,7 @@ func (r *Runtime) resolveTransfer(ctx context.Context, db *zova.DB, p jlite.Plac
 	decision, want := zova.PreparedAbort, zova.PreparedOutcomeAborted
 	if d.Decision == txCommit {
 		decision, want = zova.PreparedCommit, zova.PreparedOutcomeCommitted
-		if ref.Store == nil {
+		if slices.Contains(ref.Members, jlite.StoreSpec{}) {
 			w.sequence++
 		}
 	}

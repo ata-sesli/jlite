@@ -387,6 +387,43 @@ func TestFailoverPreparedStore(t *testing.T) {
 	x.value(x.c, "beta", "value")
 }
 
+// A transaction on main and a store of one namespace fails over as one: the
+// successor applies both parts or neither, before it serves.
+func TestFailoverPreparedSpan(t *testing.T) {
+	for _, tc := range []struct {
+		name, decision string
+		stage          int
+	}{{"undecided", txAbort, lostVoted}, {"committed", txCommit, lostDecided}} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := openLostOwner(t)
+			batch, id := txSpan(t, "value")
+			d := x.run(x.right, batch, tc.stage)
+			testkit.Check(t, x.a.Close())
+			x.start(x.b)
+			x.start(x.c)
+			x.failover("replica")
+			want, sequence := "", x.first.Sequence+1
+			if tc.decision == txCommit {
+				want, sequence = "value", sequence+1
+			}
+			next, _ := txObject(t, "alpha", "next")
+			write := lostOwnerWrite("alpha", "next")
+			write.Mutations = append(write.Mutations, next)
+			w, err := x.b.Write(x.ctx, write)
+			testkit.Check(t, err)
+			if w.Sequence != sequence {
+				t.Fatalf("successor sequence %d, want %d", w.Sequence, sequence)
+			}
+			x.value(x.b, "alpha", want)
+			if txObjectFound(t, x.b, "alpha", id) != (tc.decision == txCommit) {
+				t.Fatalf("object after %s", tc.decision)
+			}
+			x.checkResolved(x.b, d, tc.decision)
+			x.value(x.c, "beta", want)
+		})
+	}
+}
+
 // A successor that dies after it takes over an inherited transaction, but
 // before it records the resolution, is itself replaced, and the next owner
 // records and completes it.

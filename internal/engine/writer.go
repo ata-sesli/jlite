@@ -330,68 +330,6 @@ func (w *Writer) Token() (string, error) {
 	return WriterToken(w.db)
 }
 
-// TxHeldLocked reports whether a prepared distributed transaction holds the
-// writer's member. The caller holds the writer lock through Locked or Serving.
-func (w *Writer) TxHeldLocked() bool { return w.txHeld }
-
-// TxHeld reports whether a prepared distributed transaction holds the
-// writer's member.
-func (w *Writer) TxHeld() bool {
-	w.admitMu.Lock()
-	defer w.admitMu.Unlock()
-	return w.txHeld
-}
-
-// TxHeldMembers returns the writers, of main and of opened stores, whose
-// member a prepared transaction holds.
-func (w *Writer) TxHeldMembers() []*Writer {
-	var held []*Writer
-	for _, c := range append([]*Writer{w}, w.storeWriters()...) {
-		if c.TxHeld() {
-			held = append(held, c)
-		}
-	}
-	return held
-}
-
-// Member returns the writer of main, or of store st when st is set. A store
-// writer opens on first use, so the caller holds no writer lock.
-func (w *Writer) Member(st *jlite.StoreSpec) (*Writer, error) {
-	if st == nil {
-		return w, nil
-	}
-	return w.storeWriter(*st)
-}
-
-// SetTxHeldLocked records whether a prepared transaction holds the writer's
-// member. The caller holds the writer lock.
-func (w *Writer) SetTxHeldLocked(held bool) {
-	w.admitMu.Lock()
-	w.txHeld = held
-	w.admitMu.Unlock()
-}
-
-// SetTxHeld records under the lock whether a prepared transaction holds the
-// writer's member.
-func (w *Writer) SetTxHeld(held bool) {
-	w.mu.Lock()
-	w.SetTxHeldLocked(held)
-	w.mu.Unlock()
-}
-
-// HoldLocked records that a prepared transaction holds the writer's member
-// unless the writer drains or holds admitted writes, and reports whether it
-// did. The caller holds the writer lock.
-func (w *Writer) HoldLocked() bool {
-	w.admitMu.Lock()
-	defer w.admitMu.Unlock()
-	if w.draining || w.pendingCount != 0 {
-		return false
-	}
-	w.txHeld = true
-	return true
-}
-
 // fail records the failure that stops the writer, and the writers of the
 // members a spanning batch was changing, and returns it. The caller holds
 // their locks.

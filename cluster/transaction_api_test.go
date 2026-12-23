@@ -105,6 +105,9 @@ func TestTransactionAPI(t *testing.T) {
 		return jlite.TransactionRequest{ID: jlite.NewTransactionID(), Writes: []jlite.TransactionWrite{
 			{Namespace: "beta", Mutations: []jlite.Mutation{m}}, {Namespace: "alpha", Mutations: []jlite.Mutation{m}}}}
 	}
+	// A participant votes no while it still holds a completed transaction.
+	awaitFree(t, a, "alpha")
+	awaitFree(t, b, "beta")
 	insert := rows(jlite.Insert)
 	if result, err = a.Transact(ctx, insert); err != nil || result.Decision != txCommit {
 		t.Fatalf("row commit: %+v %v", result, err)
@@ -139,7 +142,6 @@ func TestTransactionAPI(t *testing.T) {
 	awaitComplete(t, a, lacking.ID)
 	_, err = b.ChangeSchema(ctx, "beta", withEmail)
 	testkit.Check(t, err)
-	// A participant votes no while it still holds a completed transaction.
 	awaitFree(t, a, "alpha")
 	awaitFree(t, b, "beta")
 	added := email()

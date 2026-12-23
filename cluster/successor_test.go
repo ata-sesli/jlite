@@ -137,21 +137,23 @@ func TestSuccessorRouting(t *testing.T) {
 // The successor resolves the prepared transactions it inherits. One on main
 // holds main until the transaction completes; one on a store holds only
 // that store. With both, two transactions transfer together and take
-// opposite decisions.
+// opposite decisions. With span, one transaction holds main and the store.
 func TestSuccessorPrepared(t *testing.T) {
-	for _, members := range []string{"main", "store", "both"} {
+	for _, members := range []string{"main", "store", "both", "span"} {
 		for _, choice := range []string{txCommit, txAbort} {
 			t.Run(members+"/"+choice, func(t *testing.T) { successorPrepared(t, members, choice) })
 		}
 	}
 }
 
-// handoff is a transaction alpha's owner hands to its successor. Object
-// names the object it stores in alpha's store, empty for main; betaObject
-// the one it stores in beta's store, empty for beta's main.
+// handoff is a transaction alpha's owner hands to its successor. main
+// reports whether it writes alpha's main, and object names the object it
+// stores in alpha's store, if any; betaObject the one it stores in beta's
+// store, empty for beta's main.
 type handoff struct {
 	d                  txRecord
 	choice, value      string
+	main               bool
 	object, betaObject string
 }
 
@@ -195,12 +197,17 @@ func successorPrepared(t *testing.T, members, choice string) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	var hs []*handoff
-	add := func(value, choice string, alphaStore, betaStore bool) {
-		h := &handoff{choice: choice, value: value}
+	add := func(value, choice string, alphaMain, alphaStore, betaStore bool) {
+		h := &handoff{choice: choice, value: value, main: alphaMain}
 		batch := txBatch(value)
 		if alphaStore {
-			batch["alpha"] = []jlite.Mutation{{}}
-			batch["alpha"][0], h.object = txObject(t, "alpha", value)
+			var object jlite.Mutation
+			object, h.object = txObject(t, "alpha", value)
+			main := batch["alpha"]
+			batch["alpha"] = []jlite.Mutation{object}
+			if alphaMain {
+				batch["alpha"] = append(batch["alpha"], main...)
+			}
 		}
 		if betaStore {
 			batch["beta"] = []jlite.Mutation{{}}
@@ -218,12 +225,14 @@ func successorPrepared(t *testing.T, members, choice string) {
 	}
 	switch members {
 	case "main":
-		add("handoff", choice, false, false)
+		add("handoff", choice, true, false, false)
 	case "store":
-		add("handoff", choice, true, false)
+		add("handoff", choice, false, true, false)
 	case "both":
-		add("handoff", choice, true, false)
-		add("second", other, false, true)
+		add("handoff", choice, false, true, false)
+		add("second", other, true, false, true)
+	case "span":
+		add("handoff", choice, true, true, false)
 	}
 	for {
 		if e := b.RetryOpen("alpha"); e != nil {
@@ -294,16 +303,36 @@ func successorPrepared(t *testing.T, members, choice string) {
 	alpha := func() {
 		t.Helper()
 		for _, h := range hs {
-			if h.object == "" {
+			if h.main {
 				txRead(t, &txSite{r: b}, "alpha", h.want())
-			} else if txObjectFound(t, b, "alpha", h.object) != (h.choice == txCommit) {
+			}
+			if h.object != "" && txObjectFound(t, b, "alpha", h.object) != (h.choice == txCommit) {
 				t.Fatalf("object after %s", h.choice)
 			}
 		}
 	}
 	alpha()
+	if members == "span" {
+		// Each carried transaction names its members, and no two share one.
+		carried, e := b.Placement(ctx, "alpha")
+		testkit.Check(t, e)
+		if len(carried.Prepared) != 1 || !slices.Equal(carried.Prepared[0].Members, []jlite.StoreSpec{{}, txStoreSpec}) || !validEpoch(carried, 0) {
+			t.Fatalf("carried transfer: %+v", carried)
+		}
+		ref := carried.Prepared[0]
+		second := ref
+		second.Key, second.Members = jlite.NewTransactionID(), []jlite.StoreSpec{txStoreSpec}
+		unnamed := ref
+		unnamed.Members = nil
+		for _, invalid := range [][]jlite.PreparedTransfer{{ref, second}, {unnamed}} {
+			carried.Prepared = invalid
+			if validEpoch(carried, 0) {
+				t.Fatalf("accepted transfers %+v", invalid)
+			}
+		}
+	}
 	// Only the held members refuse writes until completion.
-	mainHeld := slices.ContainsFunc(hs, func(h *handoff) bool { return h.object == "" })
+	mainHeld := slices.ContainsFunc(hs, func(h *handoff) bool { return h.main })
 	probes := []struct {
 		held bool
 		req  jlite.WriteRequest

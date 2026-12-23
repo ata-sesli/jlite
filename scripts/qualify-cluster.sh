@@ -16,11 +16,12 @@
 #   stall      a's disk writes are throttled until its commits hang while it
 #              stays on the broker; a standby takes over.
 #   transaction
-#              a is killed inside a transaction with project:beta, which c
-#              owns: after both could commit, with the transaction
-#              undecided, and as an undecided coordinator nobody replaces.
-#              Both namespaces take the same outcome and accept writes, and
-#              a rejoins although its copy held the transaction.
+#              a is killed inside a transaction that writes alpha's main and
+#              every store, and project:beta, which c owns: after both could
+#              commit, with the transaction undecided, and as an undecided
+#              coordinator nobody replaces. Both namespaces take the same
+#              outcome, in every member, and accept writes, and a rejoins
+#              although its copy held the transaction.
 #
 # Usage: sh scripts/qualify-cluster.sh [crash|partition|netem|stall|transaction ...]
 # Without arguments it runs all five. Needs jq, and the binaries from
@@ -150,25 +151,30 @@ rejoin() {
   eventually "a applies the successor's history" applied a "$2"
 }
 
+# span_mutations prints mutations that put key $1 in main and in every store
+# of alpha.
+span_mutations() {
+  value=$(printf %s "$1" | base64 -w0)
+  object=$(printf %s "$1" | sha256sum | cut -d' ' -f1)
+  printf '{"operation":"put","key":"%s","value":"%s"},
+    {"operation":"object_put","key":"%s","value":"%s"},
+    {"operation":"vector_put","collection":"docs","key":"%s","vector":[1,2]},
+    {"operation":"graph_node_put","graph":"links","key":"%s","kind":"doc"}' \
+    "$1" "$value" "$object" "$value" "$1" "$1"
+}
+
 # span writes key $2 on node $1 to main and to every store of alpha, in one
 # request.
 span() {
-  value=$(printf %s "$2" | base64 -w0)
-  object=$(printf %s "$2" | sha256sum | cut -d' ' -f1)
-  printf '{"request_id":"%s","namespace":"project:alpha","mutations":[
-    {"operation":"put","key":"%s","value":"%s"},
-    {"operation":"object_put","key":"%s","value":"%s"},
-    {"operation":"vector_put","collection":"docs","key":"%s","vector":[1,2]},
-    {"operation":"graph_node_put","graph":"links","key":"%s","kind":"doc"}]}' \
-    "$2" "$2" "$value" "$object" "$value" "$2" "$2" |
-    podman exec -i "jlite-$1" /cluster/bin/jlite ctl write -
+  printf '{"request_id":"%s","namespace":"project:alpha","mutations":[%s]}' "$2" "$(span_mutations "$2")" |
+    podman exec -i "jlite-$1" /cluster/bin/jlite ctl --namespace "$ns" write -
 }
 
 span_setup() {
   printf '{"request_id":"setup","namespace":"project:alpha","mutations":[
     {"operation":"vector_collection_create","collection":"docs","dimensions":2,"metric":"l2"},
     {"operation":"graph_create","graph":"links"}]}' |
-    podman exec -i "jlite-$1" /cluster/bin/jlite ctl write -
+    podman exec -i "jlite-$1" /cluster/bin/jlite ctl --namespace "$ns" write -
 }
 
 # spans sends spanning writes s1, s2, ... on node $1 until one fails, and
@@ -187,7 +193,7 @@ holders() {
   count=0
   for q in "\"Key\":\"$2\"" "\"Object\":\"$object\"" "\"Collection\":\"docs\",\"Key\":\"$2\"" "\"Graph\":\"links\",\"Key\":\"$2\""; do
     out=$(printf '{"Namespace":"project:alpha",%s}' "$q" |
-      podman exec -i "jlite-$1" /cluster/bin/jlite ctl read -) || fail "$1 cannot read $q: $out"
+      podman exec -i "jlite-$1" /cluster/bin/jlite ctl --namespace "$ns" read -) || fail "$1 cannot read $q: $out"
     if [ "$(echo "$out" | jq -r .read.Found)" = true ]; then
       count=$((count + 1))
     fi
@@ -316,9 +322,10 @@ withdraw() {
   ctl a withdraw-standby "$1" "$(revision a)"
 }
 
-# held succeeds once a transaction holds alpha on a.
+# held succeeds once a transaction holds alpha on a. It reads a metric: a
+# write in progress would make alpha vote no.
 held() {
-  ctl a put "probe-$(date +%s%N)" probe p 2>&1 | grep -q "outstanding distributed transaction"
+  ctl a metrics | jq -e '.metrics.Transactions.Unresolved > 0' >/dev/null
 }
 
 # decided succeeds once node $1 reads the decision $2 for transaction $tx,
@@ -332,15 +339,16 @@ completed() {
 }
 
 # interrupt starts a transaction on node $1 that writes key tx in both
-# namespaces, and kills a after it voted and before the decision: c is
-# paused, so beta's vote is missing until a is dead.
+# namespaces and its own ID as a key in every member of alpha, and kills a
+# after it voted and before the decision: c is paused, so beta's vote is
+# missing until a is dead.
 interrupt() {
   podman pause jlite-c >/dev/null
   tx=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
   value=$(printf %s "$tx" | base64 -w0)
   printf '{"id":"%s","writes":[
-    {"namespace":"project:alpha","mutations":[{"operation":"put","key":"tx","value":"%s"}]},
-    {"namespace":"project:beta","mutations":[{"operation":"put","key":"tx","value":"%s"}]}]}' "$tx" "$value" "$value" |
+    {"namespace":"project:alpha","mutations":[{"operation":"put","key":"tx","value":"%s"},%s]},
+    {"namespace":"project:beta","mutations":[{"operation":"put","key":"tx","value":"%s"}]}]}' "$tx" "$value" "$(span_mutations "$tx")" "$value" |
     podman exec -i "jlite-$1" /cluster/bin/jlite ctl transact - >/dev/null 2>&1 &
   eventually "a holds the transaction" held
   # Nothing reports a vote; it follows the hold within milliseconds.
@@ -350,13 +358,17 @@ interrupt() {
 }
 
 # settled checks that the transaction ended with $2 on alpha's owner $1 and
-# beta's owner c, leaving the value $3, and that both accept writes.
+# beta's owner c, leaving the value $3 and $4 members of alpha with its key,
+# and that every member accepts writes.
 settled() {
   decided c "$2" || fail "transaction $tx is not decided as $2"
   eventually "first alpha write after the transaction" put "$1" k3 v3
+  eventually "first spanning write after the transaction" span "$1" after
   eventually "first beta write after the transaction" beta put c k3 v3
   expect "$1" tx "$3"
   beta expect c tx "$3"
+  count=$(holders "$1" "$tx")
+  [ "$count" = "$4" ] || fail "$count members of alpha on $1 hold the transaction's key, want $4"
 }
 
 transaction() {
@@ -365,6 +377,7 @@ transaction() {
     fresh
     eventually "provision transactions" ctl a provision-transactions
     eventually "first beta write" beta put c k0 v0
+    eventually "create the collection and the graph" span_setup a
     # A vote waits for every nominated standby, and c is about to pause.
     eventually "withdraw c" withdraw c
     case "$stage" in
@@ -374,7 +387,7 @@ transaction() {
         eventually "commit" decided b commit
         next=$(successor a)
         step "$next took over with the prepared transaction"
-        settled "$next" commit "$tx"
+        settled "$next" commit "$tx" 4
         ;;
       undecided)
         step "kill a after its vote, as the coordinator"
@@ -382,7 +395,7 @@ transaction() {
         next=$(successor a)
         eventually "abort" decided b abort
         step "$next took over and the transaction aborted"
-        settled "$next" abort ""
+        settled "$next" abort "" 0
         ;;
       unreplaced)
         eventually "withdraw b" withdraw b
@@ -392,7 +405,7 @@ transaction() {
         eventually "beta write without a" beta put c k2 v2
         step "c aborted the transaction and beta accepts writes; restart a"
         $cluster start a >/dev/null
-        settled a abort ""
+        settled a abort "" 0
         eventually "completion" completed a
         continue
         ;;

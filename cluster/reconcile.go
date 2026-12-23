@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	zova "github.com/ata-sesli/zova/bindings/go/v2"
@@ -254,7 +255,7 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 			}
 			for _, h := range hs {
 				ref := transferOf(p, h.Key)
-				if ref == nil || ref.Revision != h.Revision || h.Revision != rev || !sameMember(ref.Store, h.Store) {
+				if ref == nil || ref.Revision != h.Revision || h.Revision != rev || !slices.Equal(ref.Members, h.Members) {
 					return engine.ErrTxHeld
 				}
 				if cut.HistoryID != h.History {

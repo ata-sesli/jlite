@@ -268,7 +268,7 @@ namespace):
 ## Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
 Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. The writes across members are
-approved and implemented, except in transactions. The rest is not started.
+approved and implemented, also in transactions. The rest is not started.
 
 - [x] Writes across members in the engine: one request changes main and stores
   atomically. `writer_span_test.go`.
@@ -280,7 +280,9 @@ approved and implemented, except in transactions. The rest is not started.
   set. `TestFailureSpanningCommitKill` with `JLITE_CRASH_KILLS=500`.
 - [x] Fail over an owner whose set Zova refuses to open.
   `TestFailoverRefusedOwner`, `TestRefusedSetReportedAsStalled`.
-- [ ] Transactions whose writes span members of a namespace.
+- [x] Transactions whose writes span members of a namespace: restart
+  (`TestSpanningTransaction`), switchover (`TestSuccessorPrepared/span`),
+  failover (`TestFailoverPreparedSpan`) and the `transaction` drill.
 - [ ] Change a namespace's policy at runtime.
 - [ ] Create a namespace at runtime.
 - [ ] Delete a namespace at runtime.

@@ -184,13 +184,13 @@ func (r *Runtime) open(p jlite.Placement) error {
 			return errors.Join(e, n.Close())
 		}
 		if p.Grant != nil {
-			// Each inherited transaction holds its member until it completes.
+			// Each inherited transaction holds its members until it completes.
 			for _, ref := range p.Prepared {
-				m, e := n.writer.Member(ref.Store)
+				w, e := n.writer.TxWriter(ref.Members)
 				if e != nil {
 					return errors.Join(e, n.Close())
 				}
-				m.SetTxHeld(true)
+				w.SetHeld(true)
 			}
 		}
 	}

@@ -17,11 +17,11 @@ import (
 )
 
 // Only a durable local interlock. A row never authorizes commit or abort.
-// Store names the store the transaction holds; nil means main.
+// Members names the members the transaction holds; the zero StoreSpec is main.
 type txHold struct {
 	Key, Database, History string
 	Revision               uint64
-	Store                  *jlite.StoreSpec `json:",omitempty"`
+	Members                []jlite.StoreSpec
 }
 
 func (c *controller) txValue(key string) (value string, err error) {
@@ -44,7 +44,7 @@ func (c *controller) txValue(key string) (value string, err error) {
 // Zova holds at most eight prepared transactions per set.
 const maxHolds = 8
 
-// txHolds returns the namespace's holds, at most one per member. One row
+// txHolds returns the namespace's holds, which share no member. One row
 // lists them; the reconcile lock serializes every change.
 func (c *controller) txHolds(name string) (hs []txHold, err error) {
 	data, err := c.txValue("hold." + name)
@@ -55,8 +55,8 @@ func (c *controller) txHolds(name string) (hs []txHold, err error) {
 		return nil, engine.ErrTxInvariant
 	}
 	for i, h := range hs {
-		if len(h.Key) != 32 || strings.Trim(h.Key, "0123456789abcdef") != "" || h.Database == "" || h.History == "" || h.Revision == 0 ||
-			slices.ContainsFunc(hs[:i], func(o txHold) bool { return o.Key == h.Key || sameMember(o.Store, h.Store) }) {
+		if len(h.Key) != 32 || strings.Trim(h.Key, "0123456789abcdef") != "" || h.Database == "" || h.History == "" || h.Revision == 0 || len(h.Members) == 0 ||
+			slices.ContainsFunc(hs[:i], func(o txHold) bool { return o.Key == h.Key || shareMember(o.Members, h.Members) }) {
 			return nil, engine.ErrTxInvariant
 		}
 	}
@@ -81,14 +81,14 @@ func (c *controller) holding(name, key string) (bool, error) {
 	return slices.ContainsFunc(hs, func(h txHold) bool { return h.Key == key }), err
 }
 
-func sameMember(a, b *jlite.StoreSpec) bool {
-	return a == nil && b == nil || a != nil && b != nil && *a == *b
+func shareMember(a, b []jlite.StoreSpec) bool {
+	return slices.ContainsFunc(a, func(st jlite.StoreSpec) bool { return slices.Contains(b, st) })
 }
 
-// mayHold reports whether a new transaction may hold member store beside
-// the namespace's holds: one per member, within Zova's slots.
-func mayHold(hs []txHold, store *jlite.StoreSpec) bool {
-	return len(hs) < maxHolds && !slices.ContainsFunc(hs, func(h txHold) bool { return sameMember(h.Store, store) })
+// mayHold reports whether a new transaction may hold members beside the
+// namespace's holds: it shares none with them, and Zova has a free slot.
+func mayHold(hs []txHold, members []jlite.StoreSpec) bool {
+	return len(hs) < maxHolds && !slices.ContainsFunc(hs, func(h txHold) bool { return shareMember(h.Members, members) })
 }
 
 // A controller hold can precede prepare or outlive resolution. The reverse
@@ -100,19 +100,19 @@ func (n *Node) checkPrepared(hs []txHold) error {
 	if err != nil {
 		return err
 	}
-	held := map[*engine.Writer]bool{}
+	var held []*engine.TxWriter
 	for _, h := range hs {
 		if h.Database != status.DatabaseID || h.History != status.HistoryID || h.Revision != status.AssignmentRevision {
 			return engine.ErrTxInvariant
 		}
-		w, err := n.writer.Member(h.Store)
+		w, err := n.writer.TxWriter(h.Members)
 		if err != nil {
 			return err
 		}
-		held[w] = true
+		held = append(held, w)
 	}
-	for _, w := range n.writer.TxHeldMembers() {
-		if !held[w] {
+	for _, st := range n.writer.TxHeldMembers() {
+		if !slices.ContainsFunc(hs, func(h txHold) bool { return slices.Contains(h.Members, st) }) {
 			return engine.ErrTxInvariant
 		}
 	}
@@ -132,8 +132,8 @@ func (n *Node) checkPrepared(hs []txHold) error {
 	if err != nil {
 		return err
 	}
-	for w := range held {
-		w.SetTxHeld(true)
+	for _, w := range held {
+		w.SetHeld(true)
 	}
 	return nil
 }

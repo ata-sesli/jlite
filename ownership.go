@@ -38,11 +38,12 @@ type SuccessorGrant struct {
 }
 
 // PreparedTransfer hands a prepared transaction across an ownership
-// transfer, one per held member. It carries a lookup key and the exact
-// pre-fence assignment revision, and deliberately no commit/abort
-// instruction. Store names the store the transaction holds; nil means main.
+// transfer. It carries a lookup key and the exact pre-fence assignment
+// revision, and deliberately no commit/abort instruction. Members names the
+// members the transaction holds; the zero StoreSpec is main. No two
+// transfers of a namespace share one.
 type PreparedTransfer struct {
 	Key, Stream string
 	Revision    uint64
-	Store       *StoreSpec `json:"store,omitempty"`
+	Members     []StoreSpec `json:"members"`
 }

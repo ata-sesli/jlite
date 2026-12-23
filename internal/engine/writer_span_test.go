@@ -221,7 +221,7 @@ func admitSpan(t *testing.T, w *Writer, id string, ms ...jlite.Mutation) *Queued
 func member(t *testing.T, w *Writer, role, name string) *Writer {
 	t.Helper()
 	st := jlite.StoreOf(role, name)
-	c, err := w.Member(&st)
+	c, err := w.storeWriter(st)
 	testkit.Check(t, err)
 	return c
 }
@@ -259,7 +259,6 @@ func TestSpanningWriteAdmission(t *testing.T) {
 	opts.MaxPendingOperations = 2
 	path, w := spanQueue(t, 100, opts)
 	members := []*Writer{w, member(t, w, "graph", ""), member(t, w, "object", "media"), member(t, w, "vector", "")}
-	graph := members[1]
 	pending := func(want ...int) {
 		t.Helper()
 		for i, m := range members {
@@ -276,10 +275,11 @@ func TestSpanningWriteAdmission(t *testing.T) {
 	}
 
 	// A held member refuses the write for all of them.
-	graph.SetTxHeld(true)
+	tx := txWriter(t, w, txGraph)
+	tx.SetHeld(true)
 	refused("held", ErrTxHeld)
 	pending(0, 0, 0, 0)
-	graph.SetTxHeld(false)
+	tx.SetHeld(false)
 
 	a := admitSpan(t, w, "a", spanPut("a")...)
 	pending(1, 1, 1, 1)
@@ -289,12 +289,9 @@ func TestSpanningWriteAdmission(t *testing.T) {
 		t.Fatalf("one write counted as %d writes of %d bytes", s.PendingOperations, s.PendingBytes)
 	}
 	// No transaction takes a member the queued write needs.
-	testkit.Check(t, graph.Locked(func(*zova.DB) error {
-		if graph.HoldLocked() {
-			t.Error("a member with a queued spanning write was held")
-		}
-		return nil
-	}))
+	if hold(t, tx) {
+		t.Fatal("a member with a queued spanning write was held")
+	}
 	short, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	if err := w.WaitIdle(short); !errors.Is(err, context.DeadlineExceeded) {

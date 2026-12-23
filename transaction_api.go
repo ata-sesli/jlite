@@ -28,8 +28,8 @@ type TransactionRequest struct {
 	Writes []TransactionWrite `json:"writes"`
 }
 
-// TransactionWrite is one participant's ordered mutations of one member:
-// main or one store.
+// TransactionWrite is one participant's ordered mutations, of main, of its
+// stores or of both. The transaction holds each member they change.
 type TransactionWrite struct {
 	Namespace string     `json:"namespace"`
 	Mutations []Mutation `json:"mutations"`
@@ -94,9 +94,6 @@ func (r TransactionRequest) Validate(l Limits) error {
 		write := WriteRequest{Namespace: w.Namespace, RequestID: r.ID, Mutations: w.Mutations}
 		if err := write.Validate(l); err != nil {
 			return err
-		}
-		if len(write.Members()) != 1 {
-			return fmt.Errorf("%w: a transaction changes one member of a namespace", ErrInvalidRequest)
 		}
 	}
 	return nil

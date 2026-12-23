@@ -25,21 +25,23 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 	if i >= 0 {
 		h = hs[i]
 	}
-	// The participant acts on the member the transaction writes: the one its
-	// hold records, or for a new prepare the one its mutations name.
-	store, unknown := h.Store, false
+	// The participant acts on the members the transaction writes: those its
+	// hold records, or for a new prepare those its mutations name.
+	members, unknown := h.Members, false
 	if i < 0 {
-		if st, ok := (jlite.WriteRequest{Mutations: p.Mutations}).Store(); ok {
-			store, unknown = &st, !slices.Contains(n.writer.LiveSchema().Stores, st)
-		}
+		members = jlite.WriteRequest{Mutations: p.Mutations}.Members()
+		stores := n.writer.LiveSchema().Stores
+		unknown = slices.ContainsFunc(members, func(st jlite.StoreSpec) bool { return st.Role != "" && !slices.Contains(stores, st) })
 	}
-	w := n.writer
-	if !unknown {
-		if w, err = n.writer.Member(store); err != nil {
-			return err
-		}
+	known := members
+	if unknown {
+		known = nil
 	}
-	return w.Serving(func(db *zova.DB, _ engine.NamespaceSchema) error {
+	w, err := n.writer.TxWriter(known)
+	if err != nil {
+		return err
+	}
+	return w.Serving(func(db *zova.DB) error {
 		var err error
 		// Reclaim as soon as this participant's resolution is recorded.
 		done := d.Complete || p.Resolved
@@ -55,17 +57,17 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 				return engine.ErrTxInvariant
 			}
 			// A store the namespace lacks, a held member and full hold
-			// slots are deterministic noes. The hold closes the member's
+			// slots are deterministic noes. The hold closes the members'
 			// admission at once: no write may queue between this check
 			// and the prepare.
-			if unknown || !mayHold(hs, store) || !w.HoldLocked() {
+			if unknown || !mayHold(hs, members) || !w.HoldLocked() {
 				p.Rejected = true
 				return nil
 			}
-			h = txHold{Key: d.key(), Database: status.DatabaseID, History: status.HistoryID, Revision: n.link.revision, Store: store}
+			h = txHold{Key: d.key(), Database: status.DatabaseID, History: status.HistoryID, Revision: n.link.revision, Members: members}
 			hs, i = append(hs, h), len(hs)
 			if err = c.setHolds(name, hs); err != nil {
-				w.SetTxHeldLocked(false)
+				w.SetHeldLocked(false)
 				return err
 			}
 		}
@@ -81,13 +83,13 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 			if err = c.setHolds(name, slices.Delete(hs, i, i+1)); err != nil {
 				return err
 			}
-			w.SetTxHeldLocked(false)
+			w.SetHeldLocked(false)
 			// Wake a schema change or index build waiting for the hold.
-			w.Signal()
+			n.writer.Signal()
 			return nil
 		}
 		if d.Decision == "" {
-			token, rejected, err := w.PrepareTx(d.ID, p.Mutations, p.History)
+			token, rejected, err := w.PrepareLocked(d.ID, p.Mutations, p.History)
 			switch {
 			case err != nil:
 			case rejected:
@@ -105,7 +107,7 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 		default:
 			return engine.ErrTxInvariant
 		}
-		token, err := w.ResolveTx(d.ID, decision, p.PrepareToken != "", p.History)
+		token, err := w.ResolveLocked(d.ID, decision, p.PrepareToken != "", p.History)
 		if err == nil {
 			p.ResolutionToken, p.Resolved = token, true
 		}

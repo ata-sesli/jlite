@@ -29,16 +29,6 @@ func StoreOf(role, name string) StoreSpec {
 	return StoreSpec{Role: role, Name: name}
 }
 
-// Store returns the store a write to one member changes, unless it changes
-// main.
-func (r WriteRequest) Store() (StoreSpec, bool) {
-	if len(r.Mutations) == 0 {
-		return StoreSpec{}, false
-	}
-	s := r.Mutations[0].Member()
-	return s, s.Role != ""
-}
-
 // Members names the members a write changes, once each: main, the zero
 // StoreSpec, then stores by role and name. The first is the write's home
 // member: its ledger records the request, so RequestEpoch and the result's

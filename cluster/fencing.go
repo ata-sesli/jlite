@@ -35,8 +35,8 @@ func validEpoch(p jlite.Placement, registration uint64) bool {
 		return false
 	}
 	for i, ref := range p.Prepared {
-		if ref.Revision == 0 || ref.Stream == "" || len(ref.Key) != 32 ||
-			slices.ContainsFunc(p.Prepared[:i], func(o jlite.PreparedTransfer) bool { return o.Key == ref.Key || sameMember(o.Store, ref.Store) }) {
+		if ref.Revision == 0 || ref.Stream == "" || len(ref.Key) != 32 || len(ref.Members) == 0 ||
+			slices.ContainsFunc(p.Prepared[:i], func(o jlite.PreparedTransfer) bool { return o.Key == ref.Key || shareMember(o.Members, ref.Members) }) {
 			return false
 		}
 	}

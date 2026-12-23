@@ -3,6 +3,7 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"jlite"
@@ -57,7 +58,7 @@ func TestStoreTransaction(t *testing.T) {
 	held := func() {
 		t.Helper()
 		h := onlyHold(t, x.a, "alpha")
-		if h.Key != d.key() || h.Store == nil || *h.Store != txStoreSpec {
+		if h.Key != d.key() || !slices.Equal(h.Members, []jlite.StoreSpec{txStoreSpec}) {
 			t.Fatalf("alpha hold %+v", h)
 		}
 		_, err = x.a.Write(ctx, jlite.WriteRequest{Namespace: "alpha", RequestID: "beside", Mutations: txBatch("main")["alpha"]})
@@ -207,19 +208,147 @@ func TestConcurrentMemberTransactions(t *testing.T) {
 	}
 }
 
-// A new hold needs a free member and a free Zova hold slot.
+// txSpan returns txBatch(value) with alpha's batch first storing value in its
+// object store, and the object's ID.
+func txSpan(t *testing.T, value string) (map[string][]jlite.Mutation, string) {
+	t.Helper()
+	batch := txBatch(value)
+	object, id := txObject(t, "alpha", value)
+	batch["alpha"] = append([]jlite.Mutation{object}, batch["alpha"]...)
+	return batch, id
+}
+
+// A transaction that writes main and a store holds both until it completes,
+// also across an owner restart, and changes both or neither. One that shares
+// a member with it votes no and holds nothing.
+func TestSpanningTransaction(t *testing.T) {
+	x := openFixedWith(t, txStoreConfig)
+	ctx := t.Context()
+	write := func(id string, m ...jlite.Mutation) error {
+		_, err := x.a.Write(ctx, jlite.WriteRequest{Namespace: "alpha", RequestID: id, Mutations: m})
+		return err
+	}
+	want := ""
+	for _, decision := range []string{txCommit, txAbort} {
+		batch, id := txSpan(t, decision)
+		d, err := x.left.begin(ctx, newXID(), batch)
+		testkit.Check(t, err)
+		prepared := x.prepare(t, d.key())
+		held := func() {
+			t.Helper()
+			h := onlyHold(t, x.a, "alpha")
+			if h.Key != d.key() || !slices.Equal(h.Members, []jlite.StoreSpec{{}, txStoreSpec}) {
+				t.Fatalf("alpha hold %+v", h)
+			}
+			other, _ := txObject(t, "alpha", "blocked")
+			main := txBatch("blocked")["alpha"][0]
+			for _, m := range [][]jlite.Mutation{{main}, {other}, {main, other}} {
+				if err := write("blocked", m...); !errors.Is(err, engine.ErrTxHeld) {
+					t.Fatalf("write of %d mutations while held: %v", len(m), err)
+				}
+			}
+			txRead(t, x.left, "alpha", want)
+			if txObjectFound(t, x.a, "alpha", id) {
+				t.Fatal("prepared object visible")
+			}
+		}
+		held()
+		_, err = x.left.decide(ctx, prepared, decision)
+		testkit.Check(t, err)
+		testkit.Check(t, x.a.Close())
+		x.a = managedOpen(t, x.ad, x.config("owner"), x.o)
+		x.left = txOpen(t, x.a)
+		held()
+		decided, err := x.left.read(ctx, d.key())
+		testkit.Check(t, err)
+		_, err = x.left.takeover(ctx, d.key(), decided.revision)
+		testkit.Check(t, err)
+		done := txProgress(t, d.key(), x.left, x.right)
+		if done.Decision != decision {
+			t.Fatalf("decision: %+v", done)
+		}
+		if decision == txCommit {
+			want = decision
+			token := txResult(done).Tokens["alpha"]
+			for _, r := range []jlite.ReadRequest{{Key: "key"}, {Store: txStoreName, Object: id}} {
+				r.Namespace, r.CommitToken = "alpha", token
+				if v, err := x.a.Get(r); err != nil || !v.Found {
+					t.Fatalf("read at the commit token: %+v %v", v, err)
+				}
+			}
+		}
+		txRead(t, x.left, "alpha", want)
+		txRead(t, x.right, "beta", want)
+		if txObjectFound(t, x.a, "alpha", id) != (decision == txCommit) {
+			t.Fatalf("object after %s", decision)
+		}
+		awaitFree(t, x.a, "alpha")
+		awaitFree(t, x.b, "beta")
+		other, _ := txObject(t, "alpha", "after-"+decision)
+		testkit.Check(t, write("after-"+decision, jlite.Mutation{Operation: jlite.Put, Key: "after"}, other))
+	}
+
+	// The first holds alpha's store. The second needs main as well as that
+	// store: it aborts, and main stays writable.
+	object, _ := txObject(t, "alpha", "first")
+	d1, err := x.left.begin(ctx, newXID(), map[string][]jlite.Mutation{"alpha": {object}, "beta": txBatch("first")["beta"]})
+	testkit.Check(t, err)
+	x.prepare(t, d1.key())
+	batch, id := txSpan(t, "second")
+	batch["beta"] = []jlite.Mutation{{}}
+	batch["beta"][0], _ = txObject(t, "beta", "second")
+	d2, err := x.left.begin(ctx, newXID(), batch)
+	testkit.Check(t, err)
+	done := txProgress(t, d2.key(), x.left, x.right)
+	if done.Decision != txAbort || !done.Parts[0].Rejected || done.Parts[1].Rejected {
+		t.Fatalf("transaction sharing a held member: %+v", done)
+	}
+	if h := onlyHold(t, x.a, "alpha"); h.Key != d1.key() {
+		t.Fatalf("alpha hold %+v", h)
+	}
+	testkit.Check(t, write("beside", jlite.Mutation{Operation: jlite.Put, Key: "beside"}))
+	if done = txProgress(t, d1.key(), x.left, x.right); done.Decision != txCommit {
+		t.Fatalf("first: %+v", done)
+	}
+	if txObjectFound(t, x.a, "alpha", id) {
+		t.Fatal("aborted object visible")
+	}
+	txRead(t, x.left, "alpha", want)
+
+	// A store the participant lacks refuses the whole batch.
+	batch, _ = txSpan(t, "missing")
+	batch["alpha"][0].Store = "missing"
+	d3, err := x.left.begin(ctx, newXID(), batch)
+	testkit.Check(t, err)
+	if done = txProgress(t, d3.key(), x.left, x.right); done.Decision != txAbort || !done.Parts[0].Rejected {
+		t.Fatalf("unknown store: %+v", done)
+	}
+	txRead(t, x.left, "alpha", want)
+}
+
+// A new hold needs free members and a free Zova hold slot.
 func TestMayHold(t *testing.T) {
-	media := txStoreSpec
-	hs := []txHold{{Key: "main"}}
-	if mayHold(hs, nil) || !mayHold(hs, &media) {
-		t.Fatal("one hold per member")
+	main, media, docs := jlite.StoreSpec{}, txStoreSpec, jlite.StoreSpec{Role: "vector", Name: "default"}
+	for _, tc := range []struct {
+		held, want []jlite.StoreSpec
+		may        bool
+	}{
+		{[]jlite.StoreSpec{main}, []jlite.StoreSpec{main}, false},
+		{[]jlite.StoreSpec{main}, []jlite.StoreSpec{media}, true},
+		{[]jlite.StoreSpec{main}, []jlite.StoreSpec{media, docs}, true},
+		{[]jlite.StoreSpec{main, media}, []jlite.StoreSpec{media, docs}, false},
+		{[]jlite.StoreSpec{main, media}, []jlite.StoreSpec{docs}, true},
+		{[]jlite.StoreSpec{media}, []jlite.StoreSpec{main, media}, false},
+	} {
+		if mayHold([]txHold{{Members: tc.held}}, tc.want) != tc.may {
+			t.Fatalf("%+v beside a hold of %+v: want %v", tc.want, tc.held, tc.may)
+		}
 	}
-	hs = nil
+	var hs []txHold
 	for i := range maxHolds {
-		st := jlite.StoreSpec{Role: "object", Name: fmt.Sprint("s", i)}
-		hs = append(hs, txHold{Store: &st})
+		hs = append(hs, txHold{Members: []jlite.StoreSpec{{Role: "object", Name: fmt.Sprint("s", i)}}})
 	}
-	if mayHold(hs, nil) {
+	if mayHold(hs, []jlite.StoreSpec{main}) {
 		t.Fatal("hold beyond Zova's slots")
 	}
 }

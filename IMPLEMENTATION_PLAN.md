@@ -1129,10 +1129,10 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: tasks 1 and 2 are implemented; nothing else here is.** The user chose these
-four items and their order on 2026-12-22, and approved the design of writes
-across members with its two decisions. Tasks 6 to 8 wait for the decisions
-listed after them.
+**Status: tasks 1 to 3 are implemented; nothing else here is.** The user chose
+these four items and their order on 2026-12-22, and approved the design of
+writes across members with its two decisions. Tasks 6 to 8 wait for the
+decisions listed after them.
 
 A *member* is main (keyed records and tables) or one bound store (object,
 vector or graph). A *spanning write* changes several members of one namespace.
@@ -1317,8 +1317,7 @@ them.
 - `TestVectorStore` expects the mixed-member refusal today and changes.
 
 *Done.* `writer_span.go` holds the spanning writer and `writer_span_test.go` its
-tests. Zova undoes a savepoint in every member (`TestSavepointSpansMembers`). A
-transaction still refuses a write to several members until task 3.
+tests. Zova undoes a savepoint in every member (`TestSavepointSpansMembers`).
 
 **Task 2. Spanning writes in a cluster.** Outcome: they replicate, survive
 failover, and their cost and crash behaviour are known.
@@ -1364,6 +1363,15 @@ header, because no kill produced one. Benchmark row 16 is in
   main plus a store, for commit and abort; two transactions that share one of
   several members, where the second aborts.
 - Also run the `transaction` drill.
+
+*Done.* `engine.TxWriter` locks, holds, prepares and resolves the members of one
+transaction, on the spanning writer when there are several. `txHold` and
+`PreparedTransfer` list `Members`, where the zero `StoreSpec` is main.
+`rejoin.go`, `switchover.go` and `placement.go` needed no change: they act on
+transactions, not on members. The new cluster tests are
+`TestSpanningTransaction`, `TestSuccessorPrepared/span` and
+`TestFailoverPreparedSpan`, and the drill's transaction writes main and every
+store.
 
 **Task 4. Change a policy at runtime.** Outcome: `Runtime.ChangePolicy(ctx, name,
 policy, expected)` and `ctl change-policy FILE REV` on the owner of a managed

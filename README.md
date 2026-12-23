@@ -402,7 +402,7 @@ and checks what clients and the successor see. It needs `jq`.
 | `partition` | Cut `a`'s broker off the other two | `a` acknowledges nothing; a standby takes over; `a`'s unconfirmed write appears nowhere after healing |
 | `netem` | Delay, jitter and loss on every broker link (`NETEM`) | Writes succeed and the owner stays |
 | `stall` | Throttle `a`'s disk writes until its commits hang | A standby takes over while `a` stays on the broker |
-| `transaction` | Kill `a` with a transaction prepared: after a recorded commit, before a decision, and as a coordinator nobody replaces | The commit is applied by the successor; undecided transactions abort; `a` rejoins |
+| `transaction` | Kill `a` with a transaction on main and every store prepared: after a recorded commit, before a decision, and as a coordinator nobody replaces | The commit is applied by the successor; undecided transactions abort; `a` rejoins |
 
 ```sh
 sh scripts/qualify-cluster.sh               # all five; or name some: crash stall
@@ -525,13 +525,16 @@ until the namespace includes the transaction, on the owner or a standby, as
 after an ordinary write. Each namespace is read on its own; reads of several
 namespaces don't form one snapshot.
 
-Each namespace's batch changes one member: the keyed records and table rows
-of the main database, or one bound store. A namespace holds one outstanding
-transaction per member, up to eight at once; a transaction whose member is
-already held votes no, and the transaction aborts. Until a transaction
-completes, its member refuses ordinary writes (`ErrTxHeld`), and adding and
-removing stores is refused while any member is held. The namespace's other
-members keep accepting writes. To keep a namespace writable during
+Each namespace's batch may change the main database, bound stores, or both. The
+transaction holds every member it changes until it completes: those members
+refuse ordinary writes (`ErrTxHeld`), while the namespace's other members keep
+accepting them. Adding and removing stores is refused while any member is held.
+
+A namespace can hold up to eight transactions at once, as long as no two change
+the same member. If one of a transaction's members is already held or has an
+ordinary write in progress, the namespace votes no and the transaction aborts;
+retry it with a new ID. A member can stay held for a moment after its
+transaction is reported complete. To keep a namespace writable during
 transactions, put the transactional data in its own store.
 
 If an owner is revoked before the decision, the transaction aborts. A recorded
@@ -764,11 +767,12 @@ restored.
   control stream orders records but doesn't authenticate their contents.
 - **One writer per namespace.** No multi-owner writes, and no cross-namespace
   reads at one snapshot.
-- **Transactions** change one member (main or one store) per namespace, and
-  admit one outstanding transaction per member, up to eight per namespace. An
-  undecided transaction waits while its coordinator hangs with its broker
-  connection open. A planned switchover that carries a prepared transaction can't
-  be followed by a failover until that transaction completes.
+- **Transactions** admit one outstanding transaction per member (main or a
+  store), and up to eight per namespace. One that changes several members closes
+  all of them to ordinary writes until it completes. An undecided transaction
+  waits while its coordinator hangs with its broker connection open. A planned
+  switchover that carries a prepared transaction can't be followed by a failover
+  until that transaction completes.
 - **Writes across main and stores** carry a crash risk that other writes don't.
   If the process dies inside such a commit, Zova can in rare cases be unable to
   prove that undoing it is safe, and then refuses to open the namespace for
@@ -776,7 +780,8 @@ restored.
   owner and promote a standby, or restore a backup. `TestFailureSpanningCommitKill`
   killed an owner 1,000 times while it committed such writes: no acknowledged
   write was lost, none was torn, and Zova refused no namespace. The risk is
-  therefore small but not zero, and power loss is not tested.
+  therefore small but not zero. That test didn't cover power loss, or
+  transactions that change several members of a namespace.
 - **Queries** filter, bound and order one table, not SQL.
 - **No migration.** Older protocol versions and incompatible schemas are
   rejected. Start from fresh directories.

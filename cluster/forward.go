@@ -24,8 +24,8 @@ func rpcSubject(node string) string {
 	return fmt.Sprintf("jlite.v%d.rpc.%s", jlite.ProtocolVersion, node)
 }
 
-// rpcCall carries exactly one client request to the namespace owner. The
-// owner executes it locally and never forwards it again.
+// rpcCall carries exactly one client request to the namespace owner, or a
+// read to a standby. That node executes it locally and never forwards it again.
 type rpcCall struct {
 	Version   int                 `json:"version"`
 	TimeoutMS int64               `json:"timeout_ms"`
@@ -45,6 +45,10 @@ type rpcReply struct {
 	Error string            `json:"error,omitempty"`
 	// StalledMS answers a ping that names a namespace.
 	StalledMS int64 `json:"stalled_ms,omitempty"`
+	// History and Positions tell how far the answering node, and on an
+	// owner its standbys, got in the namespace's history; see positions.
+	History   string            `json:"history,omitempty"`
+	Positions map[string]uint64 `json:"positions,omitempty"`
 }
 
 // wireErrors names the errors a forwarded request can return, so callers can
@@ -127,9 +131,10 @@ func (r *Runtime) currentPlacement(ctx context.Context, namespace string) (jlite
 	return p, err
 }
 
-// forward sends a request refused locally with cause to the current owner. A
-// request without an ownership epoch is bound to the owner's epoch, so an
-// owner that lost the namespace in the meantime rejects it.
+// forward sends a request refused locally with cause to the current owner, or
+// a read to a standby if the policy allows it. A request without an ownership
+// epoch is bound to the owner's epoch, so an owner that lost the namespace in
+// the meantime rejects it.
 func (r *Runtime) forward(ctx context.Context, cause error, call rpcCall) (rpcReply, error) {
 	nc := r.rpcConn()
 	if !forwardable(cause) || nc == nil && !r.forwarding() {
@@ -165,23 +170,37 @@ func (r *Runtime) forward(ctx context.Context, cause error, call rpcCall) (rpcRe
 		ctx, cancel = context.WithTimeout(ctx, r.options.Broker.RequestTimeout+time.Duration(p.Policy.TimeoutMS)*time.Millisecond)
 		defer cancel()
 	}
+	if call.Read != nil {
+		return r.forwardRead(ctx, nc, p, call)
+	}
+	return r.ask(ctx, nc, owner, call)
+}
+
+// ask sends one request to a node and remembers the positions it reports. The
+// context has a deadline.
+func (r *Runtime) ask(ctx context.Context, nc *nats.Conn, node string, call rpcCall) (rpcReply, error) {
 	deadline, _ := ctx.Deadline()
 	call.Version, call.TimeoutMS = jlite.ProtocolVersion, max(time.Until(deadline).Milliseconds(), 1)
 	data, err := json.Marshal(call)
 	if err != nil {
 		return rpcReply{}, err
 	}
-	msg, err := nc.RequestWithContext(ctx, rpcSubject(owner), data)
+	msg, err := nc.RequestWithContext(ctx, rpcSubject(node), data)
 	if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, nats.ErrConnectionClosed) {
-		return rpcReply{}, fmt.Errorf("%w: %s: %w", jlite.ErrOwnerUnreachable, owner, err)
+		return rpcReply{}, fmt.Errorf("%w: %s: %w", jlite.ErrOwnerUnreachable, node, err)
 	}
 	if err != nil {
 		// Delivery is unknown: retry with the same request identity.
-		return rpcReply{}, fmt.Errorf("forward to %s: %w", owner, err)
+		return rpcReply{}, fmt.Errorf("forward to %s: %w", node, err)
 	}
 	var reply rpcReply
 	if err = json.Unmarshal(msg.Data, &reply); err != nil {
 		return rpcReply{}, fmt.Errorf("%w: forwarded reply: %w", jlite.ErrInvalidRequest, err)
+	}
+	if call.Write != nil {
+		r.routes.observe(call.Write.Namespace, node, reply)
+	} else {
+		r.routes.observe(call.Read.Namespace, node, reply)
 	}
 	return reply, reply.err()
 }
@@ -321,8 +340,10 @@ func (r *Runtime) serveRPC(data []byte) []byte {
 	var err error
 	if call.Write != nil {
 		reply.Write, err = r.write(ctx, *call.Write, false)
+		reply.History, reply.Positions = r.positions(call.Write.Namespace)
 	} else {
 		reply.Read, err = r.read(ctx, *call.Read, call.Wait, false)
+		reply.History, reply.Positions = r.positions(call.Read.Namespace)
 	}
 	return encodeReply(reply, err)
 }

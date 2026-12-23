@@ -79,11 +79,15 @@ type TrackingSpec struct {
 
 // NamespacePolicy selects behavior for one namespace. Zero values use
 // the prototype's guarantees. Never silently downgrade a requested guarantee.
+// ReadFrom selects who serves the reads of a node without a copy: "owner", or
+// "any" for a standby too, whose state can be older than an earlier read's
+// unless the read carries a commit token.
 type NamespacePolicy struct {
 	RequiredStandbys int    `json:"required_standbys,omitempty"`
 	TimeoutMS        int    `json:"timeout_ms,omitempty"`
 	Replication      string `json:"replication"`
 	Read             string `json:"read"`
+	ReadFrom         string `json:"read_from"`
 	Write            string `json:"write"`
 	Recovery         string `json:"recovery"`
 }
@@ -94,6 +98,9 @@ func (p NamespacePolicy) Normalized() NamespacePolicy {
 	}
 	if p.Read == "" {
 		p.Read = "local"
+	}
+	if p.ReadFrom == "" {
+		p.ReadFrom = "owner"
 	}
 	if p.Write == "" {
 		p.Write = "local"
@@ -117,6 +124,9 @@ func (a Assignment) ValidatePolicy() error {
 	}
 	if p.TimeoutMS < 0 || p.TimeoutMS > 60000 || p.TimeoutMS > 0 && p.Write == "local" {
 		return fmt.Errorf("%w: invalid durability timeout for %q", ErrInvalidConfig, a.Namespace)
+	}
+	if p.ReadFrom != "owner" && (p.ReadFrom != "any" || p.Read == "owner") {
+		return fmt.Errorf("%w: %q cannot read from %q under the %q read policy", ErrInvalidConfig, a.Namespace, p.ReadFrom, p.Read)
 	}
 	if p.Replication != "owner-standby" || (p.Read != "local" && p.Read != "owner" && p.Read != "at_least") ||
 		(!remote && p.Write != "local" && p.Write != "published") || p.Recovery != "none" {

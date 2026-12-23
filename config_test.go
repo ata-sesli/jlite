@@ -82,3 +82,22 @@ func TestDefaultLimitsAreBounded(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", l)
 	}
 }
+
+func TestReadFromPolicy(t *testing.T) {
+	a := jlite.Assignment{Namespace: "notes", Owner: "a", Replicas: []string{"b"}}
+	if got := a.Policy.Normalized().ReadFrom; got != "owner" {
+		t.Fatalf("default %q", got)
+	}
+	for policy, valid := range map[jlite.NamespacePolicy]bool{
+		{ReadFrom: "any"}:                   true,
+		{ReadFrom: "any", Read: "at_least"}: true,
+		{ReadFrom: "owner", Read: "owner"}:  true,
+		{ReadFrom: "any", Read: "owner"}:    false,
+		{ReadFrom: "nearest"}:               false,
+	} {
+		a.Policy = policy
+		if err := a.ValidatePolicy(); (err == nil) != valid || !valid && !errors.Is(err, jlite.ErrInvalidConfig) {
+			t.Fatalf("%+v: %v", policy, err)
+		}
+	}
+}

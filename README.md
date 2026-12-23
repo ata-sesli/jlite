@@ -319,8 +319,9 @@ wait until the standby has applied that write:
 
 The standby starts from a bootstrap export and then follows the envelope
 stream. Any node with a broker connection accepts any request. Writes go to
-the owner, and reads go to the owner only when the node holds no copy or the
-read policy is `owner`.
+the owner. A read uses the node's own copy; it goes to the owner when the node
+holds none or the read policy is `owner`, or
+[to a standby](#reads-from-a-node-without-a-copy) if you allow that.
 
 ### Durability and read policies
 
@@ -355,6 +356,30 @@ Every write returns a `CommitToken`. A read given that token waits until the
 local copy includes the write. On a standby, `WaitReceived` and `WaitApplied`
 wait for receipt and application separately (CLI: `wait-received` and
 `wait-applied`).
+
+### Reads from a node without a copy
+
+`read_from` in the policy selects who answers them:
+
+| `read_from` | Behaviour |
+|---|---|
+| `owner` (default) | always the owner |
+| `any` | a standby if one is suitable, else the owner |
+
+With `any`, the node picks the standby with the least lag, and spreads reads
+over those that are equally close. It learns the lag from the replies to its own
+requests, so an estimate can be up to five seconds old. If the standby is down,
+lags behind the token or no longer holds the namespace, the node asks the owner
+once within the same deadline and avoids that standby for five seconds.
+
+**`any` gives up the order between reads.** Two reads without a token can reach
+different standbys, so the second can return older data than the first. There is
+no upper limit on the lag either: a single standby is used however far it is
+behind. Pass a `CommitToken` when a read must see a write; the read then goes
+only to a standby known to have it, otherwise to the owner. A read with
+`MinSequence` always goes to the owner.
+
+`any` can't be combined with the `owner` read policy.
 
 ### Write results and retries
 
@@ -679,6 +704,7 @@ trusted address. Every series has a `node` label, and per-namespace series add
 | Area | Series |
 |---|---|
 | Writes | `jlite_writes_total{result}`, `jlite_write_replays_total`, `jlite_writes_forwarded_total`, `jlite_write_conflicts_total`, `jlite_write_conflict_retries_total`, `jlite_write_seconds` |
+| Reads | `jlite_reads_total{target}` (`local`, `standby` or `owner`), `jlite_read_fallbacks_total` |
 | Replication | `jlite_producer_lag_bytes`, `jlite_publication_lag`, `jlite_standby_received_lag{standby}`, `jlite_standby_applied_lag{standby}` |
 | Storage | `jlite_disk_bytes`, `jlite_free_bytes`, `jlite_retained_history_bytes`, `jlite_transport_bytes` |
 | Bootstrap | `jlite_bootstraps_total`, `jlite_bootstrap_bytes_total`, `jlite_bootstrap_seconds`, `jlite_bootstrap_verification_failures_total` |
@@ -700,7 +726,7 @@ Unknown fields are rejected.
 | `nodes` | Allowed node names |
 | `cluster_id` | Opt in to managed placement; omit for a static cluster |
 | `namespaces[].namespace`, `owner`, `replicas` | Placement: owner and standbys |
-| `namespaces[].policy` | `read`, `write`, `required_standbys`, `timeout_ms`; the initial policy in a managed cluster |
+| `namespaces[].policy` | `read`, `read_from`, `write`, `required_standbys`, `timeout_ms`; the initial policy in a managed cluster |
 | `namespaces[].stores`, `tables` | The initial schema |
 | `namespaces[].tracking` | Tables whose changes the owner publishes |
 | `namespaces[].restore` | A backup to create the namespace from |

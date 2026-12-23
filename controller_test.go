@@ -20,7 +20,7 @@ func TestNamespacePolicies(t *testing.T) {
 	if err := cfg.ValidateRead(jlite.ReadRequest{Namespace: "two", Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	want := jlite.NamespacePolicy{Replication: "owner-standby", Read: "local", Write: "local", Recovery: "none"}
+	want := jlite.NamespacePolicy{Replication: "owner-standby", Read: "local", ReadFrom: "owner", Write: "local", Recovery: "none"}
 	if got := cfg.Namespaces[1].Policy; got != want {
 		t.Fatalf("defaults: %+v", got)
 	}

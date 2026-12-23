@@ -27,6 +27,7 @@ type Runtime struct {
 	inflight      map[string]int // admitted writes by namespace
 	cluster       *cluster
 	rpc           forwardRPC
+	routes        readRoutes
 	dir           string
 	options       NodeOptions
 	reconcile     sync.Mutex // serialize opens and shutdown, never held by requests
@@ -309,7 +310,8 @@ func (r *Runtime) write(ctx context.Context, request jlite.WriteRequest, forward
 }
 
 // Get routes to the request's namespace; see Node.Get. A node that hosts no
-// copy, or a standby under the owner read policy, forwards to the owner.
+// copy, or a standby under the owner read policy, forwards to the owner. With
+// ReadFrom "any", a node without a copy may ask a standby instead.
 func (r *Runtime) Get(request jlite.ReadRequest) (jlite.ReadResult, error) {
 	return r.read(context.Background(), request, false, true)
 }
@@ -329,6 +331,9 @@ func (r *Runtime) read(ctx context.Context, request jlite.ReadRequest, wait, for
 			result, err = n.Get(request)
 		}
 		if !errors.Is(err, jlite.ErrNotOwner) {
+			if forward {
+				r.metrics.readLocal.Add(1)
+			}
 			return result, err
 		}
 	}

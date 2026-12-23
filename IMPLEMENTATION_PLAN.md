@@ -1129,7 +1129,7 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: tasks 1 to 6 are implemented; nothing else here is.** The user chose
+**Status: tasks 1 to 7 are implemented; nothing else here is.** The user chose
 these four items and their order on 2026-12-22, and approved the design of
 writes across members with its two decisions. On 2026-12-23 the user asked for
 tasks 6 and 7, which follow the recommendations listed after the tasks. Task 8
@@ -1495,6 +1495,24 @@ policy keeps going to the owner.
   read never returns older data; a stopped standby costs one fallback; `owner`
   still reaches only the owner; a placement change during reads. Metrics count
   reads by target.
+
+*Done.* The choice and the fallback are in `cluster/readroute.go`, the tests in
+`cluster/readroute_test.go`. `forward.go`, `runtime.go` and the metrics changed;
+`reconcile.go` and `node.go` needed no change. Details the plan left open:
+
+- An owner's reply also carries the applied position of each of its standbys.
+  Otherwise a client that passes a token on every read would never learn that a
+  standby has it, and `read: at_least` could not use standbys at all.
+- A standby's lag is taken when it answers. Comparing positions from different
+  moments would send every read under writes to the standby asked last.
+- The last tie goes to the standby unused for longest. A standby with an unknown
+  lag gets one request at a time until it answers.
+- A standby has half of the remaining time to answer and doesn't wait for a
+  token's commit. Any error from it sends the read to the owner. If the owner
+  then succeeds, or the standby didn't answer at all, it is avoided for five
+  seconds.
+- `read_from: any` with `read: owner` is refused as a contradiction.
+- There is no limit on the lag: a single standby is used however far behind it is.
 
 **Task 8. Presets.** Outcome: `"preset": "read-heavy"` in a namespace's policy
 stands for explicit settings.

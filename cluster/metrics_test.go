@@ -85,6 +85,8 @@ func TestMetrics(t *testing.T) {
 		`jlite_writes_total{node="owner",result="succeeded"} 4`,
 		`jlite_write_replays_total{node="owner"} 1`,
 		`jlite_write_seconds_count{node="owner"} 4`,
+		`jlite_reads_total{node="owner",target="standby"} 0`,
+		`jlite_read_fallbacks_total{node="owner"} 0`,
 		`jlite_standby_applied_lag{node="owner",namespace="project:alpha",role="owner",standby="replica"} 0`,
 		`# TYPE jlite_write_seconds summary`,
 	} {

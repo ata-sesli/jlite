@@ -27,6 +27,15 @@ type WriteMetrics struct {
 	Latency Duration
 }
 
+// ReadMetrics count the reads this node's callers sent, not those that other
+// nodes forwarded to it.
+type ReadMetrics struct {
+	// Local counts reads of this node's own copy, Standby those a standby
+	// elsewhere answered and Owner those sent to the owner. Fallbacks
+	// counts the ones among Owner that a standby could not serve first.
+	Local, Standby, Owner, Fallbacks uint64
+}
+
 // BootstrapMetrics count standby bootstraps installed on this node.
 type BootstrapMetrics struct {
 	// Completed counts installed bootstraps; Rebootstraps counts those that
@@ -104,6 +113,7 @@ type Metrics struct {
 	// OpenSeconds is how long OpenRuntime took: the restart time.
 	OpenSeconds  float64
 	Writes       WriteMetrics
+	Reads        ReadMetrics
 	Bootstrap    BootstrapMetrics
 	Transactions TransactionMetrics
 	Ownership    OwnershipMetrics
@@ -126,6 +136,10 @@ func (m Metrics) WritePrometheus(w io.Writer) error {
 	p.counter("jlite_write_conflicts_total", "Write batches refused with a Zova write conflict.", m.Writes.Conflicts)
 	p.counter("jlite_write_conflict_retries_total", "Write batches retried after a Zova write conflict.", m.Writes.ConflictRetries)
 	p.summary("jlite_write_seconds", "Latency of writes this node answered as owner.", m.Writes.Latency)
+
+	p.counters("jlite_reads_total", "Reads by this node's callers, by the node they went to.", "target",
+		[]string{"local", "standby", "owner"}, []uint64{m.Reads.Local, m.Reads.Standby, m.Reads.Owner})
+	p.counter("jlite_read_fallbacks_total", "Reads sent to the owner after a standby could not serve them.", m.Reads.Fallbacks)
 
 	p.counter("jlite_bootstraps_total", "Standby bootstraps installed.", m.Bootstrap.Completed)
 	p.counter("jlite_rebootstraps_total", "Bootstraps that replaced a running standby's copy.", m.Bootstrap.Rebootstraps)

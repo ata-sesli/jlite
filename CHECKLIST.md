@@ -269,7 +269,8 @@ namespace):
 
 Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. The writes across members are
 approved and implemented, also in transactions, and so are policy changes and
-creating and deleting a namespace. The rest is not started.
+creating and deleting a namespace, and reads from standbys. Presets are not
+started.
 
 - [x] Writes across members in the engine: one request changes main and stores
   atomically. `writer_span_test.go`.
@@ -300,5 +301,11 @@ creating and deleting a namespace. The rest is not started.
   delete the streams (`TestDeleteNamespaceDenied`), and transactions that hold,
   name or inherited the namespace (`TestDeleteNamespacePrepared`,
   `TestDeleteNamespaceInherited`).
-- [ ] Choose a standby for forwarded reads by replication lag.
+- [x] Choose a standby for forwarded reads by replication lag: reads spread over
+  two standbys, a lagging one avoided, token reads never older than their write,
+  one fallback for a stopped standby, and only the owner by default
+  (`TestReadFromStandbys`), a standby that never answers
+  (`TestReadFromSilentStandby`), standbys removed and added during reads
+  (`TestReadFromStandbysDuringChange`), and a new history
+  (`TestReadRoutesNewHistory`).
 - [ ] Policy presets.

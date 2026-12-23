@@ -69,7 +69,9 @@ func (r *Runtime) checkSuccessor(ctx context.Context, n *Node, p jlite.Placement
 	}
 	// Preserve the ordinary policy and all pinned receipt requirements even
 	// when the chosen target already applied the final cut.
-	if err = confirmCandidates(status, p, cut); err != nil {
+	if err = confirmCandidates(status, p, cut); errors.Is(err, errTxPending) {
+		return jlite.ErrStandbyBehind
+	} else if err != nil {
 		return err
 	}
 	for _, a := range status.Standbys {

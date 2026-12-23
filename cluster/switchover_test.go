@@ -70,7 +70,7 @@ func TestPlannedSwitchover(t *testing.T) {
 	if _, err = a.fenceOwner(ctx, name, p.Revision, "other"); !errors.Is(err, jlite.ErrNotStandby) {
 		t.Fatal(err)
 	}
-	if _, err = a.fenceOwner(ctx, name, p.Revision, "replica"); !errors.Is(err, errTxPending) && !errors.Is(err, jlite.ErrStandbyBehind) {
+	if _, err = a.fenceOwner(ctx, name, p.Revision, "replica"); !errors.Is(err, jlite.ErrStandbyBehind) {
 		t.Fatalf("stale nomination: %v", err)
 	}
 	b = managedOpen(t, bd, managedConfig("replica"), o)

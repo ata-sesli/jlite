@@ -267,10 +267,8 @@ namespace):
 
 ## Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. The writes across members are
-approved and implemented, also in transactions, and so are policy changes and
-creating and deleting a namespace, and reads from standbys. Presets are not
-started.
+Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. All of it is implemented. The
+final check, three failure drills on one host, has not been run.
 
 - [x] Writes across members in the engine: one request changes main and stores
   atomically. `writer_span_test.go`.
@@ -308,4 +306,6 @@ started.
   (`TestReadFromSilentStandby`), standbys removed and added during reads
   (`TestReadFromStandbysDuringChange`), and a new history
   (`TestReadRoutesNewHistory`).
-- [ ] Policy presets.
+- [x] Policy presets `read-heavy` and `balanced`: expansion, conflicts, unknown
+  names and too few standbys (`TestPolicyPresets`), and the same seed and stored
+  record as the explicit fields (`TestPolicyPreset`).

@@ -101,3 +101,45 @@ func TestReadFromPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyPresets(t *testing.T) {
+	a := jlite.Assignment{Namespace: "notes", Owner: "a", Replicas: []string{"b", "c"}}
+	readHeavy := jlite.NamespacePolicy{Replication: "owner-standby", Read: "local", ReadFrom: "any", Write: "local", Recovery: "none"}
+	balanced := jlite.NamespacePolicy{Replication: "owner-standby", Read: "local", ReadFrom: "owner", Write: "replicated", RequiredStandbys: 1, Recovery: "none"}
+	slow := balanced
+	slow.TimeoutMS = 9000
+	for policy, want := range map[jlite.NamespacePolicy]jlite.NamespacePolicy{
+		{Preset: "read-heavy"}: readHeavy,
+		{Preset: "read-heavy", ReadFrom: "any", Write: "local"}: readHeavy,
+		{Preset: "balanced"}: balanced,
+		{Preset: "balanced", Write: "replicated", RequiredStandbys: 1}: balanced,
+		{Preset: "balanced", TimeoutMS: 9000}:                          slow,
+	} {
+		a.Policy = policy
+		if got := policy.Normalized(); got != want || a.ValidatePolicy() != nil {
+			t.Fatalf("%+v: %+v %v, want %+v", policy, got, a.ValidatePolicy(), want)
+		}
+	}
+	for _, policy := range []jlite.NamespacePolicy{
+		{Preset: "fast"},
+		{Preset: "read-heavy", ReadFrom: "owner"},
+		{Preset: "read-heavy", Read: "at_least"},
+		{Preset: "read-heavy", RequiredStandbys: 1},
+		{Preset: "read-heavy", TimeoutMS: 1000},
+		{Preset: "balanced", Write: "local"},
+		{Preset: "balanced", RequiredStandbys: 2},
+	} {
+		// A second pass must not turn a refused policy into a valid one.
+		for range 2 {
+			a.Policy = policy
+			if err := a.ValidatePolicy(); !errors.Is(err, jlite.ErrInvalidConfig) {
+				t.Fatalf("%+v: %v", policy, err)
+			}
+			policy = policy.Normalized()
+		}
+	}
+	a.Replicas, a.Policy = nil, jlite.NamespacePolicy{Preset: "balanced"}
+	if err := a.ValidatePolicy(); !errors.Is(err, jlite.ErrInvalidConfig) {
+		t.Fatalf("balanced without a standby: %v", err)
+	}
+}

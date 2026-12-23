@@ -357,6 +357,17 @@ local copy includes the write. On a standby, `WaitReceived` and `WaitApplied`
 wait for receipt and application separately (CLI: `wait-received` and
 `wait-applied`).
 
+A preset is a short name for some of these settings:
+
+| `preset` | Stands for | Meaning |
+|---|---|---|
+| `read-heavy` | `write: local`, `read: local`, `read_from: any` | reads spread over standbys and [can be old](#reads-from-a-node-without-a-copy) |
+| `balanced` | `write: replicated`, `required_standbys: 1`, `read: local`, `read_from: owner` | an acknowledged write is on a second node |
+
+`{"preset": "balanced", "timeout_ms": 9000}` is a complete policy. You can add
+fields a preset leaves open, but not contradict one it sets. jlite stores the
+explicit fields, so `ctl placement` never shows a preset's name.
+
 ### Reads from a node without a copy
 
 `read_from` in the policy selects who answers them:
@@ -726,7 +737,7 @@ Unknown fields are rejected.
 | `nodes` | Allowed node names |
 | `cluster_id` | Opt in to managed placement; omit for a static cluster |
 | `namespaces[].namespace`, `owner`, `replicas` | Placement: owner and standbys |
-| `namespaces[].policy` | `read`, `read_from`, `write`, `required_standbys`, `timeout_ms`; the initial policy in a managed cluster |
+| `namespaces[].policy` | `preset`, `read`, `read_from`, `write`, `required_standbys`, `timeout_ms`; the initial policy in a managed cluster |
 | `namespaces[].stores`, `tables` | The initial schema |
 | `namespaces[].tracking` | Tables whose changes the owner publishes |
 | `namespaces[].restore` | A backup to create the namespace from |

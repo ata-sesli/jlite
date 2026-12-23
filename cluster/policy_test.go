@@ -291,3 +291,39 @@ func TestChangePolicySuccessors(t *testing.T) {
 	owned(c, lowered)
 	write(c, "c", "local")
 }
+
+// A preset in the seed file or in a policy change is only another way to write
+// its explicit fields: the seed and the stored record are the same.
+func TestPolicyPreset(t *testing.T) {
+	o, _ := recoveryCluster(t)
+	balanced := jlite.NamespacePolicy{Write: "replicated", RequiredStandbys: 1}
+	seed := func(node string, policy jlite.NamespacePolicy) jlite.Config {
+		cfg := managedConfig(node)
+		cfg.Namespaces[0].Policy = policy
+		return cfg.Normalized()
+	}
+	named, explicit := seed("owner", jlite.NamespacePolicy{Preset: "balanced"}), seed("replica", balanced)
+	if clusterSeed(named) != clusterSeed(explicit) {
+		t.Fatalf("seeds differ: %+v %+v", named, explicit)
+	}
+	owner := managedOpen(t, t.TempDir(), named, o)
+	managedOpen(t, t.TempDir(), explicit, o)
+	w, err := owner.Write(t.Context(), policyWrite("named"))
+	if err != nil || w.Acknowledged != "replicated" {
+		t.Fatalf("write: %+v %v", w, err)
+	}
+
+	p := changePolicy(t, owner, jlite.NamespacePolicy{Preset: "read-heavy"})
+	if p.Policy != (jlite.NamespacePolicy{ReadFrom: "any"}).Normalized() {
+		t.Fatalf("read-heavy: %+v", p.Policy)
+	}
+	for _, policy := range []jlite.NamespacePolicy{{Preset: "fast"}, {Preset: "balanced", Write: "local"}} {
+		if _, err = owner.ChangePolicy(t.Context(), p.Namespace, policy, p.Revision); !errors.Is(err, jlite.ErrInvalidConfig) {
+			t.Fatalf("%+v: %v", policy, err)
+		}
+	}
+	after, err := owner.Placement(t.Context(), p.Namespace)
+	if err != nil || after.Revision != p.Revision || after.Policy != p.Policy {
+		t.Fatalf("placement after refusals: %+v %v", after, err)
+	}
+}

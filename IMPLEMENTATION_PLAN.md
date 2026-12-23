@@ -1129,11 +1129,11 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: tasks 1 to 7 are implemented; nothing else here is.** The user chose
-these four items and their order on 2026-12-22, and approved the design of
-writes across members with its two decisions. On 2026-12-23 the user asked for
-tasks 6 and 7, which follow the recommendations listed after the tasks. Task 8
-waits for its decision.
+**Status: tasks 1 to 8 are implemented; the final check has not been run.** The
+user chose these four items and their order on 2026-12-22, and approved the
+design of writes across members with its two decisions. On 2026-12-23 the user
+asked for tasks 6 and 7, which follow the recommendations listed after the
+tasks, and approved the presets of task 8 as proposed.
 
 A *member* is main (keyed records and tables) or one bound store (object,
 vector or graph). A *spanning write* changes several members of one namespace.
@@ -1522,7 +1522,7 @@ stands for explicit settings.
   before validation, before the seed is hashed and before a record is stored, so
   records and `ctl placement` show only explicit fields. A preset combined with a
   field it sets to a different value is refused. `ChangePolicy` accepts one.
-- Proposed contents:
+- Contents:
 
 | Preset | `write` | `required_standbys` | `read` | `read_from` | Meaning |
 |---|---|---|---|---|---|
@@ -1533,19 +1533,26 @@ stands for explicit settings.
 - Tests: expansion, conflicts, too few replicas, and equal seed hashes for a
   preset and its explicit form.
 
+*Done.* Only `config.go` changed: the cluster file, the placement record,
+`ChangePolicy`, `CreateNamespace` and `ctl` all go through `Normalized` and
+`ValidatePolicy`. `Normalized` can't return an error, so it leaves a policy with
+an unknown or contradicted preset as it is, and `ValidatePolicy` refuses any
+policy that still names one. An explicit `required_standbys` of 0 can't be told
+from an omitted one, so `balanced` raises it to 1.
+
 **Final check.** The full race suite, then `crash`, `partition` and `transaction`
 of `scripts/qualify-cluster.sh`, on one Fedora host. That doesn't establish
 multi-host behaviour.
 
-**Decisions for tasks 6 to 8.** Tasks 6 and 7 follow the recommendations in 1 to 3;
-the fourth is open.
+**Decisions for tasks 6 to 8.** Tasks 6 and 7 follow the recommendations in 1 to 3.
+The user approved the presets as proposed on 2026-12-23.
 
 1. Task 6: does a deleted namespace's data move to `retired/`, for the operator
    to remove, or is it erased at once? This plan recommends `retired/`.
 2. Task 6: may a deleted name never be used again? This plan recommends yes.
 3. Task 7: is `owner` the right default, with `any` opt-in? This plan recommends
    yes, because `any` can return older data on a later read.
-4. Task 8: are the two presets and their contents right?
+4. Task 8: are the two presets and their contents right? Yes.
 
 **Not included.** Adding or removing nodes at runtime (the node list stays in the
 seed), several owners writing one namespace, automatic placement and

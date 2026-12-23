@@ -81,8 +81,10 @@ type TrackingSpec struct {
 // the prototype's guarantees. Never silently downgrade a requested guarantee.
 // ReadFrom selects who serves the reads of a node without a copy: "owner", or
 // "any" for a standby too, whose state can be older than an earlier read's
-// unless the read carries a commit token.
+// unless the read carries a commit token. Preset names a combination of the
+// other fields; see Normalized.
 type NamespacePolicy struct {
+	Preset           string `json:"preset,omitempty"`
 	RequiredStandbys int    `json:"required_standbys,omitempty"`
 	TimeoutMS        int    `json:"timeout_ms,omitempty"`
 	Replication      string `json:"replication"`
@@ -92,7 +94,26 @@ type NamespacePolicy struct {
 	Recovery         string `json:"recovery"`
 }
 
+// presets are the policies a name can stand for.
+var presets = map[string]NamespacePolicy{
+	// Reads spread over the standbys and can be old.
+	"read-heavy": {Read: "local", ReadFrom: "any", Write: "local"},
+	// An acknowledged write is on a second node.
+	"balanced": {Read: "local", ReadFrom: "owner", Write: "replicated", RequiredStandbys: 1},
+}
+
+// Normalized replaces a preset by the fields it stands for and fills in the
+// defaults. A policy whose preset is unknown, or contradicts another field, is
+// returned unchanged, and ValidatePolicy refuses it.
 func (p NamespacePolicy) Normalized() NamespacePolicy {
+	if p.Preset != "" {
+		preset, ok := presets[p.Preset]
+		if !ok || p.Read != "" && p.Read != preset.Read || p.ReadFrom != "" && p.ReadFrom != preset.ReadFrom ||
+			p.Write != "" && p.Write != preset.Write || p.RequiredStandbys != 0 && p.RequiredStandbys != preset.RequiredStandbys {
+			return p
+		}
+		p.Preset, p.Read, p.ReadFrom, p.Write, p.RequiredStandbys = "", preset.Read, preset.ReadFrom, preset.Write, preset.RequiredStandbys
+	}
 	if p.Replication == "" {
 		p.Replication = "owner-standby"
 	}
@@ -115,6 +136,9 @@ func (p NamespacePolicy) Normalized() NamespacePolicy {
 // replicas: every policy but local writes and reads needs a replica.
 func (a Assignment) ValidatePolicy() error {
 	p := a.Policy.Normalized()
+	if p.Preset != "" {
+		return fmt.Errorf("%w: preset %q of %q is unknown or contradicts another policy field", ErrInvalidConfig, p.Preset, a.Namespace)
+	}
 	remote := p.Write == "replicated" || p.Write == "applied"
 	if (p.Read == "at_least" || p.Write != "local") && len(a.Replicas) == 0 {
 		return fmt.Errorf("%w: %q needs a native replication history", ErrInvalidConfig, a.Namespace)

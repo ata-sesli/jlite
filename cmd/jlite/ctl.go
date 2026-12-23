@@ -13,7 +13,7 @@ import (
 	"jlite"
 )
 
-const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|change-policy file revision|create-namespace file|delete-namespace revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|await-transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file|remove-stores file"
+const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|change-policy file revision|create-namespace file|delete-namespace revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|await-transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|read-snapshot file|search limit file|schema|change-schema file|add-stores file|remove-stores file"
 
 // parseCtl completes c, which holds the ctl flags, from the operation and
 // its arguments.
@@ -47,6 +47,8 @@ func parseCtl(a []string, c *command) error {
 	case op == "read" && n == 2:
 		c.Read = new(jlite.ReadRequest)
 		err = readJSON(a[1], "read", c.Read)
+	case op == "read-snapshot" && n == 2:
+		err = readJSON(a[1], "snapshot", &c.Snapshot)
 	case op == "search" && n == 3:
 		if c.Limit, err = strconv.Atoi(a[1]); err != nil || c.Limit <= 0 {
 			return errors.New("invalid search limit")

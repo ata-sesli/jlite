@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,7 +62,7 @@ func TestRemoveStores(t *testing.T) {
 	// deletes it.
 	main, err := namespacePath(dir, ns, false)
 	testkit.Check(t, err)
-	file := engine.StorePath(main, media)
+	file := engine.StorePath(main, media, 0)
 	if _, err = os.Stat(file); err != nil {
 		t.Fatalf("store file before reopen: %v", err)
 	}
@@ -86,7 +87,7 @@ func TestRemoveStores(t *testing.T) {
 	if leftover, _ := filepath.Glob(file + "*"); len(leftover) != 0 {
 		t.Fatalf("reopen kept the removed store's files: %v", leftover)
 	}
-	if _, err = os.Stat(engine.StorePath(main, want[0])); err != nil {
+	if _, err = os.Stat(engine.StorePath(main, want[0], 0)); err != nil {
 		t.Fatalf("kept store file: %v", err)
 	}
 
@@ -181,4 +182,34 @@ func TestRemoveStoresReplicated(t *testing.T) {
 	if held := copies(); len(held) != 2 {
 		t.Fatalf("standby copies after re-add: %v", held)
 	}
+
+	// Read handles opened before go on after a removal and a re-add with
+	// no read in between, on the owner and the standby.
+	readAll := func(when string) {
+		t.Helper()
+		var g sync.WaitGroup
+		for range 8 {
+			for _, r := range []*Runtime{a, b} {
+				g.Go(func() {
+					if _, err := r.Get(jlite.ReadRequest{Namespace: ns, Key: "none"}); err != nil {
+						t.Errorf("read %s: %v", when, err)
+					}
+				})
+			}
+		}
+		g.Wait()
+	}
+	readAll("before")
+	_, err = a.RemoveStores(ctx, ns, []jlite.StoreSpec{media})
+	testkit.Check(t, err)
+	for {
+		if res, err = a.AddStores(ctx, ns, []jlite.StoreSpec{media}); engine.ZovaStatus(err) != zova.StatusBusy || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	testkit.Check(t, err)
+	again = sendWrite(t, ctx, a, reqs[0])
+	testkit.Check(t, b.WaitApplied(ctx, ns, again.CommitToken))
+	readAll("after")
 }

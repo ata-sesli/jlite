@@ -35,6 +35,7 @@ type metrics struct {
 	open                                                             atomic.Int64
 	succeeded, failed, forwarded                                     atomic.Uint64
 	readLocal, readStandby, readOwner, readFallbacks                 atomic.Uint64
+	snapshots, snapshotConflicts, snapshotRetries                    atomic.Uint64
 	bootstraps, rebootstraps, verifyFailures, bootstrapBytes         atomic.Uint64
 	committed, aborted, undecided                                    atomic.Uint64
 	switchovers, fences, revocations, promotions, rejoins, failovers atomic.Uint64
@@ -75,7 +76,8 @@ func (r *Runtime) Metrics() (jlite.Metrics, error) {
 		OpenSeconds: time.Duration(m.open.Load()).Seconds(),
 		Writes: jlite.WriteMetrics{Succeeded: m.succeeded.Load(), Failed: m.failed.Load(), Replayed: m.writer.Replayed.Load(), Forwarded: m.forwarded.Load(),
 			Conflicts: m.writer.Conflicts.Load(), ConflictRetries: m.writer.ConflictRetries.Load(), Latency: m.write.get()},
-		Reads: jlite.ReadMetrics{Local: m.readLocal.Load(), Standby: m.readStandby.Load(), Owner: m.readOwner.Load(), Fallbacks: m.readFallbacks.Load()},
+		Reads: jlite.ReadMetrics{Local: m.readLocal.Load(), Standby: m.readStandby.Load(), Owner: m.readOwner.Load(), Fallbacks: m.readFallbacks.Load(),
+			Snapshots: m.snapshots.Load(), SnapshotConflicts: m.snapshotConflicts.Load(), SnapshotRetries: m.snapshotRetries.Load()},
 		Bootstrap: jlite.BootstrapMetrics{Completed: m.bootstraps.Load(), Rebootstraps: m.rebootstraps.Load(), VerificationFailures: m.verifyFailures.Load(),
 			Bytes: m.bootstrapBytes.Load(), Duration: m.bootstrap.get()},
 		Transactions: jlite.TransactionMetrics{Committed: m.committed.Load(), Aborted: m.aborted.Load(), Undecided: m.undecided.Load(),

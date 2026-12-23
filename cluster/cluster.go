@@ -137,7 +137,11 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 	s, err := js.Stream(ctx, controlName)
 	seed := clusterSeed(r.cfg)
 	if errors.Is(err, jetstream.ErrStreamNotFound) && initial && r.controller.streamCreated == "" {
-		s, err = js.CreateStream(ctx, controlConfig(seed, 0))
+		replicas := 0
+		if r.server != nil {
+			replicas = r.server.replicas
+		}
+		s, err = js.CreateStream(ctx, controlConfig(seed, replicas))
 	}
 	if err != nil {
 		return nil, err
@@ -150,7 +154,7 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 	if len(c.Subjects) != 1 || c.Subjects[0] != controlPrefix+">" || c.Storage != jetstream.FileStorage ||
 		c.Retention != jetstream.LimitsPolicy || c.MaxMsgsPerSubject != 1 || c.MaxAge != 0 || c.MaxMsgs > 0 || c.MaxBytes > 0 ||
 		c.Discard != jetstream.DiscardOld || c.NoAck || !c.DenyDelete || !c.DenyPurge || c.Mirror != nil ||
-		len(c.Sources) != 0 || c.SubjectTransform != nil || c.AllowMsgTTL || c.AllowRollup || c.Sealed ||
+		len(c.Sources) != 0 || c.SubjectTransform != nil || c.AllowMsgTTL || c.AllowRollup || c.Sealed || c.AllowDirect ||
 		c.RePublish == nil || *c.RePublish != *transfer.Republish(placementSubject("*")) {
 		return nil, jlite.ErrStreamPolicy
 	}

@@ -3,8 +3,11 @@ package jlite
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -163,17 +166,22 @@ func (a Assignment) ValidatePolicy() error {
 // Treat a validated Config as immutable while it is in use. There is no ownership
 // transfer; deployments must prevent simultaneous instances of one owner.
 type Config struct {
-	ClusterID  string `json:",omitempty"` // Opt in to managed standby placement.
-	NodeID     string
-	Nodes      []string
+	ClusterID string `json:",omitempty"` // Opt in to managed standby placement.
+	NodeID    string
+	Nodes     []string
+	// Addresses is the host:port at which each node's embedded NATS server is
+	// reached by the others. It is not part of the cluster's identity, so an
+	// address can change.
+	Addresses  map[string]string `json:"-"`
 	Namespaces []Assignment
 	Limits     Limits
 }
 
-// Normalized returns a copy of c that shares no slices with it, with each
-// policy's defaults filled in.
+// Normalized returns a copy of c that shares no slices or maps with it, with
+// each policy's defaults filled in.
 func (c Config) Normalized() Config {
 	c.Nodes = slices.Clone(c.Nodes)
+	c.Addresses = maps.Clone(c.Addresses)
 	c.Namespaces = slices.Clone(c.Namespaces)
 	for i, a := range c.Namespaces {
 		c.Namespaces[i].Replicas = slices.Clone(a.Replicas)
@@ -215,6 +223,15 @@ func (c Config) Validate() error {
 	}
 	if !nodes[c.NodeID] {
 		return fmt.Errorf("%w: local node is unknown", ErrInvalidConfig)
+	}
+	addresses := make(map[string]bool, len(c.Addresses))
+	for node, address := range c.Addresses {
+		host, service, err := net.SplitHostPort(address)
+		port, e := strconv.ParseUint(service, 10, 16)
+		if err != nil || e != nil || host == "" || port == 0 || !nodes[node] || addresses[address] || len(c.Addresses) != len(c.Nodes) {
+			return fmt.Errorf("%w: addresses need a distinct host:port for every node, not %q for %q", ErrInvalidConfig, address, node)
+		}
+		addresses[address] = true
 	}
 	namespaces := make(map[string]bool, len(c.Namespaces))
 	for _, a := range c.Namespaces {

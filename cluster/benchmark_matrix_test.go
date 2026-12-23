@@ -615,6 +615,111 @@ func benchSpanning(spanning bool) func(t *testing.T) benchSample {
 	}
 }
 
+// Row 17: for ten seconds one caller reads one record of each of two
+// namespaces in a snapshot, while writers put records into both main
+// databases at a steady rate per namespace, or transactions over both run one
+// after another. The caller is one of the owners. RetriesPerCall and Conflicts
+// tell how often a write got between a snapshot's two rounds.
+func benchSnapshots(rate int, transactions bool) func(t *testing.T) benchSample {
+	return func(t *testing.T) benchSample {
+		const duration, writers = 10 * time.Second, 8
+		o, _ := threeBrokers(t)
+		replicatedControl(t, o, txConfig("owner"))
+		txWorkerOff = false
+		a := benchOpen(t, t.TempDir(), txConfig("owner"), o)
+		b := benchOpen(t, t.TempDir(), txConfig("other"), o)
+		ctx := t.Context()
+		testkit.Check(t, a.ProvisionTransactions(ctx))
+		owners := map[string]*Runtime{"alpha": a, "beta": b}
+		value := benchValue()
+		put := func(ns, key string) error {
+			_, err := owners[ns].Write(ctx, jlite.WriteRequest{RequestID: key, Namespace: ns, Mutations: []jlite.Mutation{{Operation: jlite.Put, Key: key, Value: value}}})
+			return err
+		}
+		testkit.Check(t, put("alpha", "read"))
+		testkit.Check(t, put("beta", "read"))
+		reads := []jlite.ReadRequest{{Namespace: "alpha", Key: "read"}, {Namespace: "beta", Key: "read"}}
+		for range benchWarmup {
+			_, err := a.ReadSnapshot(ctx, reads)
+			testkit.Check(t, err)
+		}
+
+		var wg sync.WaitGroup
+		var written atomic.Int64
+		stop := make(chan struct{})
+		for ns := range owners {
+			for w := range writers {
+				if rate == 0 {
+					break
+				}
+				wg.Go(func() {
+					every := time.NewTicker(time.Second * writers / time.Duration(rate))
+					defer every.Stop()
+					for i := 0; ; i++ {
+						select {
+						case <-stop:
+							return
+						case <-every.C:
+						}
+						if err := put(ns, fmt.Sprintf("w%d-%d", w, i)); err != nil {
+							t.Errorf("write to %s: %v", ns, err)
+							return
+						}
+						written.Add(1)
+					}
+				})
+			}
+		}
+		if transactions {
+			wg.Go(func() {
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					m := []jlite.Mutation{{Operation: jlite.Put, Key: fmt.Sprint("t", i), Value: value}}
+					res, err := a.Transact(ctx, jlite.TransactionRequest{ID: jlite.NewTransactionID(), Writes: []jlite.TransactionWrite{{Namespace: "alpha", Mutations: m}, {Namespace: "beta", Mutations: m}}})
+					if err != nil {
+						t.Errorf("transaction: %v", err)
+						return
+					}
+					if res.Decision == txCommit {
+						written.Add(1)
+					}
+				}
+			})
+		}
+		time.Sleep(time.Second)
+		run := &benchRun{start: time.Now()}
+		before, retries, conflicts := written.Load(), a.metrics.snapshotRetries.Load(), 0
+		for time.Since(run.start) < duration {
+			start := time.Now()
+			_, err := a.ReadSnapshot(ctx, reads)
+			if errors.Is(err, jlite.ErrSnapshotConflict) {
+				conflicts++
+				continue
+			}
+			testkit.Check(t, err)
+			run.latency = append(run.latency, time.Since(start))
+		}
+		run.elapsed = time.Since(run.start)
+		commits := written.Load() - before
+		close(stop)
+		wg.Wait()
+		if len(run.latency) == 0 {
+			run.latency = []time.Duration{0}
+		}
+		s := run.sample()
+		s.Extra = map[string]float64{
+			"CommitsPerSecond": float64(commits) / run.elapsed.Seconds(),
+			"Conflicts":        float64(conflicts),
+			"RetriesPerCall":   float64(a.metrics.snapshotRetries.Load()-retries) / float64(len(run.latency)+conflicts),
+		}
+		return s
+	}
+}
+
 func TestBenchmarkMatrix(t *testing.T) {
 	out := os.Getenv("JLITE_BENCHMARK_OUTPUT")
 	if out == "" {
@@ -658,6 +763,12 @@ func TestBenchmarkMatrix(t *testing.T) {
 		{15, "disjoint-members", benchMembers(true)},
 		{16, "spanning-writes", benchSpanning(true)},
 		{16, "separate-writes", benchSpanning(false)},
+		{17, "snapshots-idle", benchSnapshots(0, false)},
+		{17, "snapshots-10-writes", benchSnapshots(10, false)},
+		{17, "snapshots-50-writes", benchSnapshots(50, false)},
+		{17, "snapshots-200-writes", benchSnapshots(200, false)},
+		{17, "snapshots-1000-writes", benchSnapshots(1000, false)},
+		{17, "snapshots-transactions", benchSnapshots(0, true)},
 	}
 	var results []benchSample
 	started := time.Now()
@@ -670,7 +781,7 @@ func TestBenchmarkMatrix(t *testing.T) {
 				s := row.run(t)
 				s.Row, s.Case, s.Repetition, s.Callers = row.row, row.name, rep, benchCallers
 				switch row.row {
-				case 8:
+				case 8, 17:
 					s.Callers = 1
 				case 9:
 					s.Callers = 4

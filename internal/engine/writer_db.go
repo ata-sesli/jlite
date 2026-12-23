@@ -110,7 +110,7 @@ func openWriterDB(path, namespace string, cfg jlite.Config, schema NamespaceSche
 		db, err = zova.Create(absolute)
 		for _, st := range schema.Stores {
 			if err == nil {
-				err = createStore(db, absolute, st)
+				err = createStore(db, absolute, st, schema.Version)
 			}
 		}
 	default:
@@ -183,9 +183,10 @@ func dropUnbound(db *zova.DB, main string) error {
 	return nil
 }
 
-// createStore creates a store file beside main and binds it to db.
-func createStore(db *zova.DB, main string, st jlite.StoreSpec) error {
-	file := StorePath(main, st)
+// createStore creates the file of a store that schema version adds beside
+// main and binds it to db.
+func createStore(db *zova.DB, main string, st jlite.StoreSpec, version uint64) error {
+	file := StorePath(main, st, version)
 	if err := zova.CreateStore(storeRoles[st.Role], file); err != nil {
 		return err
 	}

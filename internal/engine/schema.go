@@ -109,9 +109,12 @@ func StoreSchema(s jlite.StoreSpec) string {
 	return s.Role + "_store_" + s.Name
 }
 
-// StorePath places store files beside the main member, recorded absolute.
-func StorePath(main string, s jlite.StoreSpec) string {
-	return strings.TrimSuffix(main, filepath.Ext(main)) + "." + s.Role + "." + s.Name + ".zova"
+// StorePath places the file of a store that schema version adds beside the
+// main member, recorded absolute. The version keeps a store that is removed
+// and added back from reusing its file's name: a Zova handle that missed
+// both changes compares names, and would go on with the removed file.
+func StorePath(main string, s jlite.StoreSpec, version uint64) string {
+	return fmt.Sprintf("%s.%s.%s.%d.zova", strings.TrimSuffix(main, filepath.Ext(main)), s.Role, s.Name, version)
 }
 
 // memberBookkeeping creates a store member's own request results and

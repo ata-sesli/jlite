@@ -43,10 +43,10 @@ func (c *controller) checkpoint(name string) (revision uint64, assignment, state
 	return uint64(rev), assignment, state, nil
 }
 
-func (r *Runtime) startManaged() error {
-	ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
+func (r *Runtime) startManaged(ctx context.Context) error {
+	err := r.awaitControl(ctx)
+	ctx, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
 	defer cancel()
-	err := r.register(ctx)
 	if err == nil {
 		err = r.loadCreated()
 	}

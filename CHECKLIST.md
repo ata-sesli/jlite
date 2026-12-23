@@ -140,8 +140,20 @@ namespace):
 - [x] Container drill: kill an owner with a transaction prepared, as a
   participant and as the coordinator. `scripts/qualify-cluster.sh transaction`,
   an occasional check.
-- [ ] Reads across namespaces at one point in time. Designed, not implemented:
-  "Cross-namespace snapshot reads" in `IMPLEMENTATION_PLAN.md`.
+- [x] Reads across namespaces at one point in time: `Runtime.ReadSnapshot` and
+  `ctl read-snapshot`. "Cross-namespace snapshot reads" in
+  `IMPLEMENTATION_PLAN.md`, `cluster/snapshot_test.go` and
+  `TestSnapshotUnderFailures`.
+- [ ] Show that the snapshot tests notice a broken check: disable the comparison of
+  marks, the transaction rule and the authority check one at a time.
+- [ ] Measure snapshot retries and latency against the write rate (benchmark row
+  17). The result decides whether owners pause writers for a snapshot.
+- [ ] Test a snapshot whose owner restarts between the rounds with a transaction
+  unresolved.
+- [ ] Before stable: verify ownership for snapshot reads with a check that a
+  deposed control stream leader cannot pass. The first implementation reads the
+  placement and authority records, which such a leader can answer with old
+  data while leadership moves.
 - [ ] Multi-host qualification of switchover and promotion, and validation
   against stable Zova 2.0.
 
@@ -310,3 +322,42 @@ passed on one Fedora host on 2026-12-23, at `c857925`.
 - [x] Policy presets `read-heavy` and `balanced`: expansion, conflicts, unknown
   names and too few standbys (`TestPolicyPresets`), and the same seed and stored
   record as the explicit fields (`TestPolicyPreset`).
+
+## Phase 14 — Embedded NATS
+
+Design: "Phase 14" in `IMPLEMENTATION_PLAN.md`.
+
+- [x] Three nodes form a JetStream cluster without a separate broker: TLS in both
+  directions, a control stream with three replicas, one node down and back, and a
+  restart of all (`TestEmbeddedCluster`), and as processes
+  (`TestEmbeddedService`).
+- [x] A single managed node (`TestEmbeddedSingleNode`); a node that waits for its
+  peers, or meets one with another password or authority
+  (`TestEmbeddedWaitsForPeers`); refused options (`TestEmbeddedOptions`).
+- [x] A node stops within seconds while its peers' names cannot be looked up
+  (`TestEmbeddedStopDuringLookup`). The NATS server waits up to a minute for such
+  a lookup, so the last containers to stop used to be killed.
+- [x] Three self-contained containers, and the `crash`, `partition`, `netem` and
+  `transaction` drills of `scripts/qualify-cluster.sh` on them.
+- [ ] The `stall` drill on the self-contained containers. It runs only when named,
+  because other programs on the same filesystem hang with it.
+- [ ] Build the image in `deploy/podman/Containerfile`. The drills mount the binary
+  instead.
+- [x] External servers keep passing the race suite.
+- [x] A standby no longer stops applying for a minute when the node that leads its
+  acknowledgement stream goes away and leaves its report unanswered
+  (`TestUnansweredReport`).
+- [ ] An owner's bootstrap refresh has the same exposure: a publish, stream update
+  or purge that gets no reply holds the owner's replication step, and with it
+  confirmations, for up to a minute. Not seen in a test.
+- [x] A transaction record that gets no reply is sent again after five seconds. It
+  used to hold the transaction until its deadline
+  (`TestTransactionUnansweredRecord`).
+- [ ] Decide what to do when an owner dies after the authority chain confirmed a
+  commit and before the commit's envelope was published. No standby holds that
+  commit, so none takes over, and nothing reports why. Seen once in a crash
+  drill. The order of the two steps is older than the embedded server. Options:
+  report it as a status error; let a standby take over without the commit, which
+  loses a commit that readers may have seen; publish before confirming.
+- [ ] Reload certificates without a restart.
+- [ ] Add and remove nodes at runtime.

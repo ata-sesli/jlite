@@ -791,25 +791,8 @@ func (w *Writer) Get(r jlite.ReadRequest) (result jlite.ReadResult, err error) {
 		return result, err
 	}
 	err = w.read(func(db *zova.DB) error {
-		if r.CommitToken != "" {
-			target, err := DecodeToken(r.CommitToken)
-			if err != nil {
-				return err
-			}
-			token, err := db.CommitToken()
-			if err != nil {
-				return TokenError(err)
-			}
-			pos, err := token.Position()
-			if err != nil {
-				return err
-			}
-			if pos.HistoryID != target.HistoryID {
-				return jlite.ErrObsoleteHistory
-			}
-			if pos.K < target.K {
-				return jlite.ErrNotApplied
-			}
+		if err := reached(db, r.CommitToken); err != nil {
+			return err
 		}
 		result, err = ReadLocal(db, w.LiveSchema(), r, w.cfg.Limits)
 		return err
@@ -819,28 +802,32 @@ func (w *Writer) Get(r jlite.ReadRequest) (result jlite.ReadResult, err error) {
 
 // read runs fn on a checked-out read-only handle. The pool opens on first
 // use, after setup that needs the set's only handle, such as enabling
-// replication, is done.
+// replication, is done. It opens again after a store removal closed it, which
+// can happen between opening it here and using it.
 func (w *Writer) read(fn func(*zova.DB) error) error {
 	w.readMu.RLock()
-	opened := w.readers != nil || w.readClosed
-	w.readMu.RUnlock()
-	if !opened {
-		w.readMu.Lock()
-		var err error
-		if w.readers == nil && !w.readClosed {
-			w.readers, err = zova.OpenPool(w.path, zova.PoolOptions{ReadOnly: true})
-		}
-		w.readMu.Unlock()
-		if err != nil {
+	for w.readers == nil && !w.readClosed {
+		w.readMu.RUnlock()
+		if err := w.openReaders(); err != nil {
 			return err
 		}
+		w.readMu.RLock()
 	}
-	w.readMu.RLock()
 	defer w.readMu.RUnlock()
 	if w.readClosed {
 		return jlite.ErrWriterClosed
 	}
 	return WithReader(w.readers, fn)
+}
+
+// openReaders opens the reader pool unless it is open or closed for good.
+func (w *Writer) openReaders() (err error) {
+	w.readMu.Lock()
+	defer w.readMu.Unlock()
+	if w.readers == nil && !w.readClosed {
+		w.readers, err = zova.OpenPool(w.path, zova.PoolOptions{ReadOnly: true})
+	}
+	return err
 }
 
 // WithReader runs fn on a handle checked out of pool.
@@ -853,9 +840,22 @@ func WithReader(pool *zova.Pool, fn func(*zova.DB) error) error {
 }
 
 // ReadLocal serves a read that ValidateRead admitted. known is the schema
-// the caller last saw; a table read uses the one its snapshot holds.
-func ReadLocal(db *zova.DB, known NamespaceSchema, r jlite.ReadRequest, l jlite.Limits) (jlite.ReadResult, error) {
-	if st := ReadMember(r); st.Role != "" && !slices.Contains(known.Stores, st) {
+// the caller last saw. A table read uses the one its snapshot holds, so a
+// schema change committing meanwhile cannot split rows from their names.
+func ReadLocal(db *zova.DB, known NamespaceSchema, r jlite.ReadRequest, l jlite.Limits) (result jlite.ReadResult, err error) {
+	if r.Table == "" {
+		return readMember(db, known, r, l)
+	}
+	err = inRead(db, known, func(_ WriterState, s NamespaceSchema) (err error) {
+		result, err = readMember(db, s, r, l)
+		return err
+	})
+	return result, err
+}
+
+// readMember serves a read from the member it names, under schema s.
+func readMember(db *zova.DB, s NamespaceSchema, r jlite.ReadRequest, l jlite.Limits) (jlite.ReadResult, error) {
+	if st := ReadMember(r); st.Role != "" && !slices.Contains(s.Stores, st) {
 		return jlite.ReadResult{}, fmt.Errorf("%w: unknown %s store %q", jlite.ErrInvalidRequest, st.Role, st.Name)
 	}
 	switch {
@@ -868,29 +868,9 @@ func ReadLocal(db *zova.DB, known NamespaceSchema, r jlite.ReadRequest, l jlite.
 	case r.Table == "":
 		return readRecord(db, r)
 	}
-	return readTable(db, known, r, l)
-}
-
-// readTable reads rows and the schema that names them in one read
-// transaction, so a schema change committing meanwhile cannot split them.
-func readTable(db *zova.DB, known NamespaceSchema, r jlite.ReadRequest, l jlite.Limits) (result jlite.ReadResult, err error) {
-	if err = db.Begin(); err != nil {
-		return result, err
-	}
-	defer func() { err = errors.Join(err, db.Rollback()) }()
-	state, err := ReadState(db)
-	if err != nil {
-		return result, err
-	}
-	s := known
-	if state.Schema != known.raw {
-		if s, err = ParseSchema(state.Schema); err != nil {
-			return result, err
-		}
-	}
 	t, ok := s.Table(r.Table)
 	if !ok {
-		return result, fmt.Errorf("%w: unknown table %q", jlite.ErrInvalidRequest, r.Table)
+		return jlite.ReadResult{}, fmt.Errorf("%w: unknown table %q", jlite.ErrInvalidRequest, r.Table)
 	}
 	if r.Limit != 0 {
 		return queryRows(db, t, r, l)

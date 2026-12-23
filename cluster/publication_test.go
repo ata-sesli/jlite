@@ -200,3 +200,43 @@ func TestTransferRestartAndUncertainPublication(t *testing.T) {
 		t.Fatalf("replaced stream: %v", err)
 	}
 }
+
+// TestUnansweredReport covers a standby whose position report gets no reply,
+// as when the server leading the acknowledgement stream goes away. The
+// report must not hold back the next write. The broker drops every report
+// here by denying the replica's permission to publish it.
+func TestUnansweredReport(t *testing.T) {
+	deny := &server.Permissions{Publish: &server.SubjectPermission{Deny: []string{"jlite.*.ack.>"}}}
+	s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+		Users: []*server.User{{Username: "owner", Password: "password"}, {Username: "replica", Password: "password", Permissions: deny}}})
+	testkit.Check(t, err)
+	go s.Start()
+	t.Cleanup(func() { s.Shutdown(); s.WaitForShutdown() })
+	if !s.ReadyForConnections(5 * time.Second) {
+		t.Fatal("broker startup")
+	}
+	a := testkit.Config().Namespaces[0]
+	a.Policy = jlite.NamespacePolicy{Write: "published"}
+	open := func(node string) *Runtime {
+		o := DefaultNodeOptions()
+		o.Broker.URL, o.Broker.Username, o.Broker.Password, o.Broker.RequestTimeout = s.ClientURL(), node, "password", time.Second
+		cfg := testkit.Config()
+		cfg.NodeID, cfg.Namespaces = node, []jlite.Assignment{a}
+		r, err := OpenRuntime(t.TempDir(), cfg, o)
+		testkit.Check(t, err)
+		t.Cleanup(func() { testkit.Check(t, r.Close()) })
+		return r
+	}
+	owner, replica := open("owner"), open("replica")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	for _, id := range []string{"first", "second", "third"} {
+		w := testkit.Write()
+		w.RequestID, w.Mutations[0].Key = id, id
+		got, err := owner.Write(ctx, w)
+		testkit.Check(t, err)
+		if err = replica.WaitApplied(ctx, a.Namespace, got.CommitToken); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+}

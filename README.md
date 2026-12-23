@@ -1,14 +1,15 @@
 # JLite
 
 JLite runs many Zova databases as one replicated storage system, coordinated
-through NATS JetStream.
+through NATS JetStream. Each node runs its own NATS server inside the JLite
+process, so there is no separate broker to deploy.
 
 Each namespace is one Zova database set with a single owner that takes its
 writes. The owner replicates to read-only standbys through JetStream, and
 ownership can move between nodes without losing confirmed writes. JLite adds
 the parts Zova leaves to the application: placement, durability policies,
 request forwarding, retries, ownership transfer, failover, cross-namespace
-transactions and change feeds.
+transactions and snapshot reads, and change feeds.
 
 > **Experimental.** JLite targets Zova **2.0.0-alpha.1** and has no stable
 > release. Everything beyond a single local owner is experimental and not
@@ -24,12 +25,13 @@ transactions and change feeds.
 - [Replication](#replication)
 - [Ownership](#ownership)
 - [Transactions](#transactions)
+- [Snapshot reads](#snapshot-reads)
 - [Change subscriptions](#change-subscriptions)
 - [Online maintenance](#online-maintenance)
 - [Observability](#observability)
 - [Configuration](#configuration)
 - [CLI](#cli)
-- [Broker permissions](#broker-permissions)
+- [External NATS servers](#external-nats-servers)
 - [Storage and retention](#storage-and-retention)
 - [Current boundaries](#current-boundaries)
 - [Testing](#testing)
@@ -45,7 +47,7 @@ path is `jlite`, so other modules use it through a `replace` directive.
 | Zig | 0.17.x, to build the Zova C library |
 | C compiler, curl | any recent |
 | Zova | commit [`88b643f`](https://github.com/ata-sesli/zova/commit/88b643f0dc537f7a4a9ce569315770db56b96f90) (2.0.0-alpha.1, format 16) |
-| NATS | Go client 1.54.0; test server 2.15.0 |
+| NATS | server 2.15.0 and Go client 1.54.0, built in as Go modules |
 
 ```sh
 sh scripts/setup-zova.sh                       # fetch, verify and build Zova into .local
@@ -110,15 +112,17 @@ fmt.Println(w.Sequence, string(r.Value)) // 1 hello
 ```
 
 Package `jlite` holds configuration, requests, results and errors, with no
-Zova or NATS dependency. Package `jlite/cluster` runs nodes: `OpenRuntime`
-hosts every namespace a configuration assigns to the node.
+Zova or NATS dependency. Package `jlite/cluster` runs nodes and hosts every
+namespace a configuration assigns to them. `OpenRuntime` runs a node on its own
+or on an external broker, and `OpenEmbedded` a node of a cluster with its own
+NATS server.
 
 For a replicated setup, see [Replication](#replication). For a disposable
 cluster, use one of the Podman scripts:
 
 ```sh
 sh scripts/podman-demo.sh build && sh scripts/podman-demo.sh up   # one container
-sh scripts/cluster.sh build && sh scripts/cluster.sh up           # three nodes, three brokers
+sh scripts/cluster.sh build && sh scripts/cluster.sh up           # three nodes
 ```
 
 ## How JLite works
@@ -134,7 +138,7 @@ flowchart LR
         RB["Runtime"]
         SB["Standby: project:alpha<br/>read-only copy"]
     end
-    subgraph JS["NATS JetStream"]
+    subgraph JS["JetStream, run by the nodes' own NATS servers"]
         Control["Control stream<br/>placement, authority"]
         Streams["Per-history streams<br/>bootstrap, envelopes, acks"]
     end
@@ -156,6 +160,10 @@ flowchart LR
 - **Runtime.** One process per node. It hosts the node's namespaces, keeps its
   state in a controller database (`node/control.zova`) and forwards requests
   for namespaces it doesn't own.
+- **NATS server.** Part of each node's process. The nodes' servers form one
+  JetStream cluster that keeps the streams, by default three copies of each,
+  and carries requests between nodes. An
+  [external NATS deployment](#external-nats-servers) can take its place.
 - **Owner.** Batches writes and commits them to Zova. Zova cuts each commit
   into a native replication envelope, which the owner publishes to the
   namespace's envelope stream.
@@ -288,16 +296,15 @@ together or none does, and one rejected mutation rejects them all.
 
 ## Replication
 
-### Two nodes
+### Three nodes
 
-Use a dedicated, authenticated JetStream account. Each node reads its
-credentials from its own environment, never from the cluster file:
-`JLITE_NATS_URL`, `JLITE_NATS_USER` and `JLITE_NATS_PASSWORD`. Use `tls://`
-outside loopback. Go callers set `NodeOptions.Broker`.
+Every node reads the same cluster file. `addresses` says where the nodes'
+embedded NATS servers reach each other. These three run on one machine:
 
 ```json
 {
-  "nodes": ["a", "b"],
+  "nodes": ["a", "b", "c"],
+  "addresses": {"a": "localhost:6222", "b": "localhost:6223", "c": "localhost:6224"},
   "namespaces": [
     {"namespace": "project:alpha", "owner": "a", "replicas": ["b"]}
   ]
@@ -305,8 +312,10 @@ outside loopback. Go callers set `NodeOptions.Broker`.
 ```
 
 ```sh
+export JLITE_CLUSTER_PASSWORD=...           # the same for all nodes
 .local/jlite serve --config cluster.json --node a --data .local/a --socket .local/a.sock
 .local/jlite serve --config cluster.json --node b --data .local/b --socket .local/b.sock
+.local/jlite serve --config cluster.json --node c --data .local/c --socket .local/c.sock
 ```
 
 The owner's first write returns sequence 1. Pass it to the standby's `get` to
@@ -318,10 +327,35 @@ wait until the standby has applied that write:
 ```
 
 The standby starts from a bootstrap export and then follows the envelope
-stream. Any node with a broker connection accepts any request. Writes go to
+stream. Node `c` holds no copy, but any node accepts any request. Writes go to
 the owner. A read uses the node's own copy; it goes to the owner when the node
 holds none or the read policy is `owner`, or
 [to a standby](#reads-from-a-node-without-a-copy) if you allow that.
+
+### Connecting the nodes
+
+- **Password.** `JLITE_CLUSTER_PASSWORD` admits a node's server to the others.
+  Give every node the same one. It is never read from the cluster file.
+- **TLS.** Required unless every address is on loopback. Give each node
+  `--tls-cert`, `--tls-key` and `--tls-ca`. Both ends of a connection present
+  their certificate, so it must name the node's host in `addresses` and allow
+  server and client use. The files are read at startup only.
+- **Port.** Only the port in the node's address must be reachable, and only
+  from the other nodes. Clients can't use the NATS server.
+- **Number of nodes.** Run one node, or three and more. A cluster needs most of
+  its nodes: three survive the loss of one, while two stop when either is down.
+- **First start.** A managed cluster of three or more nodes starts serving once
+  three are up. Later starts need most of them. `serve` waits and says so.
+
+The server keeps its streams in `nats/` in the node's data directory and
+flushes every message to disk before confirming it. `--max-store BYTES` limits
+its size; by default NATS decides from the free disk space.
+
+Every node is fully trusted: one that has the password, and a certificate if TLS
+is on, can read and write all streams. To give nodes separate rights, use
+[external NATS servers](#external-nats-servers).
+
+Go callers pass `cluster.ServerOptions` to `cluster.OpenEmbedded`.
 
 ### Durability and read policies
 
@@ -421,15 +455,13 @@ retry the same request.
 ### Three-node Podman cluster
 
 `scripts/cluster.sh` runs a three-node cluster in rootless Podman: nodes `a`,
-`b` and `c`, each with its own NATS server, forming one JetStream cluster over
-TLS. It provisions a three-replica control stream and serves with
-`--failover-after 10s`. Use it for distributed testing, not for every
-change.
+`b` and `c`, one container each, connected over TLS and serving with
+`--failover-after 10s`. Use it for distributed testing, not for every change.
 
 ```sh
 sh scripts/cluster.sh up                    # owner a, standbys b and c of project:alpha
 sh scripts/cluster.sh ctl a put request-1 greeting hello
-sh scripts/cluster.sh kill a                # also stop, start; isolate, cut, heal for partitions
+sh scripts/cluster.sh kill a                # also stop, start; isolate, heal for partitions
 sh scripts/cluster.sh down                  # keep volumes; reset also removes them
 ```
 
@@ -439,13 +471,13 @@ and checks what clients and the successor see. It needs `jq`.
 | Scenario | Fault | Expected |
 |---|---|---|
 | `crash` | Kill owner `a` while a client sends writes that span main and stores | A standby takes over with every acknowledged write, each of them whole; `a` rejoins as a standby |
-| `partition` | Cut `a`'s broker off the other two | `a` acknowledges nothing; a standby takes over; `a`'s unconfirmed write appears nowhere after healing |
-| `netem` | Delay, jitter and loss on every broker link (`NETEM`) | Writes succeed and the owner stays |
-| `stall` | Throttle `a`'s disk writes until its commits hang | A standby takes over while `a` stays on the broker |
+| `partition` | Cut `a` off the other two | `a` acknowledges nothing; a standby takes over; `a`'s unconfirmed write appears nowhere after healing |
+| `netem` | Delay, jitter and loss on every link between nodes (`NETEM`) | Writes succeed and the owner stays |
+| `stall` | Throttle `a`'s disk writes until its commits hang. Runs only when named: other programs that write to the same filesystem hang too | A standby takes over although `a` still answers |
 | `transaction` | Kill `a` with a transaction on main and every store prepared: after a recorded commit, before a decision, and as a coordinator nobody replaces | The commit is applied by the successor; undecided transactions abort; `a` rejoins |
 
 ```sh
-sh scripts/qualify-cluster.sh               # all five; or name some: crash stall
+sh scripts/qualify-cluster.sh               # all but stall; or name some: crash stall
 ```
 
 ## Ownership
@@ -455,13 +487,15 @@ configuration, and start every node with the same seed file and fresh
 directories.
 
 ```json
-{"cluster_id": "east", "nodes": ["a", "b"],
+{"cluster_id": "east", "nodes": ["a", "b", "c"],
+ "addresses": {"a": "a.example:6222", "b": "b.example:6222", "c": "c.example:6222"},
  "namespaces": [{"namespace": "project:alpha", "owner": "a"}]}
 ```
 
 The node list is an allowlist. Each node registers a random identity in its
 controller. Never clone a controller or run two copies of a node. Keep the
-seed file unchanged after the first start; later placement comes from
+seed file unchanged after the first start, except for `addresses`; later
+placement comes from
 JetStream, and so do [created](#creating-a-namespace) and
 [deleted](#deleting-a-namespace) namespaces.
 
@@ -514,8 +548,8 @@ it to the seed file.
 - `tracking` is part of the namespace here, so every later owner publishes the
   same changes. For a seed namespace each owner reads it from its own file.
 - `restore` names a [backup](#online-maintenance) on the owner.
-- The broker must already permit the namespace's subjects
-  ([Broker permissions](#broker-permissions)); JLite can't grant them. If only the
+- [External NATS servers](#external-nats-servers) must already permit the
+  namespace's subjects; JLite can't grant them. If only the
   data subjects are missing, the call fails after up to a minute but the
   namespace exists. It stays blocked until you grant them.
 
@@ -624,8 +658,8 @@ To read back what a transaction wrote, call `AwaitTransaction`. It returns
 once every participant has applied the commit, and its result carries a commit
 token per namespace (`tokens`). A read of a namespace with its token waits
 until the namespace includes the transaction, on the owner or a standby, as
-after an ordinary write. Each namespace is read on its own; reads of several
-namespaces don't form one snapshot.
+after an ordinary write. Separate reads don't form one snapshot; use a
+[snapshot read](#snapshot-reads) to see several namespaces at one moment.
 
 Each namespace's batch may change the main database, bound stores, or both. The
 transaction holds every member it changes until it completes: those members
@@ -649,6 +683,48 @@ the broker has reported the coordinator absent for the broker request timeout
 (`RequestTimeout`, 5 seconds by default). A coordinator that is only slow or
 silent isn't treated as absent. If it did record a commit just before, that
 commit stands, because the abort is refused.
+
+## Snapshot reads
+
+`Runtime.ReadSnapshot` reads several namespaces as they were at one moment
+between the call and its return. A transfer between two accounts in different
+namespaces shows in both or in neither.
+
+```go
+results, err := node.ReadSnapshot(ctx, []jlite.ReadRequest{
+	{Namespace: "accounts:eu", Key: "alice"},
+	{Namespace: "accounts:us", Key: "bob"},
+})
+```
+
+```sh
+jlite ctl read-snapshot reads.json   # [{"Namespace": "accounts:eu", "Key": "alice"}, ...]
+```
+
+Results come in the order of the reads, which may be of any kind. One call takes
+up to 64 reads of up to 16 namespaces; both limits are provisional.
+
+- A transaction is visible in every namespace read or in none, and a write that
+  began after another had finished never shows without it. A transaction counts
+  as finished once it is applied, so pass the tokens of `AwaitTransaction` to
+  include one.
+- Everything returned is confirmed.
+- Every namespace's owner serves its reads, whatever the read policy says. Each
+  must be reachable. Standbys can't serve snapshot reads.
+- The guarantee covers one call. A write based on its results isn't protected
+  against changes made since.
+
+The call reads every namespace, then asks each owner whether the main database
+and stores it read are unchanged. If something changed, it reads that namespace
+again. It also waits for a transaction that only some of the namespaces have
+applied. When the context ends first, it returns `ErrSnapshotConflict`; without a
+deadline, it stops after the broker request timeout. Members that are written
+all the time therefore make snapshot reads slow or fail.
+
+While leadership of the control stream moves, a broker that was the leader can
+answer for a short time with old records. A snapshot read that asks it can accept
+an owner that was just replaced, and miss writes its successor confirmed. Single
+reads that go to an owner have the same limit.
 
 ## Change subscriptions
 
@@ -715,7 +791,7 @@ trusted address. Every series has a `node` label, and per-namespace series add
 | Area | Series |
 |---|---|
 | Writes | `jlite_writes_total{result}`, `jlite_write_replays_total`, `jlite_writes_forwarded_total`, `jlite_write_conflicts_total`, `jlite_write_conflict_retries_total`, `jlite_write_seconds` |
-| Reads | `jlite_reads_total{target}` (`local`, `standby` or `owner`), `jlite_read_fallbacks_total` |
+| Reads | `jlite_reads_total{target}` (`local`, `standby` or `owner`), `jlite_read_fallbacks_total`, `jlite_snapshot_reads_total{result}` (`succeeded` or `conflict`), `jlite_snapshot_read_retries_total` |
 | Replication | `jlite_producer_lag_bytes`, `jlite_publication_lag`, `jlite_standby_received_lag{standby}`, `jlite_standby_applied_lag{standby}` |
 | Storage | `jlite_disk_bytes`, `jlite_free_bytes`, `jlite_retained_history_bytes`, `jlite_transport_bytes` |
 | Bootstrap | `jlite_bootstraps_total`, `jlite_bootstrap_bytes_total`, `jlite_bootstrap_seconds`, `jlite_bootstrap_verification_failures_total` |
@@ -735,6 +811,7 @@ Unknown fields are rejected.
 | Field | Meaning |
 |---|---|
 | `nodes` | Allowed node names |
+| `addresses` | `host:port` of each node's embedded NATS server; needed with two or more nodes, unless they use external servers |
 | `cluster_id` | Opt in to managed placement; omit for a static cluster |
 | `namespaces[].namespace`, `owner`, `replicas` | Placement: owner and standbys |
 | `namespaces[].policy` | `preset`, `read`, `read_from`, `write`, `required_standbys`, `timeout_ms`; the initial policy in a managed cluster |
@@ -757,6 +834,7 @@ retry-open`.
 ```text
 jlite serve [--config FILE] [--node NAME] [--data DIR] [--socket PATH]
             [--metrics-addr ADDR] [--failover-after DURATION]
+            [--tls-cert FILE --tls-key FILE --tls-ca FILE] [--max-store BYTES]
 jlite provision-control --config FILE --node NAME
 jlite ctl [--socket PATH] [--namespace NS] COMMAND
 ```
@@ -764,7 +842,7 @@ jlite ctl [--socket PATH] [--namespace NS] COMMAND
 | Group | `ctl` commands |
 |---|---|
 | Records | `put REQUEST-ID KEY VALUE`, `delete REQUEST-ID KEY`, `get KEY [MIN-SEQUENCE]` |
-| Requests | `write FILE`, `read FILE`, `search LIMIT FILE` (`-` reads stdin) |
+| Requests | `write FILE`, `read FILE`, `read-snapshot FILE`, `search LIMIT FILE` (`-` reads stdin) |
 | Waits | `wait-received TOKEN`, `wait-applied TOKEN` |
 | Inspection | `namespaces`, `status`, `metrics`, `placement`, `schema` |
 | Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby`, `change-policy FILE REV`, `create-namespace FILE`, `delete-namespace REV` |
@@ -785,7 +863,22 @@ echo '{"request_id":"u1","mutations":[{"operation":"insert","table":"users","row
 echo '{"Table":"users","Where":{"name":"Ada"},"Limit":10}' | jlite ctl --namespace project:alpha read -
 ```
 
-## Broker permissions
+## External NATS servers
+
+A node uses NATS servers you run yourself when `JLITE_NATS_URL` is set, together
+with `JLITE_NATS_USER` and `JLITE_NATS_PASSWORD`. It then starts no server of
+its own and ignores `addresses` and the TLS flags. Go callers set
+`NodeOptions.Broker` and call `OpenRuntime`. Choose this to share an existing
+NATS deployment, or to limit what each node may do.
+
+- Use a dedicated, authenticated JetStream account, and `tls://` outside
+  loopback.
+- Transactions, switchover and failover need a control stream with three
+  replicas. Create it before the first node starts:
+  `jlite provision-control --config FILE --node NAME`, as a principal allowed to
+  create streams. Embedded servers do this themselves.
+- The repository's failure drills no longer cover this mode. The race suite
+  still does.
 
 JLite relies on broker ACLs to tell nodes apart, and it doesn't install them.
 Give each node its own principal and scope its grants per namespace and
@@ -836,7 +929,8 @@ Plan disk space for:
 
 - **The owner:** a full copy of the namespace during an export, plus its
   archive.
-- **The broker:** room for two exports at once.
+- **Every NATS server,** embedded or external: room for two exports of each
+  namespace at once. Embedded servers share the node's disk.
 - **A standby:** a bootstrap up to half its free disk space, because the
   download and its extracted copy coexist. A standby short of space reports
   it and retries.
@@ -865,12 +959,18 @@ restored.
   file or serving reads from it.
 - **Failure detection is limited.** Automatic failover replaces an owner that
   is absent from the broker or whose commit has hung. A whole process that
-  hangs while its broker connection stays open is noticed only once the
-  broker drops the connection.
-- **Trust model.** Nodes, operators and broker principals are trusted. The
-  control stream orders records but doesn't authenticate their contents.
-- **One writer per namespace.** No multi-owner writes, and no cross-namespace
-  reads at one snapshot.
+  hangs freezes its NATS server too, and is noticed only once the other nodes
+  drop their connections to it.
+- **Failover can stay out.** If an owner dies in the short time between
+  confirming a commit and publishing it to the standbys, no standby has that
+  commit. None takes over, and no error says so. The namespace waits until its
+  owner is back.
+- **Trust model.** Nodes, operators and broker principals are trusted, and
+  embedded servers don't tell nodes apart. The control stream orders records
+  but doesn't authenticate their contents.
+- **One writer per namespace.** No multi-owner writes.
+- **Snapshot reads** need every owner and can fail under constant writes. They
+  can accept a replaced owner while control stream leadership moves.
 - **Transactions** admit one outstanding transaction per member (main or a
   store), and up to eight per namespace. One that changes several members closes
   all of them to ordinary writes until it completes. An undecided transaction
@@ -898,7 +998,7 @@ sh scripts/go.sh test -race -count=1 ./...
 ```
 
 The race suite starts its own JetStream servers, including three-broker
-clusters for qualification tests, and takes about eleven minutes. Two tests are
+clusters for qualification tests, and takes about fifteen minutes. Two tests are
 opt-in, and one has a longer form:
 
 - `TestFailureDiskExhaustion` needs a small dedicated file system, named by

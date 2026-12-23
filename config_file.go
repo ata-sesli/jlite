@@ -10,9 +10,11 @@ import (
 )
 
 type configFile struct {
-	ClusterID  string       `json:"cluster_id"`
-	Nodes      []string     `json:"nodes"`
-	Namespaces []Assignment `json:"namespaces"`
+	ClusterID string   `json:"cluster_id"`
+	Nodes     []string `json:"nodes"`
+	// Addresses is where the nodes' embedded servers reach each other.
+	Addresses  map[string]string `json:"addresses"`
+	Namespaces []Assignment      `json:"namespaces"`
 	Limits     struct {
 		MaxKeyBytes        *int    `json:"max_key_bytes"`
 		MaxValueBytes      *int    `json:"max_value_bytes"`
@@ -37,7 +39,7 @@ func ParseConfig(data []byte, node string) (Config, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return Config{}, fmt.Errorf("%w: trailing data", ErrInvalidConfig)
 	}
-	c := Config{ClusterID: f.ClusterID, NodeID: node, Nodes: f.Nodes, Namespaces: f.Namespaces, Limits: DefaultLimits()}.Normalized()
+	c := Config{ClusterID: f.ClusterID, NodeID: node, Nodes: f.Nodes, Addresses: f.Addresses, Namespaces: f.Namespaces, Limits: DefaultLimits()}.Normalized()
 	for _, limit := range []struct {
 		from *int
 		to   *int

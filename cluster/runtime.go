@@ -26,6 +26,7 @@ type Runtime struct {
 	drains        map[string]*namespaceDrain
 	inflight      map[string]int // admitted writes by namespace
 	cluster       *cluster
+	server        *embeddedServer // nil with an external broker
 	rpc           forwardRPC
 	routes        readRoutes
 	dir           string
@@ -65,10 +66,10 @@ type Runtime struct {
 // that fails to open is reported by Status and rejects requests; it does not
 // prevent the others from starting and can be retried with RetryOpen.
 func OpenRuntime(dir string, cfg jlite.Config, o NodeOptions) (*Runtime, error) {
-	return openRuntime(dir, cfg, o, false)
+	return openRuntime(context.Background(), dir, cfg, o, nil, false)
 }
 
-func openRuntime(dir string, cfg jlite.Config, o NodeOptions, manualTx bool) (*Runtime, error) {
+func openRuntime(ctx context.Context, dir string, cfg jlite.Config, o NodeOptions, embedded *ServerOptions, manualTx bool) (*Runtime, error) {
 	start := time.Now()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -77,14 +78,22 @@ func openRuntime(dir string, cfg jlite.Config, o NodeOptions, manualTx bool) (*R
 	if o.FailoverAfter < 0 || o.FailoverAfter > 0 && cfg.ClusterID == "" {
 		return nil, fmt.Errorf("%w: failover needs a managed cluster and a positive delay", jlite.ErrInvalidConfig)
 	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	var srv *embeddedServer
+	if embedded != nil {
+		if srv, err = newServer(serverDir(dir), cfg, *embedded); err != nil {
+			return nil, err
+		}
+		// start picks the port.
+		o.Broker = jlite.ConnectionOptions{URL: "nats://127.0.0.1", Username: srv.user, Password: srv.password, RequestTimeout: o.Broker.RequestTimeout}
+	}
 	if cfg.ClusterID != "" {
 		if err := transfer.ValidateConnectionOptions(o.Broker); err != nil {
 			return nil, err
 		}
-	}
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, err
 	}
 	for _, a := range cfg.Namespaces {
 		if a.Hosts(cfg.NodeID) && len(a.Replicas) != 0 {
@@ -102,17 +111,24 @@ func openRuntime(dir string, cfg jlite.Config, o NodeOptions, manualTx bool) (*R
 	}
 	r := &Runtime{stop: make(chan struct{}), dir: dir, options: o, controller: c, cfg: cfg, nodes: map[string]*Node{}, failed: map[string]error{}, refused: map[string]time.Time{}, metrics: &metrics{}}
 	r.options.writerMetrics = &r.metrics.writer
+	r.server = srv
 	defer func() { r.metrics.open.Store(int64(time.Since(start))) }()
 	if r.forwarding() {
 		if err = transfer.ValidateConnectionOptions(o.Broker); err != nil {
 			return nil, errors.Join(err, c.close())
+		}
+		if srv != nil {
+			if err = srv.start(ctx); err != nil {
+				return nil, errors.Join(err, r.Close())
+			}
+			r.options.Broker.URL = srv.nats.ClientURL()
 		}
 		r.startRPC()
 	}
 	if cfg.ClusterID != "" {
 		r.manualTx = manualTx
 		r.cluster = &cluster{}
-		if err = r.startManaged(); err != nil {
+		if err = r.startManaged(ctx); err != nil {
 			return nil, errors.Join(err, r.Close())
 		}
 		return r, nil
@@ -406,5 +422,9 @@ func (r *Runtime) close() error {
 		}
 	}
 	wg.Wait()
+	if r.server != nil {
+		// The controller's lock also guards the server's directory.
+		r.server.stop()
+	}
 	return errors.Join(append(errs, r.controller.close())...)
 }

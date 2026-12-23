@@ -28,11 +28,12 @@ type command struct {
 	// Subscription and Table name a change subscription.
 	Subscription string `json:"subscription,omitempty"`
 	Table        string `json:"table,omitempty"`
-	// Write is set by "write", Read by "read", Searches and Limit by
-	// "search", Tables by "change-schema" and Stores by "add-stores" and
-	// "remove-stores".
+	// Write is set by "write", Read by "read", Snapshot by "read-snapshot",
+	// Searches and Limit by "search", Tables by "change-schema" and Stores
+	// by "add-stores" and "remove-stores".
 	Write    *jlite.WriteRequest `json:"write,omitempty"`
 	Read     *jlite.ReadRequest  `json:"read,omitempty"`
+	Snapshot []jlite.ReadRequest `json:"snapshot,omitempty"`
 	Searches []jlite.ReadRequest `json:"searches,omitempty"`
 	Limit    int                 `json:"limit,omitempty"`
 	Tables   []jlite.TableSpec   `json:"tables,omitempty"`
@@ -65,6 +66,8 @@ type response struct {
 	Namespaces []jlite.NodeStatus `json:"namespaces,omitempty"`
 	// Metrics is set only by the "metrics" operation.
 	Metrics *jlite.Metrics `json:"metrics,omitempty"`
+	// Snapshot is set by "read-snapshot".
+	Snapshot []jlite.ReadResult `json:"snapshot,omitempty"`
 	// Matches is set by "search".
 	Matches []jlite.VectorMatch `json:"matches,omitempty"`
 	// Schema is set by "schema", SchemaChange by "change-schema",
@@ -140,6 +143,11 @@ func applyNodeCommand(ctx context.Context, n *cluster.Runtime, c command) (respo
 		wait, cancel := context.WithTimeout(ctx, readWait)
 		defer cancel()
 		r.Matches, err = n.SearchVectors(wait, c.Searches, c.Limit)
+	case "read-snapshot":
+		// Each read names its namespace.
+		wait, cancel := context.WithTimeout(ctx, readWait)
+		defer cancel()
+		r.Snapshot, err = n.ReadSnapshot(wait, c.Snapshot)
 	default:
 		return r, false
 	}

@@ -332,9 +332,7 @@ func (n *Node) applyNext(ctx context.Context) (bool, error) {
 	// Report native receipt independently of application. A failed report
 	// must not stop application or the later cumulative report.
 	if l.policy.Write == "replicated" {
-		reportCtx, cancel := context.WithTimeout(ctx, l.broker.RequestTimeout)
-		_ = l.report(reportCtx)
-		cancel()
+		_ = l.report(ctx)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()

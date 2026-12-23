@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"jlite"
 	"jlite/cluster"
 )
 
@@ -27,7 +30,7 @@ func serve(ctx context.Context, s serveOptions) error {
 	if err != nil {
 		return err
 	}
-	n, err := cluster.OpenRuntime(s.data, cfg, o)
+	n, err := open(ctx, s, cfg, o)
 	if err != nil {
 		return err
 	}
@@ -45,6 +48,39 @@ func serve(ctx context.Context, s serveOptions) error {
 	}
 	err = serveSocket(ctx, s.socket, n)
 	return errors.Join(err, n.Close())
+}
+
+// open runs the node with a NATS server of its own, unless JLITE_NATS_URL
+// names an external broker or the node has no others to talk to.
+func open(ctx context.Context, s serveOptions, cfg jlite.Config, o cluster.NodeOptions) (*cluster.Runtime, error) {
+	if o.Broker.URL != "" || cfg.ClusterID == "" && len(cfg.Nodes) == 1 {
+		return cluster.OpenRuntime(s.data, cfg, o)
+	}
+	t, err := peerTLS(s)
+	if err != nil {
+		return nil, err
+	}
+	return cluster.OpenEmbedded(ctx, s.data, cfg, o, cluster.ServerOptions{
+		Password: os.Getenv("JLITE_CLUSTER_PASSWORD"), TLS: t, MaxStore: s.maxStore,
+		Log: func(format string, args ...any) { fmt.Fprintf(os.Stderr, "nats: "+format+"\n", args...) },
+	})
+}
+
+// peerTLS loads the certificate files, or returns nil when none is named.
+func peerTLS(s serveOptions) (*tls.Config, error) {
+	if s.tlsCert == "" && s.tlsKey == "" && s.tlsCA == "" {
+		return nil, nil
+	}
+	pair, err := tls.LoadX509KeyPair(s.tlsCert, s.tlsKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: --tls-cert and --tls-key: %v", jlite.ErrInvalidConfig, err)
+	}
+	ca, err := os.ReadFile(s.tlsCA)
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		return nil, fmt.Errorf("%w: --tls-ca needs a PEM certificate: %v", jlite.ErrInvalidConfig, err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: roots}, nil
 }
 
 func serveSocket(ctx context.Context, path string, n *cluster.Runtime) error {

@@ -62,10 +62,10 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 			continue
 		}
 		// A file no bind kept holds nothing: create it anew.
-		if err = os.Remove(StorePath(w.path, st)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err = os.Remove(StorePath(w.path, st, target.Version)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return result, false, err
 		}
-		if err = createStore(w.db, w.path, st); err != nil {
+		if err = createStore(w.db, w.path, st, target.Version); err != nil {
 			return result, false, fmt.Errorf("bind %s store %q: %w", st.Role, st.Name, err)
 		}
 	}
@@ -92,10 +92,9 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 // RemoveStores unbinds the stores of stores the schema has, then commits the
 // next schema version without them. Each store's writer finishes its
 // accepted writes and closes first. Zova leaves the owner's file beside
-// main; the next open deletes it, and AddStores replaces it should the
-// store be added back first. An
-// unbind that the commit did not follow leaves the store in the schema but
-// unbound, taking no writes; the next try commits.
+// main and the next open deletes it. An unbind that the commit did not
+// follow leaves the store in the schema but unbound, taking no writes; the
+// next try commits.
 func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResult, changed bool, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -136,11 +135,13 @@ func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResu
 				return result, false, err
 			}
 		}
-		if !slices.ContainsFunc(bound, func(e zova.StoreEntry) bool { return e.Role == storeRoles[st.Role] && e.Name == st.Name }) {
-			continue
+		if slices.ContainsFunc(bound, func(e zova.StoreEntry) bool { return e.Role == storeRoles[st.Role] && e.Name == st.Name }) {
+			if err = w.db.UnbindNamedStore(storeRoles[st.Role], st.Name); err != nil {
+				return result, false, fmt.Errorf("unbind %s store %q: %w", st.Role, st.Name, err)
+			}
 		}
-		if err = w.db.UnbindNamedStore(storeRoles[st.Role], st.Name); err != nil {
-			return result, false, fmt.Errorf("unbind %s store %q: %w", st.Role, st.Name, err)
+		if err = w.detachStore(st); err != nil {
+			return result, false, fmt.Errorf("detach %s store %q: %w", st.Role, st.Name, err)
 		}
 	}
 	target := current.next(kept, current.Tables)
@@ -151,6 +152,38 @@ func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResu
 		return result, false, err
 	}
 	return w.installSchema(target)
+}
+
+// detachStore makes the writer's other handles let go of the unbound store
+// st. A handle detaches one when it next begins a transaction, which an idle
+// handle never does, and Zova refuses the next unbind on a replicated set
+// while any handle has the last one's file. Reads that run finish first; the
+// next one opens the reader pool again. The caller holds w.mu.
+func (w *Writer) detachStore(st jlite.StoreSpec) error {
+	w.readMu.Lock()
+	var err error
+	if w.readers != nil {
+		err = w.readers.Close()
+		w.readers = nil
+	}
+	w.readMu.Unlock()
+	for _, c := range w.writers()[1:] {
+		c.mu.Lock()
+		if c.db != nil {
+			if v := c.views[st]; v != nil {
+				c.clearStmts()
+				err = errors.Join(err, v.view.Close())
+				delete(c.views, st)
+			}
+			if e := c.db.Begin(); e != nil {
+				err = errors.Join(err, e)
+			} else {
+				err = errors.Join(err, c.db.Rollback())
+			}
+		}
+		c.mu.Unlock()
+	}
+	return err
 }
 
 // ChangeSchema moves the namespace to tables. changed reports whether the

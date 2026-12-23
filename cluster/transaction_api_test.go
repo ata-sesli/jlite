@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
 	"jlite/internal/testkit"
@@ -56,6 +59,69 @@ func awaitComplete(t *testing.T, r *Runtime, id string) jlite.TransactionResult 
 			t.Fatalf("incomplete: %+v", result)
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+}
+
+// lostRecords loses the first try of every transaction record: the request on
+// its way to the stream, or with stored set, the stream's reply.
+type lostRecords struct {
+	jetstream.JetStream
+	stored bool
+	mu     sync.Mutex
+	seen   map[string]bool
+}
+
+func (l *lostRecords) Publish(ctx context.Context, subject string, data []byte, o ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	l.mu.Lock()
+	first := strings.HasPrefix(subject, txPrefix) && !l.seen[string(data)]
+	l.seen[string(data)] = true
+	l.mu.Unlock()
+	if !first {
+		return l.JetStream.Publish(ctx, subject, data, o...)
+	}
+	if l.stored {
+		if _, err := l.JetStream.Publish(ctx, subject, data, o...); err != nil {
+			return nil, err
+		}
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A record that gets no reply, as when the server leading the decision stream
+// freezes, is sent again instead of holding the transaction until its
+// deadline. One that was stored after all is not stored twice.
+func TestTransactionUnansweredRecord(t *testing.T) {
+	o, _ := threeBrokers(t)
+	replicatedControl(t, o, txConfig("owner"))
+	txWorkerOff = false
+	a := managedOpen(t, t.TempDir(), txConfig("owner"), o)
+	b := managedOpen(t, t.TempDir(), txConfig("other"), o)
+	testkit.Check(t, a.ProvisionTransactions(t.Context()))
+	js, err := a.controlBroker(t.Context())
+	testkit.Check(t, err)
+	for name, stored := range map[string]bool{"request": false, "reply": true} {
+		t.Run(name, func(t *testing.T) {
+			awaitFree(t, a, "alpha")
+			awaitFree(t, b, "beta")
+			a.cluster.mu.Lock()
+			a.cluster.js = &lostRecords{JetStream: js, stored: stored, seen: map[string]bool{}}
+			a.cluster.mu.Unlock()
+			// a loses its first record, its vote and its decision once each.
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			result, err := a.Transact(ctx, txRequest(jlite.NewTransactionID(), name))
+			if err != nil || result.Decision != txCommit {
+				t.Fatalf("%+v %v", result, err)
+			}
+			awaitComplete(t, a, result.ID)
+			for namespace, r := range map[string]*Runtime{"alpha": a, "beta": b} {
+				v, err := r.Get(jlite.ReadRequest{Namespace: namespace, Key: "key"})
+				if err != nil || string(v.Value) != name {
+					t.Fatalf("%s: %+v %v", namespace, v, err)
+				}
+			}
+		})
 	}
 }
 

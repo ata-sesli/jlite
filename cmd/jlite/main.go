@@ -37,6 +37,8 @@ const usage = "usage: jlite serve|ctl|provision-control"
 type serveOptions struct {
 	data, socket, config, node, metricsAddr string
 	failoverAfter                           time.Duration
+	tlsCert, tlsKey, tlsCA                  string
+	maxStore                                int64
 }
 
 func run(ctx context.Context, args []string) error {
@@ -51,6 +53,10 @@ func run(ctx context.Context, args []string) error {
 	f.StringVar(&s.config, "config", "", "cluster configuration file; the built-in demo when empty")
 	f.StringVar(&s.metricsAddr, "metrics-addr", "", "serve: address for a Prometheus /metrics endpoint; none when empty")
 	f.DurationVar(&s.failoverAfter, "failover-after", 0, "serve: take over a namespace whose owner has been unreachable this long, when nominated; off when zero")
+	f.StringVar(&s.tlsCert, "tls-cert", "", "serve: PEM file with this node's certificate for its embedded NATS server")
+	f.StringVar(&s.tlsKey, "tls-key", "", "serve: PEM file with the certificate's private key")
+	f.StringVar(&s.tlsCA, "tls-ca", "", "serve: PEM file with the authority of all nodes' certificates")
+	f.Int64Var(&s.maxStore, "max-store", 0, "serve: bytes the embedded NATS server may store; from the free disk space when zero")
 	var c command
 	f.StringVar(&c.Namespace, "namespace", "", "ctl: target namespace; optional when the node hosts one")
 	f.StringVar(&c.CommitToken, "token", "", "ctl: minimum native commit token for get")
@@ -82,7 +88,7 @@ func run(ctx context.Context, args []string) error {
 	return errors.New(usage)
 }
 
-// brokerOptions connects to the broker that JLITE_NATS_URL,
+// brokerOptions connects to the external broker, if any, that JLITE_NATS_URL,
 // JLITE_NATS_USER and JLITE_NATS_PASSWORD name.
 func brokerOptions() jlite.ConnectionOptions {
 	o := cluster.DefaultNodeOptions().Broker

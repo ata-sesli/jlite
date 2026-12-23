@@ -64,7 +64,10 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 				p.Rejected = true
 				return nil
 			}
-			h = txHold{Key: d.key(), Database: status.DatabaseID, History: status.HistoryID, Revision: n.link.revision, Members: members}
+			h = txHold{Key: d.key(), Database: status.DatabaseID, History: status.HistoryID, Revision: n.link.revision, Members: members, Parts: map[string][]jlite.StoreSpec{}}
+			for _, part := range d.Parts {
+				h.Parts[part.Placement.Namespace] = jlite.WriteRequest{Mutations: part.Mutations}.Members()
+			}
 			hs, i = append(hs, h), len(hs)
 			if err = c.setHolds(name, hs); err != nil {
 				w.SetHeldLocked(false)
@@ -84,16 +87,19 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 				return err
 			}
 			w.SetHeldLocked(false)
+			n.clearTx(h.Key)
 			// Wake a schema change or index build waiting for the hold.
 			n.writer.Signal()
 			return nil
 		}
 		if d.Decision == "" {
+			n.setTx(h.Key, txState{Parts: h.Parts})
 			token, rejected, err := w.PrepareLocked(d.ID, p.Mutations, p.History)
 			switch {
 			case err != nil:
 			case rejected:
 				p.Rejected = true
+				n.clearTx(h.Key)
 			default:
 				p.PrepareToken = token
 			}
@@ -107,9 +113,13 @@ func (t *txSite) local(d txRecord, p *txPart, n *Node, status jlite.NodeStatus) 
 		default:
 			return engine.ErrTxInvariant
 		}
+		n.setTx(h.Key, txState{Parts: h.Parts, Resolving: true})
 		token, err := w.ResolveLocked(d.ID, decision, p.PrepareToken != "", p.History)
 		if err == nil {
 			p.ResolutionToken, p.Resolved = token, true
+			n.clearTx(h.Key)
+			// Wake a snapshot read waiting for the resolution.
+			n.writer.Signal()
 		}
 		return err
 	})

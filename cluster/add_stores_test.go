@@ -35,7 +35,7 @@ func TestAddStores(t *testing.T) {
 	main, err := namespacePath(dir, ns, false)
 	testkit.Check(t, err)
 	archive := jlite.StoreSpec{Role: "object", Name: "archive"}
-	testkit.Check(t, os.WriteFile(engine.StorePath(main, archive), []byte("partial"), 0600))
+	testkit.Check(t, os.WriteFile(engine.StorePath(main, archive, 1), []byte("partial"), 0600))
 
 	add := []jlite.StoreSpec{{Role: "graph"}, {Role: "object", Name: "media"}, archive}
 	res, err := r.AddStores(ctx, ns, add)

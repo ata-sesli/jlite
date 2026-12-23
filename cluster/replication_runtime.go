@@ -261,6 +261,8 @@ func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) 
 			return nil, errors.Join(err, l.close())
 		}
 		l.base.Replicas = s.CachedInfo().Config.Replicas
+	} else if r.server != nil {
+		l.base.Replicas = r.server.replicas
 	}
 	if a.Owner == r.cfg.NodeID {
 		n.status.Role = "owner"

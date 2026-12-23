@@ -18,10 +18,12 @@ import (
 
 // Only a durable local interlock. A row never authorizes commit or abort.
 // Members names the members the transaction holds; the zero StoreSpec is main.
+// Parts names the members it writes in every namespace, for snapshot reads.
 type txHold struct {
 	Key, Database, History string
 	Revision               uint64
 	Members                []jlite.StoreSpec
+	Parts                  map[string][]jlite.StoreSpec
 }
 
 func (c *controller) txValue(key string) (value string, err error) {
@@ -123,9 +125,11 @@ func (n *Node) checkPrepared(hs []txHold) error {
 		}
 		for _, p := range prepared {
 			key := hex.EncodeToString(p.XID[:])
-			if !p.Installed || !slices.ContainsFunc(hs, func(h txHold) bool { return h.Key == key }) {
+			i := slices.IndexFunc(hs, func(h txHold) bool { return h.Key == key })
+			if !p.Installed || i < 0 {
 				return engine.ErrTxInvariant
 			}
+			n.setTx(key, txState{Parts: hs[i].Parts})
 		}
 		return nil
 	})

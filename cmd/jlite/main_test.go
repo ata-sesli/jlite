@@ -192,6 +192,18 @@ func TestControlRowsStoresSearchAndSchema(t *testing.T) {
 	if err != nil || reply.Error != "" || len(reply.Matches) != 2 || reply.Matches[0].Namespace != "alpha" || reply.Matches[1].ID != "beta1" {
 		t.Fatalf("search: %+v %v", reply, err)
 	}
+	reads := `[{"Namespace":"beta","Store":"default","Collection":"docs","Key":"beta1"},{"Namespace":"alpha","Table":"users","PrimaryKey":{"id":1}}]`
+	if err := ctl("read-snapshot", file("snapshot.json", reads)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := command{Operation: "read-snapshot"}
+	if err := json.Unmarshal([]byte(reads), &snapshot.Snapshot); err != nil {
+		t.Fatal(err)
+	}
+	reply, err = requestSocket(socket, snapshot)
+	if err != nil || reply.Error != "" || len(reply.Snapshot) != 2 || len(reply.Snapshot[0].Vector) != 2 || string(reply.Snapshot[1].Row["name"]) != `"Ada"` {
+		t.Fatalf("snapshot: %+v %v", reply, err)
+	}
 	if err := ctl("change-schema", file("tables.json", `[{"name":"people","from":"users","primary_key":["id"],"columns":[{"name":"id","type":"integer"},{"name":"full_name","from":"name","type":"text"}]}]`)); err != nil {
 		t.Fatal(err)
 	}
@@ -286,6 +298,7 @@ func TestParseCtl(t *testing.T) {
 		"sequence":      {[]string{"get", "k", "x"}, command{}, "invalid minimum sequence"},
 		"arity":         {[]string{"status", "extra"}, command{}, "invalid control arguments"},
 		"file":          {[]string{"write", stores}, command{}, "invalid write JSON"},
+		"snapshot file": {[]string{"read-snapshot", stores}, command{}, "invalid snapshot JSON"},
 		"policy file":   {[]string{"change-policy", stores, "7"}, command{}, "invalid policy JSON"},
 		"create file":   {[]string{"create-namespace", stores}, command{}, "invalid namespace JSON"},
 		"policy rev":    {[]string{"change-policy", policy, "0"}, command{}, "invalid assignment revision"},

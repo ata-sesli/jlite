@@ -34,6 +34,10 @@ type ReadMetrics struct {
 	// elsewhere answered and Owner those sent to the owner. Fallbacks
 	// counts the ones among Owner that a standby could not serve first.
 	Local, Standby, Owner, Fallbacks uint64
+	// Snapshots counts ReadSnapshot calls that succeeded and
+	// SnapshotConflicts those that ended in ErrSnapshotConflict.
+	// SnapshotRetries counts the further rounds of both.
+	Snapshots, SnapshotConflicts, SnapshotRetries uint64
 }
 
 // BootstrapMetrics count standby bootstraps installed on this node.
@@ -140,6 +144,9 @@ func (m Metrics) WritePrometheus(w io.Writer) error {
 	p.counters("jlite_reads_total", "Reads by this node's callers, by the node they went to.", "target",
 		[]string{"local", "standby", "owner"}, []uint64{m.Reads.Local, m.Reads.Standby, m.Reads.Owner})
 	p.counter("jlite_read_fallbacks_total", "Reads sent to the owner after a standby could not serve them.", m.Reads.Fallbacks)
+	p.counters("jlite_snapshot_reads_total", "Snapshot reads by this node's callers, by result.", "result",
+		[]string{"succeeded", "conflict"}, []uint64{m.Reads.Snapshots, m.Reads.SnapshotConflicts})
+	p.counter("jlite_snapshot_read_retries_total", "Rounds snapshot reads repeated because something changed.", m.Reads.SnapshotRetries)
 
 	p.counter("jlite_bootstraps_total", "Standby bootstraps installed.", m.Bootstrap.Completed)
 	p.counter("jlite_rebootstraps_total", "Bootstraps that replaced a running standby's copy.", m.Bootstrap.Rebootstraps)

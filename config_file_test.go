@@ -50,3 +50,25 @@ func TestParseConfigRejectsInvalidFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigAddresses(t *testing.T) {
+	file := func(addresses string) []byte {
+		return []byte(`{"nodes":["a","b"],"addresses":` + addresses + `}`)
+	}
+	c, err := jlite.ParseConfig(file(`{"a":"a.example:6222","b":"[::1]:6223"}`), "a")
+	if err != nil || c.Addresses["a"] != "a.example:6222" || c.Addresses["b"] != "[::1]:6223" {
+		t.Fatalf("addresses: %v %v", c.Addresses, err)
+	}
+	for name, addresses := range map[string]string{
+		"missing node": `{"a":"a.example:6222"}`,
+		"unknown node": `{"a":"a.example:6222","b":"b.example:6222","c":"c.example:6222"}`,
+		"no port":      `{"a":"a.example","b":"b.example:6222"}`,
+		"no host":      `{"a":":6222","b":"b.example:6222"}`,
+		"bad port":     `{"a":"a.example:70000","b":"b.example:6222"}`,
+		"shared":       `{"a":"a.example:6222","b":"a.example:6222"}`,
+	} {
+		if _, err := jlite.ParseConfig(file(addresses), "a"); !errors.Is(err, jlite.ErrInvalidConfig) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

@@ -383,3 +383,95 @@ func TestObjectStreamAndChunkCleanup(t *testing.T) {
 		t.Fatal("object changed after chunk cleanup")
 	}
 }
+
+// A store removed and added back under its old name is a new, empty store
+// to every handle opened before, also when nothing was read in between.
+func TestStoreAddedBack(t *testing.T) {
+	w, write := spanWriter(t)
+	write("before", spanPut("old")...)
+	media := []jlite.StoreSpec{{Role: "object", Name: "media"}}
+	reads := spanReads("old")
+	for _, r := range reads {
+		_, err := w.Get(r)
+		testkit.Check(t, err)
+	}
+	_, _, err := w.RemoveStores(media)
+	testkit.Check(t, err)
+	_, _, err = w.AddStores(media)
+	testkit.Check(t, err)
+	for i, r := range reads {
+		got, err := w.Get(r)
+		if err != nil || got.Found != (i != 1) {
+			t.Fatalf("read %d after the store was added back: found %v, %v", i, got.Found, err)
+		}
+	}
+	write("after", spanPut("new")...)
+	checkSpan(t, w, "new", true)
+	path, cfg := w.path, w.cfg
+	testkit.Check(t, w.Close())
+	w, err = OpenWriter(path, "project:alpha", cfg, jlite.DefaultWriterOptions(), nil, false)
+	testkit.Check(t, err)
+	defer func() { testkit.Check(t, w.Close()) }()
+	checkSpan(t, w, "new", true)
+}
+
+// Handles that stay idle after a removal, such as the readers of a past burst
+// and the writers of other stores, don't hold up the next one. A replicated
+// set lets go of a removed store's file only when no handle has it attached.
+func TestRemoveStoresIdleHandles(t *testing.T) {
+	w, _ := txNamespace(t)
+	read := func() {
+		t.Helper()
+		_, err := w.Get(jlite.ReadRequest{Namespace: w.namespace, Key: "none"})
+		testkit.Check(t, err)
+	}
+	for _, st := range w.LiveSchema().Stores {
+		_, err := w.storeWriter(st)
+		testkit.Check(t, err)
+	}
+	_, err := w.spanWriter()
+	testkit.Check(t, err)
+	read()
+	stores := w.LiveSchema().Stores
+	if len(stores) < 3 {
+		t.Fatalf("stores %v", stores)
+	}
+	for _, remove := range [][]jlite.StoreSpec{stores[:2], stores[2:3]} {
+		_, _, err = w.RemoveStores(remove)
+		testkit.Check(t, err)
+		read()
+	}
+}
+
+// A read that finds the reader pool closed by a store removal opens it again,
+// however the two interleave.
+func TestReadDuringStoreRemoval(t *testing.T) {
+	w, _ := txNamespace(t)
+	stop, done := make(chan struct{}), make(chan error, 4)
+	for range cap(done) {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					done <- nil
+					return
+				default:
+				}
+				if _, err := w.Get(jlite.ReadRequest{Namespace: w.namespace, Key: "none"}); err != nil {
+					done <- err
+					return
+				}
+			}
+		}()
+	}
+	for range 300 {
+		w.mu.Lock()
+		err := w.detachStore(jlite.StoreSpec{Role: "object", Name: "removed"})
+		w.mu.Unlock()
+		testkit.Check(t, err)
+	}
+	close(stop)
+	for range cap(done) {
+		testkit.Check(t, <-done)
+	}
+}

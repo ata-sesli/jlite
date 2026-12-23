@@ -128,7 +128,9 @@ func (t *txSite) read(ctx context.Context, key string) (txRecord, error) {
 	if err != nil {
 		return d, err
 	}
-	msg, err := s.GetLastMsgForSubject(ctx, txPrefix+key)
+	msg, err := transfer.Resend(ctx, func(ctx context.Context) (*jetstream.RawStreamMsg, error) {
+		return s.GetLastMsgForSubject(ctx, txPrefix+key)
+	})
 	if err != nil {
 		return d, err
 	}
@@ -217,7 +219,12 @@ func (t *txSite) append(ctx context.Context, d txRecord) (txRecord, error) {
 	if err != nil {
 		return txRecord{}, err
 	}
-	ack, send := js.Publish(ctx, txPrefix+d.key(), data, jetstream.WithExpectStream(txStream), jetstream.WithExpectLastSequencePerSubject(d.revision), jetstream.WithRetryAttempts(0))
+	// The stream accepts one record after d.revision, so sending it again is
+	// safe: if only the reply was lost, the stream refuses the second and the
+	// readback finds the first.
+	ack, send := transfer.Resend(ctx, func(ctx context.Context) (*jetstream.PubAck, error) {
+		return js.Publish(ctx, txPrefix+d.key(), data, jetstream.WithExpectStream(txStream), jetstream.WithExpectLastSequencePerSubject(d.revision), jetstream.WithRetryAttempts(0))
+	})
 	current, err := t.read(ctx, d.key())
 	if err != nil {
 		return txRecord{}, errors.Join(send, err)

@@ -3,7 +3,6 @@ package transfer
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/url"
 
 	nats "github.com/nats-io/nats.go"
@@ -16,9 +15,7 @@ func ValidateConnectionOptions(o jlite.ConnectionOptions) error {
 	if e != nil || u.Hostname() == "" || u.User != nil || o.Username == "" || o.Password == "" || o.RequestTimeout <= 0 {
 		return jlite.ErrInvalidConfig
 	}
-	ip := net.ParseIP(u.Hostname())
-	loopback := u.Hostname() == "localhost" || ip != nil && ip.IsLoopback()
-	if u.Scheme != "tls" && (u.Scheme != "nats" || (!loopback && o.TLSConfig == nil)) {
+	if u.Scheme != "tls" && (u.Scheme != "nats" || (!jlite.Loopback(u.Hostname()) && o.TLSConfig == nil)) {
 		return fmt.Errorf("%w: TLS required outside loopback", jlite.ErrInvalidConfig)
 	}
 	return nil

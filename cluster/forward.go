@@ -24,25 +24,39 @@ func rpcSubject(node string) string {
 	return fmt.Sprintf("jlite.v%d.rpc.%s", jlite.ProtocolVersion, node)
 }
 
-// rpcCall carries exactly one client request to the namespace owner, or a
-// read to a standby. That node executes it locally and never forwards it again.
+// rpcCall carries exactly one client request, or part of a snapshot read, to
+// the namespace owner, or a read to a standby. That node executes it locally
+// and never forwards it again.
 type rpcCall struct {
 	Version   int                 `json:"version"`
 	TimeoutMS int64               `json:"timeout_ms"`
 	Write     *jlite.WriteRequest `json:"write,omitempty"`
 	Read      *jlite.ReadRequest  `json:"read,omitempty"`
 	Wait      bool                `json:"wait,omitempty"`
+	Snapshot  *snapshotCall       `json:"snapshot,omitempty"`
 	// Ping asks only whether the node is present, and with Namespace how
 	// long it has been unable to commit to that namespace it owns.
 	Ping      bool   `json:"ping,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 }
 
+// target returns the call's namespace and the ownership epoch it is bound to.
+func (c rpcCall) target() (string, *uint64) {
+	switch {
+	case c.Write != nil:
+		return c.Write.Namespace, &c.Write.OwnershipEpoch
+	case c.Read != nil:
+		return c.Read.Namespace, &c.Read.OwnershipEpoch
+	}
+	return c.Snapshot.Namespace, &c.Snapshot.Epoch
+}
+
 type rpcReply struct {
-	Write jlite.WriteResult `json:"write"`
-	Read  jlite.ReadResult  `json:"read"`
-	Codes []string          `json:"codes,omitempty"`
-	Error string            `json:"error,omitempty"`
+	Write    jlite.WriteResult `json:"write"`
+	Read     jlite.ReadResult  `json:"read"`
+	Snapshot *snapshotReply    `json:"snapshot,omitempty"`
+	Codes    []string          `json:"codes,omitempty"`
+	Error    string            `json:"error,omitempty"`
 	// StalledMS answers a ping that names a namespace.
 	StalledMS int64 `json:"stalled_ms,omitempty"`
 	// History and Positions tell how far the answering node, and on an
@@ -140,13 +154,7 @@ func (r *Runtime) forward(ctx context.Context, cause error, call rpcCall) (rpcRe
 	if !forwardable(cause) || nc == nil && !r.forwarding() {
 		return rpcReply{}, cause
 	}
-	var namespace string
-	var epoch *uint64
-	if call.Write != nil {
-		namespace, epoch = call.Write.Namespace, &call.Write.OwnershipEpoch
-	} else {
-		namespace, epoch = call.Read.Namespace, &call.Read.OwnershipEpoch
-	}
+	namespace, epoch := call.target()
 	var refused notHosted
 	if !errors.As(cause, &refused) {
 		var err error
@@ -197,11 +205,8 @@ func (r *Runtime) ask(ctx context.Context, nc *nats.Conn, node string, call rpcC
 	if err = json.Unmarshal(msg.Data, &reply); err != nil {
 		return rpcReply{}, fmt.Errorf("%w: forwarded reply: %w", jlite.ErrInvalidRequest, err)
 	}
-	if call.Write != nil {
-		r.routes.observe(call.Write.Namespace, node, reply)
-	} else {
-		r.routes.observe(call.Read.Namespace, node, reply)
-	}
+	namespace, _ := call.target()
+	r.routes.observe(namespace, node, reply)
 	return reply, reply.err()
 }
 
@@ -309,7 +314,9 @@ func (r *Runtime) handleRPC(m *nats.Msg) {
 			<-r.rpc.slots
 			r.rpc.serving.Done()
 		}()
-		_ = m.Respond(r.serveRPC(m.Data))
+		if err := m.Respond(r.serveRPC(m.Data)); errors.Is(err, nats.ErrMaxPayload) {
+			_ = m.Respond(encodeReply(rpcReply{}, fmt.Errorf("%w: the reply exceeds the broker's message size", jlite.ErrInvalidRequest)))
+		}
 	}()
 }
 
@@ -324,7 +331,13 @@ func (r *Runtime) serveRPC(data []byte) []byte {
 	if call.Ping {
 		return encodeReply(rpcReply{StalledMS: r.stalled(call.Namespace).Milliseconds()}, nil)
 	}
-	if call.TimeoutMS <= 0 || (call.Write == nil) == (call.Read == nil) {
+	requests := 0
+	for _, set := range []bool{call.Write != nil, call.Read != nil, call.Snapshot != nil} {
+		if set {
+			requests++
+		}
+	}
+	if call.TimeoutMS <= 0 || requests != 1 {
 		return encodeReply(rpcReply{}, fmt.Errorf("%w: forwarded request shape", jlite.ErrInvalidRequest))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), min(time.Duration(call.TimeoutMS)*time.Millisecond, maxForwardWait))
@@ -338,12 +351,17 @@ func (r *Runtime) serveRPC(data []byte) []byte {
 	}()
 	var reply rpcReply
 	var err error
-	if call.Write != nil {
+	switch {
+	case call.Write != nil:
 		reply.Write, err = r.write(ctx, *call.Write, false)
-		reply.History, reply.Positions = r.positions(call.Write.Namespace)
-	} else {
+	case call.Read != nil:
 		reply.Read, err = r.read(ctx, *call.Read, call.Wait, false)
-		reply.History, reply.Positions = r.positions(call.Read.Namespace)
+	default:
+		var s snapshotReply
+		s, err = r.snapshot(ctx, *call.Snapshot, false)
+		reply.Snapshot = &s
 	}
+	namespace, _ := call.target()
+	reply.History, reply.Positions = r.positions(namespace)
 	return encodeReply(reply, err)
 }

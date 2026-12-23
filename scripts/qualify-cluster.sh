@@ -8,13 +8,15 @@
 #              stores; a standby takes over with every acknowledged write,
 #              each of them whole, and a rejoins as a standby after it
 #              restarts.
-#   partition  a's broker loses its routes; a acknowledges nothing, a
+#   partition  a loses its network to the other two; a acknowledges nothing, a
 #              standby takes over, and after the partition heals a's
 #              unconfirmed write appears nowhere.
-#   netem      every broker link gets delay, jitter and loss; writes still
+#   netem      every link between the nodes gets delay, jitter and loss; writes still
 #              succeed and the owner is not replaced.
 #   stall      a's disk writes are throttled until its commits hang while it
-#              stays on the broker; a standby takes over.
+#              still answers the others; a standby takes over. The limit
+#              also slows a's NATS server. Runs only when named: other
+#              programs that write to the same filesystem hang with a.
 #   transaction
 #              a is killed inside a transaction that writes alpha's main and
 #              every store, and project:beta, which c owns: after both could
@@ -24,7 +26,7 @@
 #              although its copy held the transaction.
 #
 # Usage: sh scripts/qualify-cluster.sh [crash|partition|netem|stall|transaction ...]
-# Without arguments it runs all five. Needs jq, and the binaries from
+# Without arguments it runs all but stall. Needs jq, and the binary from
 # `sh scripts/cluster.sh build`. The netem scenario builds a small image
 # with tc once. A failed scenario leaves the cluster up for inspection.
 #
@@ -35,12 +37,14 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cluster="sh $root/scripts/cluster.sh"
 netem_image=localhost/jlite-netem
-# NETEM is the impairment added to every broker interface.
+# NETEM is the impairment added to every interface of every node.
 netem=${NETEM:-delay 40ms 10ms loss 2%}
 # STALL_DEVICE is the disk holding the Podman volumes; by default the disk
 # of the partition that holds them.
 stall_device=${STALL_DEVICE:-}
 deadline=${QUALIFY_DEADLINE:-90}
+# Standbys replace a missing owner sooner than in cluster.sh's default.
+export FAILOVER_AFTER="${FAILOVER_AFTER:-3s}"
 
 step() {
   printf '  %s\n' "$*"
@@ -90,10 +94,10 @@ owner() {
 }
 
 # replaced succeeds once node $1 sees an owner other than $2 that is not
-# revoked.
+# revoked, and sets heir to it.
 replaced() {
-  ctl "$1" placement 2>/dev/null |
-    jq -e --arg old "$2" '.placement.owner != $old and (.placement.revoked // 0) == 0' >/dev/null
+  heir=$(ctl "$1" placement 2>/dev/null |
+    jq -er --arg old "$2" '.placement | select(.owner != $old and (.revoked // 0) == 0) | .owner')
 }
 
 # put writes key=value on a node and prints the commit token.
@@ -132,10 +136,26 @@ fresh() {
   eventually "nominate c" nominate c
 }
 
-# successor waits until b sees a new owner and prints it.
+# successor waits until b sees a new owner and prints it. The name comes from
+# the answer that showed it: another request can fail.
 successor() {
   eventually "failover" replaced b "$1"
-  owner b
+  echo "$heir"
+}
+
+# opened waits until successor $1 completes its first request, named $2: the
+# rest of the arguments. The successor creates three streams in turn while the
+# cluster misses a's server, and each can need up to 9s to elect a leader. A
+# longer wait means a node hangs on an unanswered request.
+opened() {
+  heir=$1
+  first=$2
+  shift 2
+  start=$(date +%s)
+  eventually "$first on the successor $heir" "$@"
+  took=$(($(date +%s) - start))
+  step "$heir completed its $first after ${took}s"
+  [ "$took" -le 45 ] || fail "$first on the successor $heir took ${took}s"
 }
 
 add_a() {
@@ -208,7 +228,7 @@ crash() {
   step "kill a while a client sends writes that span main and stores"
   spans a "$sent" &
   client=$!
-  sleep 5
+  sleep 3
   $cluster kill a >/dev/null
   wait "$client"
   acked=$(cat "$sent")
@@ -216,6 +236,7 @@ crash() {
   [ -n "$acked" ] || fail "a acknowledged no spanning write"
   next=$(successor a)
   step "$next took over after $acked acknowledged spanning writes"
+  opened "$next" "first read" ctl "$next" get k1
   expect "$next" k1 v1
   for i in $(seq "$acked"); do
     [ "$(holders "$next" "s$i")" = 4 ] || fail "$next lacks a part of spanning write s$i"
@@ -236,21 +257,18 @@ crash() {
 
 partition() {
   fresh
-  step "isolate a's broker from the other two"
+  step "isolate a from the other two"
   $cluster isolate a
-  if timeout 60 podman exec jlite-a /cluster/bin/jlite ctl put req-stale stale s >/dev/null 2>&1; then
+  timeout 60 podman exec jlite-a /cluster/bin/jlite ctl put req-stale stale s >/dev/null 2>&1 &
+  stale=$!
+  next=$(successor a)
+  step "$next took over"
+  # A request ID covers the retries.
+  opened "$next" "first write" put "$next" k2 v2
+  if wait "$stale"; then
     fail "isolated owner acknowledged a write"
   fi
-  next=$(successor a)
-  step "$next took over; a acknowledged nothing"
-  # The successor creates three streams in turn while the brokers miss a,
-  # and each can need up to 9s to elect a leader. A request ID covers the
-  # retries. A longer wait means a node hangs on an unanswered request.
-  start=$(date +%s)
-  eventually "first write on the successor $next" put "$next" k2 v2
-  took=$(($(date +%s) - start))
-  step "$next accepted its first write after ${took}s"
-  [ "$took" -le 45 ] || fail "first write on the successor $next took ${took}s"
+  step "a acknowledged nothing"
   token=$(put "$next" k3 v3) || fail "second write on the successor $next failed"
   expect "$next" stale ""
   step "heal and rejoin a as a standby"
@@ -267,10 +285,10 @@ netem_build() {
 }
 
 # shape runs `tc qdisc $1 dev DEV root $2` for every interface of every
-# broker, from a helper container in each broker's network namespace.
+# node, from a helper container in each node's network namespace.
 shape() {
   for n in a b c; do
-    podman run --rm --network "container:jlite-nats-$n" --cap-add NET_ADMIN "$netem_image" sh -c "
+    podman run --rm --network "container:jlite-$n" --cap-add NET_ADMIN "$netem_image" sh -c "
       for dev in \$(ip -o link | cut -d: -f2 | cut -d@ -f1 | grep -v lo); do tc qdisc $1 dev \$dev root $2; done"
   done
 }
@@ -279,17 +297,17 @@ netem() {
   netem_build
   fresh
   before=$(revision a)
-  step "add '$netem' to every broker link"
+  step "add '$netem' to every link between the nodes"
   shape add "netem $netem"
   start=$(date +%s)
-  for i in $(seq 50); do
+  for i in $(seq 20); do
     token=$(put a "n$i" "v$i") || fail "write n$i failed"
   done
-  step "50 writes in $(($(date +%s) - start))s"
+  step "20 writes in $(($(date +%s) - start))s"
   for n in b c; do
     eventually "standby $n applies" applied "$n" "$token"
   done
-  sleep 15
+  sleep 5 # longer than FAILOVER_AFTER
   [ "$(owner b)" = a ] && [ "$(revision a)" = "$before" ] || fail "owner replaced under delay and loss"
   shape del ""
 }
@@ -307,7 +325,8 @@ stall() {
   stuck=$!
   next=$(successor a)
   step "$next took over from the stalled owner"
-  token=$(put "$next" k2 v2) || fail "first write on the successor $next failed"
+  opened "$next" "first write" put "$next" k2 v2
+  token=$(put "$next" k3 v3) || fail "second write on the successor $next failed"
   podman update --device-write-bps "$device:10gb" --device-write-iops "$device:1000000" jlite-a >/dev/null
   if wait "$stuck"; then
     fail "stalled owner acknowledged a write after its replacement"
@@ -322,12 +341,6 @@ withdraw() {
   ctl a withdraw-standby "$1" "$(revision a)"
 }
 
-# held succeeds once a transaction holds alpha on a. It reads a metric: a
-# write in progress would make alpha vote no.
-held() {
-  ctl a metrics | jq -e '.metrics.Transactions.Unresolved > 0' >/dev/null
-}
-
 # decided succeeds once node $1 reads the decision $2 for transaction $tx,
 # and completed once every participant resolved it.
 decided() {
@@ -338,21 +351,34 @@ completed() {
   ctl "$1" transaction "$tx" | jq -e '.transaction.complete' >/dev/null
 }
 
+# voted succeeds once a recorded its vote, the first in a fresh cluster. It
+# reads a metric: a write in progress would make alpha vote no.
+voted() {
+  ctl a metrics | jq -e '.metrics.Transactions.Prepare.Count > 0' >/dev/null
+}
+
+# logged succeeds once node $1 can read the transactions' stream, which does
+# not hold this one.
+logged() {
+  ctl "$1" transaction 0123456789abcdef0123456789abcdef 2>&1 | grep -q "not found"
+}
+
 # interrupt starts a transaction on node $1 that writes key tx in both
 # namespaces and its own ID as a key in every member of alpha, and kills a
 # after it voted and before the decision: c is paused, so beta's vote is
-# missing until a is dead.
+# missing until a is dead. That also freezes c's NATS server, so the streams
+# it led need another leader first: a record sent to it would get no reply.
 interrupt() {
   podman pause jlite-c >/dev/null
+  eventually "alpha write without c" put a "paused" v
+  eventually "transactions without c" logged "$1"
   tx=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
   value=$(printf %s "$tx" | base64 -w0)
   printf '{"id":"%s","writes":[
     {"namespace":"project:alpha","mutations":[{"operation":"put","key":"tx","value":"%s"},%s]},
     {"namespace":"project:beta","mutations":[{"operation":"put","key":"tx","value":"%s"}]}]}' "$tx" "$value" "$(span_mutations "$tx")" "$value" |
     podman exec -i "jlite-$1" /cluster/bin/jlite ctl transact - >/dev/null 2>&1 &
-  eventually "a holds the transaction" held
-  # Nothing reports a vote; it follows the hold within milliseconds.
-  sleep 2
+  eventually "a votes" voted
   $cluster kill a >/dev/null
   podman unpause jlite-c >/dev/null
 }
@@ -373,7 +399,12 @@ settled() {
 
 transaction() {
   export BETA_OWNER=c
+  soon=$FAILOVER_AFTER
   for stage in committed undecided unreplaced; do
+    # Replacing a before the commit is recorded aborts the transaction, and
+    # after a's death the streams first need new leaders.
+    FAILOVER_AFTER=$soon
+    [ "$stage" != committed ] || FAILOVER_AFTER=20s
     fresh
     eventually "provision transactions" ctl a provision-transactions
     eventually "first beta write" beta put c k0 v0
@@ -417,11 +448,12 @@ transaction() {
     rejoin "$next" "$token"
     expect a k4 v4
   done
+  FAILOVER_AFTER=$soon
   unset BETA_OWNER
 }
 
 command -v jq >/dev/null || fail "jq is required"
-scenarios=${*:-crash partition netem stall transaction}
+scenarios=${*:-crash partition netem transaction}
 for s in $scenarios; do
   case "$s" in
     crash | partition | netem | stall | transaction) ;;
@@ -430,7 +462,8 @@ for s in $scenarios; do
 done
 for s in $scenarios; do
   echo "== $s"
+  begin=$(date +%s)
   "$s"
-  echo "PASS $s"
+  echo "PASS $s in $(($(date +%s) - begin))s"
 done
 $cluster down

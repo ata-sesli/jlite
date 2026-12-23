@@ -51,6 +51,9 @@ type Node struct {
 	schemaMu  sync.Mutex
 	schema    engine.NamespaceSchema
 	schemaRaw string
+	// unresolved holds this owner's prepared transactions, by key.
+	txMu       sync.Mutex
+	unresolved map[string]txState
 }
 
 func OpenNode(path, namespace string, cfg jlite.Config, o NodeOptions) (*Node, error) {

@@ -24,7 +24,7 @@ func switchConfig(node string) jlite.Config {
 
 func switchOpen(t *testing.T, dir string, c jlite.Config, o NodeOptions) *Runtime {
 	t.Helper()
-	r, err := openRuntime(dir, c, o, true)
+	r, err := openRuntime(t.Context(), dir, c, o, nil, true)
 	testkit.Check(t, err)
 	t.Cleanup(func() { testkit.Check(t, r.Close()) })
 	return r

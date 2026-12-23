@@ -60,15 +60,26 @@ func (l *replicationLink) report(ctx context.Context) error {
 	if a == l.reported && time.Since(l.lastReport) < 5*time.Second {
 		return nil
 	}
-	data, err := json.Marshal(a)
-	if err != nil {
-		return err
-	}
-	if _, err = l.js.Publish(ctx, l.base.AckSubject(a.Node), data, jetstream.WithExpectStream(l.base.AckStream()), jetstream.WithRetryAttempts(0)); err != nil {
+	if err = l.sendAck(ctx, l.base, a); err != nil {
 		return err
 	}
 	l.reported, l.lastReport = a, time.Now()
 	return nil
+}
+
+// sendAck publishes a to the acknowledgement stream of id. A standby's step
+// may last minutes, and a publish gets no reply when the server leading the
+// stream goes away, so one request timeout bounds it. The next report
+// replaces a lost one.
+func (l *replicationLink) sendAck(ctx context.Context, id transfer.ID, a standbyAck) error {
+	data, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, l.broker.RequestTimeout)
+	defer cancel()
+	_, err = l.js.Publish(ctx, id.AckSubject(a.Node), data, jetstream.WithExpectStream(id.AckStream()), jetstream.WithRetryAttempts(0))
+	return err
 }
 
 func (l *replicationLink) acceptAck(w *engine.Writer, node string, a standbyAck) error {
@@ -161,12 +172,7 @@ func (l *replicationLink) requestRefresh(ctx context.Context, b replicationBindi
 	id := l.base
 	id.History = b.History
 	a := standbyAck{Identity: l.ctl.identity, Revision: l.revision, Node: l.cfg.NodeID, History: b.History, Database: b.Database, Created: b.Created, Epoch: id.Epoch, Repair: true, Cut: b.Cut}
-	data, err := json.Marshal(a)
-	if err != nil {
-		return err
-	}
-	_, err = l.js.Publish(ctx, id.AckSubject(a.Node), data, jetstream.WithExpectStream(id.AckStream()), jetstream.WithRetryAttempts(0))
-	return err
+	return l.sendAck(ctx, id, a)
 }
 
 // Only an explicit assignment change retires a removed node. Never

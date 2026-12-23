@@ -722,7 +722,7 @@ switchover. `TestMayHold` covers the per-member and eight-hold limits.
 
 #### Cross-namespace reads and control-record signing
 
-- Cross-namespace snapshot reads are designed below and not implemented.
+- Cross-namespace snapshot reads are implemented as designed below.
 - Read-your-writes across namespaces is implemented. A write returns its commit
   token, and `AwaitTransaction` returns a token per namespace once every
   participant has applied a commit (each participant's recorded resolution
@@ -737,7 +737,8 @@ switchover. `TestMayHold` covers the per-member and eight-hold limits.
 
 #### Cross-namespace snapshot reads
 
-**Status: design only. Nothing here is implemented.**
+**Status: stages 1 and 2 are implemented. Stage 3 needs measurements that show
+starvation, and they are still to be taken.**
 
 **Problem.** Each namespace is read on its own. After a transaction commits,
 its participants apply it at slightly different times, so a reader can see a
@@ -802,8 +803,20 @@ sequenceDiagram
    deadline, then returns `ErrSnapshotConflict`.
 
 The marks use per-member sequences, not the set's commit position, so writes to
-a store that isn't read don't cause a retry. The schema is compared separately
-because `ChangeSchema`, `AddStores` and `RemoveStores` don't advance a sequence.
+a store that isn't read don't cause a retry. Together they cover every
+operation that can change a result:
+
+| Operation | Mark that changes |
+|---|---|
+| Write to records, rows or a store, also object chunks and spanning writes | Sequence of each member written |
+| Transaction commit | Sequence of each member written |
+| `ChangeSchema`, `AddStores`, `RemoveStores` | Schema: its version only grows, so removing a store and adding it back also shows |
+| Switchover, failover, rejoin | Ownership epoch |
+| Restore | Database ID |
+| Namespace deletion | None: the check reads the placement record, which then refuses |
+
+An index build, change tracking and a rejected write change no result, and no
+mark.
 
 **Transactions in flight.** Unchanged marks aren't enough. Between a
 transaction's first and last resolution, every namespace can be still while one
@@ -860,20 +873,20 @@ owner must space them out.
 - Every namespace must have a reachable owner. A move or failover during the
   call changes the epoch and forces a retry.
 - No read transaction stays open between rounds, so checkpoints aren't held up.
-- The authority head is read from the stream's leader, and a deposed NATS
-  leader can briefly answer with old data. Excluding that would take a
-  conditional append per namespace per call. The same limit applies to today's
-  single reads, which don't check authority at all.
+- The ownership check reads the control stream's leader, which has the
+  limitation below. Today's single reads read the placement record the same way.
 
-**Interface (proposed).**
+**Interface.**
 
 ```go
-// ReadSnapshot runs reads of up to 16 namespaces as of one moment.
+// ReadSnapshot runs up to 64 reads of up to 16 namespaces as of one moment.
 func (r *Runtime) ReadSnapshot(ctx context.Context, reads []jlite.ReadRequest) ([]jlite.ReadResult, error)
 ```
 
-A read may carry a `CommitToken`; the snapshot then includes that commit. `ctl`
-gets a matching command that takes a JSON file, as `transact` does.
+A read may carry a `CommitToken`; the snapshot then includes that commit. A
+transaction shows once it is applied, which can be after `Transact` returned, so
+a caller that needs it passes the tokens of `AwaitTransaction`. `ctl
+read-snapshot` takes the reads as a JSON file.
 
 **Alternatives considered.**
 
@@ -906,16 +919,30 @@ gets a matching command that takes a JSON file, as `transact` does.
 - An owner whose grant was revoked: never a successful result.
 - Retries and latency against write rate, which decides stage 3.
 
-**Decisions needed before stage 2.**
+**Decisions (2026-12-23).**
 
-1. Is the guarantee right? "Whole transactions only" is weaker, but needs the
-   same two rounds here, so this design recommends one moment.
-2. Is reading only from owners acceptable? This design recommends yes.
-3. Is the leader's authority head enough, or must each call pay for an append?
-   This design recommends the head.
-4. What caps the number of reads and the reply size per call? The reply must
-   fit in one broker message per namespace.
+1. The guarantee is one moment, as stated above.
+2. Only owners serve snapshot reads.
+3. Ownership is checked by reading: the placement record and the authority
+   head, after round 1. Its limitation, below, stays documented. A check that
+   doesn't have it is a correctness requirement before stable.
+4. A call covers at most 16 namespaces and 64 reads, and the reply for one
+   namespace must fit in one broker message. Both limits are provisional.
+5. Writers are paused only if measurements show significant starvation, and
+   then for a bounded time.
 
+**Limitation: broker leadership transitions.** The placement record and the
+authority head are read from the control stream's leader without a quorum
+round. A leader cut off from the other brokers can keep answering until it
+notices that it lost them, while a new leader has already stored a revocation
+and a successor serves. NATS 2.15.0 checks every 10 seconds whether a leader
+has heard from a majority within the last 10, so this can take about 20
+seconds. If the revoked owner and the node serving the call are
+both on the old leader's side, the old records pass the check, and the call can
+return a state that the successor has already changed. The data is confirmed
+and consistent across the namespaces on that side, but it isn't current. An
+append conditional on the head, or another read that needs a quorum, would
+exclude this at the cost of a replicated write per namespace and call.
 
 ### Phase 8 — Ownership transfer and failover
 
@@ -1296,8 +1323,8 @@ task ends with vet, the full race suite, and its README and `CHECKLIST.md` items
 
 Task 1 comes first; 2 and 3 need it. Tasks 4 to 8 don't need 1 to 3. Task 5
 needs the shared change flow of 4, 6 needs the catalogue of 5, and 8 needs the
-setting of 7. Cross-namespace snapshot reads (Phase 7) fit after task 3, once
-their own four decisions are made.
+setting of 7. Cross-namespace snapshot reads (Phase 7) fit after task 3, after
+their decisions of 2026-12-23.
 
 **Task 1. Spanning writes in the engine.** Outcome: a local namespace accepts
 them.
@@ -1567,6 +1594,65 @@ deleted without restarting a node; one request changes any of its members
 atomically, on its own or in a transaction; and standbys can serve reads for
 nodes without a copy.
 
+### Phase 14 — Embedded NATS
+
+**Goal** — A JLite node is one process that contains Zova and a NATS server.
+Deploying a cluster needs no NATS server or container of its own. Replication,
+request forwarding, transactions, authority and placement keep their protocols.
+
+**What embedding requires.** Read from nats-server 2.15.0 and tried on Fedora:
+
+- The server is a Go package, already pinned in `go.mod` for tests. It takes its
+  options in memory and doesn't exit the process when it fails to start.
+- It doesn't open its routes when it has no client listener (`DontListen`), so
+  that option can't be used in a cluster. The server listens on a random
+  loopback port instead.
+- A stream with three replicas can be created only after the server has heard of
+  three servers. One of them may be down later.
+- Servers pass on each other's IP addresses. A certificate that names a host
+  doesn't match those, so each server must advertise its configured address.
+- The server announces neither a quorum nor a leader to a client. A starting
+  node therefore asks again until it is answered.
+- Its shutdown waits for lookups of the peers' names, which it can't cancel. They
+  last up to a minute when no name server answers. JLite waits until the server
+  has closed its streams and its listener, then two more seconds at most.
+
+**Design.**
+
+- `cluster.OpenEmbedded` starts the server after the controller took the
+  directory's lock, and stops it after the namespaces and connections closed and
+  before the lock is released. So one process at a time uses the streams in
+  `DIR/nats`. `OpenRuntime` keeps the external mode, unchanged.
+- The node is the server's only client, with a name and a password made up at
+  each start. Peers need the shared cluster password and, outside loopback, a
+  certificate from the cluster's authority, checked in both directions.
+- `addresses` in the cluster file names the peers. It is not part of the
+  cluster's identity, so an address can change.
+- A frozen process leaves its NATS connections open, so requests to a stream it
+  led get no answer until another server leads. Requests that are safe to repeat,
+  transaction records among them, are sent again every five seconds.
+- With three or more nodes every stream has three replicas, otherwise one. The
+  first node to reach the cluster creates the control stream. The rule that a lost
+  control stream is never created again still holds.
+- Messages are flushed to disk before they are confirmed.
+- `jlite serve` embeds the server unless `JLITE_NATS_URL` is set or the
+  configuration is a static single node.
+
+**Consequences.**
+
+- A node and its server fail together. Losing two of three nodes stops the
+  cluster; before, nodes and brokers could fail separately.
+- Replication and streams share the node's disk, CPU and memory.
+- Every node can read and write every stream. Separate rights per node need
+  external servers.
+- The failure drills run three containers and no longer cover external servers.
+
+**Not included.** Adding or removing nodes at runtime, reloading certificates
+without a restart, and node identities checked by the embedded server.
+
+**Completion criterion** — Three JLite containers and nothing else form a cluster
+that passes every failure drill and keeps its data across a restart of all.
+
 ## 7. Go project structure
 
 The public data types sit at the root, and the implementation sits in packages that depend on it. Dependencies run one way: `jlite` ← `internal/engine` ← `internal/transfer` ← `cluster` ← `cmd/jlite`.
@@ -1615,6 +1701,7 @@ Keep the public package small and application-oriented. Root tests are the exter
 | v0.8 | Phase 9 | Durable change subscriptions |
 | v0.9 | Phases 10–11 | Rich storage and online operations |
 | v0.10 | Phase 13 | Spanning writes, namespace lifecycle, read routing and presets |
+| v0.11 | Phase 14 | Self-contained nodes with an embedded NATS server |
 | v1.0 | Phase 12 | Qualified distributed storage system |
 
 Testing, observability, and crash recovery accompany every milestone.
@@ -1645,7 +1732,7 @@ These exclusions bound the first strategy and release plan. They do not restrict
 | Replication unit for owner–standby | One Zova database set per namespace |
 | Initial replication mechanism | Native physical replication |
 | Initial owner count | One per namespace |
-| Transport | NATS and JetStream |
+| Transport | NATS and JetStream, by default from a server embedded in each node; external servers are an advanced option |
 | Initial write durability | Local commit |
 | Initial read consistency | Local, with optional commit token |
 | Retention policy | Backpressure |

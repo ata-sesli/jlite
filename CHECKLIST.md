@@ -268,7 +268,8 @@ namespace):
 ## Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
 Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. All of it is implemented. The
-final check, three failure drills on one host, has not been run.
+drills `crash`, `partition` and `transaction` of `scripts/qualify-cluster.sh`
+passed on one Fedora host on 2026-12-23, at `c857925`.
 
 - [x] Writes across members in the engine: one request changes main and stores
   atomically. `writer_span_test.go`.

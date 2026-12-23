@@ -1129,8 +1129,8 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: tasks 1 to 8 are implemented; the final check has not been run.** The
-user chose these four items and their order on 2026-12-22, and approved the
+**Status: tasks 1 to 8 are implemented, and the final check passed.** The user
+chose these four items and their order on 2026-12-22, and approved the
 design of writes across members with its two decisions. On 2026-12-23 the user
 asked for tasks 6 and 7, which follow the recommendations listed after the
 tasks, and approved the presets of task 8 as proposed.
@@ -1543,6 +1543,10 @@ from an omitted one, so `balanced` raises it to 1.
 **Final check.** The full race suite, then `crash`, `partition` and `transaction`
 of `scripts/qualify-cluster.sh`, on one Fedora host. That doesn't establish
 multi-host behaviour.
+
+*Done* on 2026-12-23 at `c857925`: the race suite and all three drills passed.
+The drills don't cover changing a policy, creating or deleting a namespace, or
+reads from standbys; only the race suite does.
 
 **Decisions for tasks 6 to 8.** Tasks 6 and 7 follow the recommendations in 1 to 3.
 The user approved the presets as proposed on 2026-12-23.

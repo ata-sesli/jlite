@@ -436,7 +436,7 @@ func (r *Runtime) Backup(ctx context.Context, namespace, destination string) (re
 	if closing {
 		return result, jlite.ErrNodeClosed
 	}
-	a, err := r.cfg.Assignment(namespace)
+	a, err := r.assignment(namespace)
 	if err != nil {
 		return result, err
 	}

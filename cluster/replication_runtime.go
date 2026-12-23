@@ -231,6 +231,8 @@ func (r *Runtime) openReplicated(path string, p jlite.Placement) (*Node, error) 
 		// The placement omits the owner's local restore source.
 		if local, err := r.cfg.Assignment(a.Namespace); err == nil {
 			cfg.Namespaces[0].Restore = local.Restore
+		} else if cfg.Namespaces[0].Restore, err = r.controller.restoreSource(a.Namespace); err != nil {
+			return nil, err
 		}
 	}
 	l := &replicationLink{

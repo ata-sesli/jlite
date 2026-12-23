@@ -29,10 +29,10 @@ func (r *Runtime) runFailover() {
 		case <-r.stop:
 			return
 		case <-ticker.C:
-			for _, a := range r.cfg.Namespaces {
-				if err := r.failover(a.Namespace, absent); err != nil && !errors.Is(err, jlite.ErrNodeClosed) {
+			for _, name := range r.names() {
+				if err := r.failover(name, absent); err != nil && !errors.Is(err, jlite.ErrNodeClosed) {
 					r.mu.Lock()
-					if n := r.nodes[a.Namespace]; n != nil {
+					if n := r.nodes[name]; n != nil {
 						n.mu.Lock()
 						n.status.PlacementError = "failover: " + err.Error()
 						n.mu.Unlock()

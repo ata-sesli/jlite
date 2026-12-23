@@ -364,8 +364,8 @@ func (r *Runtime) heldKeys() ([]string, error) {
 		return nil, jlite.ErrNodeClosed
 	}
 	var keys []string
-	for _, a := range r.cfg.Namespaces {
-		hs, err := r.controller.txHolds(a.Namespace)
+	for _, name := range r.names() {
+		hs, err := r.controller.txHolds(name)
 		if err != nil {
 			return nil, err
 		}

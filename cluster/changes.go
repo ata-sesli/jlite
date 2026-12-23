@@ -130,7 +130,7 @@ func (r *Runtime) publishNode(ctx context.Context, name string, n *Node) (watch 
 	if n.writer == nil || n.link == nil || n.revoked() {
 		return false, time.Second
 	}
-	a, err := r.cfg.Normalized().Assignment(name)
+	a, err := r.assignment(name)
 	if err != nil {
 		return false, time.Second
 	}

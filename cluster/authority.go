@@ -310,7 +310,7 @@ func (r *Runtime) RevokeOwner(ctx context.Context, name string, expected uint64)
 	if r.cluster == nil {
 		return jlite.Placement{}, jlite.ErrStaticPlacement
 	}
-	if _, err := r.cfg.Assignment(name); err != nil {
+	if err := r.known(ctx, name); err != nil {
 		return jlite.Placement{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)

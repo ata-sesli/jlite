@@ -1129,7 +1129,7 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: tasks 1 to 4 are implemented; nothing else here is.** The user chose
+**Status: tasks 1 to 5 are implemented; nothing else here is.** The user chose
 these four items and their order on 2026-12-22, and approved the design of
 writes across members with its two decisions. Tasks 6 to 8 wait for the
 decisions listed after them.
@@ -1424,6 +1424,19 @@ on the intended owner.
   name; crash after the record and before the files; restart of every node; a
   node offline during the create; failover, a transaction and a subscription on
   a created namespace.
+
+*Done.* The catalogue and `CreateNamespace` are in `cluster/create.go`, the tests
+in `cluster/create_test.go`. `Runtime.assignment` replaces `r.cfg.Assignment`, and
+`Runtime.names` the loops over `r.cfg.Namespaces`; `cluster.go` and `forward.go`
+needed no change. After a restart the catalogue starts from the records the
+controller accepted, so a schema change between two records is still refused.
+Repeating a create resumes it: the same assignment returns the existing
+placement, anything else is `ErrPlacementConflict`. A replica needn't have
+registered, as in the seed. A missing permission on the record's subject leaves
+nothing behind. A missing one on the data subjects is found only when the owner
+opens the namespace, so the record stays and the namespace is blocked until the
+broker permits them. The owner's reconcile pass waits up to a minute for each
+such attempt, as it does for a seed namespace.
 
 **Task 6. Delete a namespace at runtime.** Outcome:
 `Runtime.DeleteNamespace(ctx, name, expected)` and `ctl delete-namespace REV` on

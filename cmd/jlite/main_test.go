@@ -260,6 +260,14 @@ func TestParseCtl(t *testing.T) {
 	if err := parseCtl([]string{"change-policy", policy, "7"}, &c); err != nil || c.Revision != 7 || c.Policy == nil || *c.Policy != (jlite.NamespacePolicy{Write: "applied", RequiredStandbys: 1}) {
 		t.Fatalf("change-policy: %+v %v", c, err)
 	}
+	created := filepath.Join(t.TempDir(), "namespace.json")
+	if err := os.WriteFile(created, []byte(`{"namespace":"notes","owner":"a","replicas":["b"],"tracking":[{"table":""}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c = command{}
+	if err := parseCtl([]string{"create-namespace", created}, &c); err != nil || c.Assignment == nil || c.Assignment.Namespace != "notes" || c.Assignment.Owner != "a" || len(c.Assignment.Replicas) != 1 || len(c.Assignment.Tracking) != 1 {
+		t.Fatalf("create-namespace: %+v %v", c, err)
+	}
 	invalid := map[string]struct {
 		args  []string
 		flags command
@@ -275,6 +283,7 @@ func TestParseCtl(t *testing.T) {
 		"arity":         {[]string{"status", "extra"}, command{}, "invalid control arguments"},
 		"file":          {[]string{"write", stores}, command{}, "invalid write JSON"},
 		"policy file":   {[]string{"change-policy", stores, "7"}, command{}, "invalid policy JSON"},
+		"create file":   {[]string{"create-namespace", stores}, command{}, "invalid namespace JSON"},
 		"policy rev":    {[]string{"change-policy", policy, "0"}, command{}, "invalid assignment revision"},
 	}
 	for name, tc := range invalid {

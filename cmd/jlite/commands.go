@@ -39,11 +39,13 @@ type command struct {
 	Stores   []jlite.StoreSpec   `json:"stores,omitempty"`
 	// Policy is set by "change-policy".
 	Policy *jlite.NamespacePolicy `json:"policy,omitempty"`
+	// Assignment is set by "create-namespace".
+	Assignment *jlite.Assignment `json:"assignment,omitempty"`
 }
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "change-policy", "provision-transactions", "provision-changes", "transact", "await-transaction", "write", "change-schema", "add-stores", "remove-stores":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "change-policy", "create-namespace", "provision-transactions", "provision-changes", "transact", "await-transaction", "write", "change-schema", "add-stores", "remove-stores":
 		return true
 	}
 	return false
@@ -101,6 +103,21 @@ func applyNodeCommand(ctx context.Context, n *cluster.Runtime, c command) (respo
 			s, err = n.Status(c.Namespace)
 			r.Status = &s
 		}
+	case "create-namespace":
+		// The assignment names its namespace. A conflict reports the
+		// placement that holds the name.
+		if c.Assignment == nil {
+			return response{Error: "assignment required"}, true
+		}
+		var p jlite.Placement
+		p, err = n.CreateNamespace(ctx, *c.Assignment)
+		if p.Revision != 0 {
+			r.Placement = &p
+		}
+		if err != nil {
+			r.Error = err.Error()
+		}
+		return r, true
 	case "namespaces":
 		r.Namespaces = n.Statuses()
 	case "metrics":

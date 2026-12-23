@@ -426,7 +426,7 @@ directories.
 The node list is an allowlist. Each node registers a random identity in its
 controller. Never clone a controller or run two copies of a node. Keep the
 seed file unchanged after the first start; later placement comes from
-JetStream.
+JetStream, and so do [namespaces created later](#creating-a-namespace).
 
 Every change takes the current placement revision, from `ctl placement` or
 `Runtime.Placement`. After a conflict, timeout or lost reply, read the
@@ -452,6 +452,36 @@ the same request ID, and it follows the new policy. `change-policy` refuses a
 policy that needs more standbys than the namespace has. The policy in the
 control stream then replaces the seed file's, also after a restart, a switchover
 or a failover.
+
+### Creating a namespace
+
+`ctl create-namespace FILE` on the intended owner, or `Runtime.CreateNamespace`,
+adds a namespace while the cluster runs. `FILE` holds one entry in the form of
+the seed file's `namespaces`:
+
+```json
+{"namespace": "notes", "owner": "a", "replicas": ["b"],
+ "tables": [{"name": "users", "primary_key": ["id"], "columns": [{"name": "id", "type": "integer"}]}]}
+```
+
+The call returns the placement once the owner serves the namespace. Every other
+node learns of it from the control stream, also one that was offline. Don't add
+it to the seed file.
+
+- The owner and the replicas must be nodes of the seed file, and the name must
+  not be one of its namespaces.
+- After a timeout or a crash, run the same command again: it resumes the create,
+  or returns the namespace it made. If the name is taken, the call returns
+  `ErrPlacementConflict` with the placement that holds it.
+- `tracking` is part of the namespace here, so every later owner publishes the
+  same changes. For a seed namespace each owner reads it from its own file.
+- `restore` names a [backup](#online-maintenance) on the owner.
+- The broker must already permit the namespace's subjects
+  ([Broker permissions](#broker-permissions)); JLite can't grant them. If only the
+  data subjects are missing, the call fails after up to a minute but the
+  namespace exists. It stays blocked until you grant them.
+
+A namespace can't be deleted yet.
 
 ### Authority and fencing
 
@@ -677,7 +707,7 @@ jlite ctl [--socket PATH] [--namespace NS] COMMAND
 | Requests | `write FILE`, `read FILE`, `search LIMIT FILE` (`-` reads stdin) |
 | Waits | `wait-received TOKEN`, `wait-applied TOKEN` |
 | Inspection | `namespaces`, `status`, `metrics`, `placement`, `schema` |
-| Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby`, `change-policy FILE REV` |
+| Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby`, `change-policy FILE REV`, `create-namespace FILE` |
 | Ownership | `drain`, `switchover`, `fence-owner`, `revoke-owner`, `promote` |
 | Maintenance | `retry-open`, `change-schema FILE`, `add-stores FILE`, `remove-stores FILE` |
 | Transactions | `provision-transactions`, `transact FILE`, `transaction ID`, `await-transaction ID` |
@@ -722,7 +752,8 @@ history:
   the nodes trusted to revoke it may publish its
   `jlite.v3.control.assignment.<namespace>` and
   `jlite.v3.control.authority.<namespace>`. Let one trusted node create the
-  control stream, and deny the others delete, purge and reconfigure.
+  control stream, and deny the others delete, purge and reconfigure. A
+  namespace created at runtime needs its grants before the create.
 
 ## Storage and retention
 

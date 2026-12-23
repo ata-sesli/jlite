@@ -34,11 +34,11 @@ func subscriptionName(o jlite.SubscribeOptions) string {
 	return "JLITE_SUB_" + hex.EncodeToString(sum[:12])
 }
 
-func (r *Runtime) checkSubscription(o jlite.SubscribeOptions) error {
+func (r *Runtime) checkSubscription(ctx context.Context, o jlite.SubscribeOptions) error {
 	if o.Name == "" || o.Inactive < 0 {
 		return fmt.Errorf("%w: subscription name is required", jlite.ErrInvalidRequest)
 	}
-	if _, err := r.cfg.Normalized().Assignment(o.Namespace); err != nil {
+	if err := r.known(ctx, o.Namespace); err != nil {
 		return err
 	}
 	// The table can come and go with schema changes; batches name it.
@@ -55,7 +55,7 @@ func (r *Runtime) Subscribe(ctx context.Context, o jlite.SubscribeOptions) (*Sub
 	if r.cluster == nil {
 		return nil, jlite.ErrStaticPlacement
 	}
-	if err := r.checkSubscription(o); err != nil {
+	if err := r.checkSubscription(ctx, o); err != nil {
 		return nil, err
 	}
 	_, s, err := r.changes(ctx)
@@ -81,7 +81,7 @@ func (r *Runtime) Unsubscribe(ctx context.Context, o jlite.SubscribeOptions) err
 	if r.cluster == nil {
 		return jlite.ErrStaticPlacement
 	}
-	if err := r.checkSubscription(o); err != nil {
+	if err := r.checkSubscription(ctx, o); err != nil {
 		return err
 	}
 	_, s, err := r.changes(ctx)

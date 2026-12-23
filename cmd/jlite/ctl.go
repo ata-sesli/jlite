@@ -13,7 +13,7 @@ import (
 	"jlite"
 )
 
-const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|change-policy file revision|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|await-transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file|remove-stores file"
+const ctlUsage = "usage: jlite ctl [--socket path] [--namespace name] namespaces|metrics|drain|status|placement|nominate-standby node revision|withdraw-standby node revision|fence-owner revision|revoke-owner revision|switchover node revision|promote revision|add-standby node revision|remove-standby node revision|change-policy file revision|create-namespace file|retry-open|get key [min-sequence]|wait-received token|wait-applied token|put request-id key value|delete request-id key|provision-transactions|transact file|transaction id|await-transaction id|provision-changes|changes subscription [table]|unsubscribe subscription [table]|write file|read file|search limit file|schema|change-schema file|add-stores file|remove-stores file"
 
 // parseCtl completes c, which holds the ctl flags, from the operation and
 // its arguments.
@@ -66,6 +66,9 @@ func parseCtl(a []string, c *command) error {
 		if err = readJSON(a[1], "policy", c.Policy); err == nil {
 			c.Revision, err = parseRevision(a[2])
 		}
+	case op == "create-namespace" && n == 2:
+		c.Assignment = new(jlite.Assignment)
+		err = readJSON(a[1], "namespace", c.Assignment)
 	case (op == "wait-received" || op == "wait-applied") && n == 2:
 		c.CommitToken = a[1]
 	case op == "get" && (n == 2 || n == 3):

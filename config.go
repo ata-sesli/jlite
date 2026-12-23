@@ -49,7 +49,8 @@ func (l Limits) validate() error {
 // Assignment fixes one namespace's owner and its additional read replicas.
 // The owner is already a host and must not also appear in Replicas. Stores
 // and Tables are fixed when the namespace is created. Tracking is read from
-// the owner's local configuration each time it opens the namespace.
+// the owner's local configuration each time it opens the namespace; for one
+// that CreateNamespace added, it is part of the placement record.
 // Restore, also local, is a backup the owner copies in when it creates the
 // namespace; it is ignored once the namespace exists.
 type Assignment struct {

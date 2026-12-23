@@ -11,18 +11,24 @@ import (
 	"jlite/internal/engine"
 )
 
-// Only the seed owner holds a placement without a grant. The policy can
-// differ from the seed's; Validate checks it against the current replicas.
+// Only the seed owner holds a seed namespace's placement without a grant. A
+// namespace created at runtime has no seed: its first record names the owner,
+// and its schema must stay the one this node last read. The policy can differ
+// from the seed's; Validate checks it against the current replicas.
 func (r *Runtime) checkPlacement(p jlite.Placement) error {
-	seed, err := r.cfg.Assignment(p.Namespace)
-	if err != nil {
+	owner := p.Owner
+	base, err := r.cfg.Assignment(p.Namespace)
+	if err == nil {
+		owner = base.Owner
+	} else if base, err = r.assignment(p.Namespace); errors.Is(err, jlite.ErrUnknownNamespace) {
+		base = p.Assignment
+	} else if err != nil {
 		return err
 	}
-	owner := seed.Owner
 	if p.Grant != nil {
 		owner = p.Grant.Node
 	}
-	if p.Owner != owner || p.Policy != p.Policy.Normalized() || engine.CanonicalSchema(p.Schema()) != engine.CanonicalSchema(seed.Schema()) {
+	if p.Owner != owner || p.Policy != p.Policy.Normalized() || engine.CanonicalSchema(p.Schema()) != engine.CanonicalSchema(base.Schema()) {
 		return jlite.ErrIdentityMismatch
 	}
 	c := r.cfg
@@ -60,12 +66,23 @@ func (r *Runtime) fetchPlacement(ctx context.Context, s jetstream.Stream, name s
 		return jlite.Placement{}, jlite.ErrOwnershipEpoch
 	}
 	p.Revision = msg.Sequence
+	if _, err = r.cfg.Assignment(name); errors.Is(err, jlite.ErrUnknownNamespace) {
+		r.created.add(p.Assignment)
+	}
 	return p, nil
 }
 
-// Tracking and Restore stay local to each owner's configuration.
-func (r *Runtime) initialPlacement(a jlite.Assignment) jlite.Placement {
-	a.Tracking, a.Restore = nil, ""
+// Tracking and Restore of a seed namespace stay local to each owner's
+// configuration.
+func (r *Runtime) initialPlacement(seed jlite.Assignment) jlite.Placement {
+	seed.Tracking = nil
+	return r.newPlacement(seed)
+}
+
+// newPlacement is the first record of a namespace this node owns. Its
+// restore source is a path on this node.
+func (r *Runtime) newPlacement(a jlite.Assignment) jlite.Placement {
+	a.Restore = ""
 	return jlite.Placement{Assignment: a, OwnerIdentity: r.controller.identity, OwnershipEpoch: r.controller.registrationEpoch}
 }
 
@@ -107,14 +124,21 @@ func (r *Runtime) Placement(ctx context.Context, name string) (jlite.Placement, 
 	if r.cluster == nil {
 		return jlite.Placement{}, jlite.ErrStaticPlacement
 	}
-	if _, err := r.cfg.Assignment(name); err != nil {
-		return jlite.Placement{}, err
+	if !jlite.ValidID(name) {
+		return jlite.Placement{}, jlite.ErrUnknownNamespace
 	}
 	s, err := r.control(ctx, false)
 	if err != nil {
 		return jlite.Placement{}, err
 	}
-	return r.fetchPlacement(ctx, s, name)
+	p, err := r.fetchPlacement(ctx, s, name)
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		// Without a record, only the seed can name the namespace.
+		if _, e := r.assignment(name); e != nil {
+			err = e
+		}
+	}
+	return p, err
 }
 
 // AddStandby changes desired placement. The new replica counts toward
@@ -150,7 +174,7 @@ func (r *Runtime) changePlacement(ctx context.Context, name string, expected uin
 	if r.cluster == nil {
 		return jlite.Placement{}, jlite.ErrStaticPlacement
 	}
-	if _, err := r.cfg.Assignment(name); err != nil {
+	if err := r.known(ctx, name); err != nil {
 		return jlite.Placement{}, err
 	}
 	r.reconcile.Lock()

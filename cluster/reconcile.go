@@ -45,13 +45,20 @@ func (c *controller) checkpoint(name string) (revision uint64, assignment, state
 
 func (r *Runtime) startManaged() error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
+	defer cancel()
 	err := r.register(ctx)
-	cancel()
+	if err == nil {
+		err = r.loadCreated()
+	}
 	if err != nil {
 		return err
 	}
-	for _, a := range r.cfg.Namespaces {
-		if err = r.syncNamespace(a.Namespace); err != nil && !errors.Is(err, jlite.ErrNodeBlocked) {
+	names, err := r.recordedNames(ctx)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err = r.syncNamespace(name); err != nil && !errors.Is(err, jlite.ErrNodeBlocked) {
 			return err
 		}
 	}
@@ -83,21 +90,23 @@ func (r *Runtime) runReconcile() {
 	}()
 	for {
 		changed := r.placed.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
 		if sub == nil || !sub.IsValid() {
-			ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
 			sub, _ = r.subscribeControl(ctx, transfer.NotifySubject(placementSubject("*")), &r.placed)
-			cancel()
 		}
-		for _, a := range r.cfg.Namespaces {
+		// Without the list, the known namespaces are still reconciled.
+		names, _ := r.recordedNames(ctx)
+		cancel()
+		for _, name := range names {
 			r.reconcile.Lock()
 			if r.closed {
 				r.reconcile.Unlock()
 				return
 			}
-			err := r.syncNamespace(a.Namespace)
+			err := r.syncNamespace(name)
 			if err != nil && !errors.Is(err, jlite.ErrNodeBlocked) {
 				r.mu.Lock()
-				if n := r.nodes[a.Namespace]; n != nil {
+				if n := r.nodes[name]; n != nil {
 					n.mu.Lock()
 					n.status.PlacementError = err.Error()
 					n.mu.Unlock()
@@ -119,7 +128,8 @@ func (r *Runtime) runReconcile() {
 // a never-assigned namespace only at its owner.
 func (r *Runtime) syncNamespace(name string) error {
 	seed, err := r.cfg.Assignment(name)
-	if err != nil {
+	created := errors.Is(err, jlite.ErrUnknownNamespace) && jlite.ValidID(name)
+	if err != nil && !created {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.options.Broker.RequestTimeout)
@@ -136,6 +146,9 @@ func (r *Runtime) syncNamespace(name string) error {
 		}
 		if rev != 0 {
 			return jlite.ErrStreamIdentity
+		}
+		if created {
+			return jlite.ErrUnknownNamespace
 		}
 		if seed.Owner != r.cfg.NodeID {
 			return nil
@@ -209,9 +222,9 @@ func (r *Runtime) setHosted(name string, host bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.hosted = nil
-	for _, a := range r.cfg.Namespaces {
-		if a.Namespace == name && host || a.Namespace != name && (r.nodes[a.Namespace] != nil || r.failed[a.Namespace] != nil) {
-			r.hosted = append(r.hosted, a.Namespace)
+	for _, known := range r.names() {
+		if known == name && host || known != name && (r.nodes[known] != nil || r.failed[known] != nil) {
+			r.hosted = append(r.hosted, known)
 		}
 	}
 }
@@ -329,7 +342,7 @@ var errTerminal = fmt.Errorf("%w", jlite.ErrOwnerFenced)
 func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) {
 	n, err := r.node(name)
 	terminal := errors.Is(err, errTerminal)
-	if r.cluster == nil || err != nil && !terminal && !errors.Is(err, jlite.ErrNotAssigned) {
+	if r.cluster == nil || err != nil && !terminal && !errors.Is(err, jlite.ErrNotAssigned) && !errors.Is(err, jlite.ErrUnknownNamespace) {
 		return n, err
 	}
 	read, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)

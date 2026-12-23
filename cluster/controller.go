@@ -125,6 +125,8 @@ func (c *controller) plan(cfg jlite.Config) (err error) {
  CREATE TABLE IF NOT EXISTS placements (
  namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, assignment TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('pending','active','removed')));
+ CREATE TABLE IF NOT EXISTS restores (
+ namespace TEXT PRIMARY KEY, source TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS bootstrap_refresh (
  namespace TEXT PRIMARY KEY,work TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS standby_progress (

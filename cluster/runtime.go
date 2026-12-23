@@ -48,6 +48,7 @@ type Runtime struct {
 	closeOnce      sync.Once
 	closeErr       error
 	cfg            jlite.Config
+	created        catalogue // namespaces beyond cfg's
 	hosted         []string
 	nodes          map[string]*Node
 	failed         map[string]error
@@ -252,7 +253,8 @@ func (r *Runtime) RetryOpen(namespace string) error {
 	return err
 }
 
-// Namespaces lists the hosted namespaces in configuration order.
+// Namespaces lists the hosted namespaces in configuration order, then those
+// created at runtime by name.
 func (r *Runtime) Namespaces() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -268,7 +270,7 @@ func (r *Runtime) node(namespace string) (*Node, error) {
 	if err := r.failed[namespace]; err != nil {
 		return nil, fmt.Errorf("%w: %w", jlite.ErrNodeBlocked, err)
 	}
-	if _, err := r.cfg.Assignment(namespace); err != nil {
+	if _, err := r.assignment(namespace); err != nil {
 		return nil, err
 	}
 	return nil, jlite.ErrNotAssigned

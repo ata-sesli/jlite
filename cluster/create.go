@@ -23,6 +23,9 @@ import (
 type catalogue struct {
 	mu      sync.RWMutex
 	created map[string]jlite.Assignment
+	// deleted holds the namespaces, also of the seed, whose deletion this
+	// node applied, and whether nothing of them remains here.
+	deleted map[string]bool
 }
 
 func (c *catalogue) add(a jlite.Assignment) {
@@ -32,6 +35,24 @@ func (c *catalogue) add(a jlite.Assignment) {
 		c.created = map[string]jlite.Assignment{}
 	}
 	c.created[a.Namespace] = a
+}
+
+func (c *catalogue) markDeleted(name string, done bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.deleted == nil {
+		c.deleted = map[string]bool{}
+	}
+	c.deleted[name] = done
+}
+
+// isDeleted reports whether this node applied a namespace's deletion, and
+// whether it finished.
+func (c *catalogue) isDeleted(name string) (deleted, done bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	done, deleted = c.deleted[name]
+	return deleted, done
 }
 
 // assignment returns a namespace's seed assignment, or the last record this
@@ -59,7 +80,7 @@ func (r *Runtime) known(ctx context.Context, name string) error {
 }
 
 // names lists the seed's namespaces in configuration order, then the created
-// ones by name.
+// ones by name, without the deleted ones that left nothing on this node.
 func (r *Runtime) names() []string {
 	var created []string
 	r.created.mu.RLock()
@@ -72,7 +93,13 @@ func (r *Runtime) names() []string {
 	for _, a := range r.cfg.Namespaces {
 		names = append(names, a.Namespace)
 	}
-	return append(names, created...)
+	return slices.DeleteFunc(append(names, created...), r.gone)
+}
+
+// gone reports whether a namespace is deleted and left nothing on this node.
+func (r *Runtime) gone(name string) bool {
+	_, done := r.created.isDeleted(name)
+	return done
 }
 
 // recordedNames is names with those of placement records this node has not
@@ -89,7 +116,7 @@ func (r *Runtime) recordedNames(ctx context.Context) ([]string, error) {
 	}
 	var found []string
 	for subject := range info.State.Subjects {
-		if name := strings.TrimPrefix(subject, placementSubject("")); !slices.Contains(names, name) {
+		if name := strings.TrimPrefix(subject, placementSubject("")); !slices.Contains(names, name) && !r.gone(name) {
 			found = append(found, name)
 		}
 	}
@@ -97,8 +124,8 @@ func (r *Runtime) recordedNames(ctx context.Context) ([]string, error) {
 	return append(names, found...), nil
 }
 
-// loadCreated fills the catalogue with the records this node accepted
-// before it restarted.
+// loadCreated fills the catalogue with the records this node accepted, and
+// the deletions it finished, before it restarted.
 func (r *Runtime) loadCreated() (err error) {
 	s, err := engine.PrepareSQL(r.controller.db, "SELECT assignment FROM placements")
 	if err != nil {
@@ -117,6 +144,9 @@ func (r *Runtime) loadCreated() (err error) {
 		}
 		if _, err = r.cfg.Assignment(p.Namespace); errors.Is(err, jlite.ErrUnknownNamespace) {
 			r.created.add(p.Assignment)
+		}
+		if p.Deleted {
+			r.created.markDeleted(p.Namespace, true)
 		}
 	}
 }
@@ -150,7 +180,8 @@ func (c *controller) restoreSource(name string) (source string, err error) {
 // namespace; the other nodes learn of it from its placement record. Repeating
 // the call with the same assignment resumes an interrupted create and returns
 // the namespace's placement. A name in use for anything else is
-// ErrPlacementConflict, with the placement that holds it.
+// ErrPlacementConflict, and a deleted one ErrNamespaceDeleted, each with the
+// placement that holds it.
 //
 // Unlike a seed namespace's, its Tracking is part of the record, so every
 // later owner publishes the same changes. Restore names a backup on this node.
@@ -182,6 +213,8 @@ func (r *Runtime) CreateNamespace(ctx context.Context, a jlite.Assignment) (jlit
 	desired := r.newPlacement(a)
 	p, err := r.fetchPlacement(ctx, s, a.Namespace)
 	switch {
+	case err == nil && p.Deleted:
+		return p, jlite.ErrNamespaceDeleted
 	case err == nil:
 		// Only the owner knows the backup, and only until it made the files.
 		desired.Revision = p.Revision

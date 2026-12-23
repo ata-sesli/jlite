@@ -26,7 +26,10 @@ type Placement struct {
 	// Revoked is the authority record that ended the owner's grant
 	// without its cooperation. FenceToken is then the confirmed cut, and is
 	// empty when nothing was confirmed.
-	Revoked        uint64 `json:"revoked,omitempty"`
+	Revoked uint64 `json:"revoked,omitempty"`
+	// Deleted ends the namespace for good. Its record stays, so that the
+	// name cannot be used again.
+	Deleted        bool   `json:"deleted,omitempty"`
 	OwnerIdentity  string `json:"owner_identity"`
 	OwnershipEpoch uint64 `json:"ownership_epoch"`
 }

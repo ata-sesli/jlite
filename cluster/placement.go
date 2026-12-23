@@ -36,8 +36,17 @@ func (r *Runtime) checkPlacement(p jlite.Placement) error {
 	return c.Validate()
 }
 
-// fenced reports a terminal placement: a cooperative fence or a revocation.
-func fenced(p jlite.Placement) bool { return p.FenceToken != "" || p.Revoked != 0 }
+// fenced reports a terminal placement: a cooperative fence, a revocation or
+// a deletion.
+func fenced(p jlite.Placement) bool { return p.FenceToken != "" || p.Revoked != 0 || p.Deleted }
+
+// refusal is the error of a request that a terminal placement refuses.
+func refusal(p jlite.Placement) error {
+	if p.Deleted {
+		return jlite.ErrNamespaceDeleted
+	}
+	return jlite.ErrOwnerFenced
+}
 
 func placementSubject(name string) string { return controlPrefix + "assignment." + name }
 
@@ -153,6 +162,9 @@ func (r *Runtime) RemoveStandby(ctx context.Context, name, node string, expected
 
 func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected uint64, op standbyChange) (jlite.Placement, error) {
 	return r.changePlacement(ctx, name, expected, func(ctx context.Context, s jetstream.Stream, p *jlite.Placement) error {
+		if r.draining(name) {
+			return jlite.ErrDraining
+		}
 		return r.editMembership(ctx, s, p, node, op)
 	})
 }
@@ -163,6 +175,9 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 // namespace already has changes nothing.
 func (r *Runtime) ChangePolicy(ctx context.Context, name string, policy jlite.NamespacePolicy, expected uint64) (jlite.Placement, error) {
 	return r.changePlacement(ctx, name, expected, func(_ context.Context, _ jetstream.Stream, p *jlite.Placement) error {
+		if r.draining(name) {
+			return jlite.ErrDraining
+		}
 		p.Policy = policy.Normalized()
 		return nil
 	})
@@ -179,12 +194,6 @@ func (r *Runtime) changePlacement(ctx context.Context, name string, expected uin
 	}
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
-	r.mu.RLock()
-	draining := r.drained != nil || r.drains[name] != nil
-	r.mu.RUnlock()
-	if draining {
-		return jlite.Placement{}, jlite.ErrDraining
-	}
 	if r.closed {
 		return jlite.Placement{}, jlite.ErrNodeClosed
 	}
@@ -199,7 +208,7 @@ func (r *Runtime) changePlacement(ctx context.Context, name string, expected uin
 		return jlite.Placement{}, err
 	}
 	if fenced(current) {
-		return current, jlite.ErrOwnerFenced
+		return current, refusal(current)
 	}
 	if current.Owner != r.cfg.NodeID {
 		return current, jlite.ErrNotOwner

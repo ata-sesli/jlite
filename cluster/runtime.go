@@ -270,6 +270,9 @@ func (r *Runtime) node(namespace string) (*Node, error) {
 	if err := r.failed[namespace]; err != nil {
 		return nil, fmt.Errorf("%w: %w", jlite.ErrNodeBlocked, err)
 	}
+	if deleted, _ := r.created.isDeleted(namespace); deleted {
+		return nil, jlite.ErrNamespaceDeleted
+	}
 	if _, err := r.assignment(namespace); err != nil {
 		return nil, err
 	}

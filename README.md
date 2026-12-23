@@ -426,7 +426,8 @@ directories.
 The node list is an allowlist. Each node registers a random identity in its
 controller. Never clone a controller or run two copies of a node. Keep the
 seed file unchanged after the first start; later placement comes from
-JetStream, and so do [namespaces created later](#creating-a-namespace).
+JetStream, and so do [created](#creating-a-namespace) and
+[deleted](#deleting-a-namespace) namespaces.
 
 Every change takes the current placement revision, from `ctl placement` or
 `Runtime.Placement`. After a conflict, timeout or lost reply, read the
@@ -439,6 +440,7 @@ placement again before deciding whether to retry.
 | `nominate-standby NODE REV` | `NominateStandby` | Make a caught-up standby a candidate owner |
 | `withdraw-standby NODE REV` | `WithdrawStandby` | Remove the nomination |
 | `change-policy FILE REV` | `ChangePolicy` | Replace the durability and read policy |
+| `delete-namespace REV` | `DeleteNamespace` | Delete the namespace. **It can't be undone.** |
 | `drain` | `Drain`, `DrainNamespace` | Stop new writes and finish accepted ones |
 | `switchover NODE REV` | `Switchover` | Hand a drained owner's namespace to a nominated standby |
 | `fence-owner REV` | `FenceOwner` | Retire a drained owner permanently. **The namespace goes offline.** |
@@ -481,7 +483,28 @@ it to the seed file.
   data subjects are missing, the call fails after up to a minute but the
   namespace exists. It stays blocked until you grant them.
 
-A namespace can't be deleted yet.
+### Deleting a namespace
+
+`ctl delete-namespace REV` on the owner, or `Runtime.DeleteNamespace`, takes a
+namespace away for good, whether it comes from the seed file or was created
+later. Commits in progress finish first. After that, every node refuses the
+namespace with `ErrNamespaceDeleted`; the other namespaces keep serving.
+
+- **The name can't be used again**, not even after a restart with the same seed
+  file. An offline node could otherwise take the new namespace for the old one.
+- **The data isn't erased.** Each node moves its copy to `DIR/retired/`, an
+  offline one when it returns. Remove the files yourself once you don't need
+  them. The owner deletes the namespace's three replication streams.
+- Changes not yet published are lost. Published batches stay readable until the
+  change stream discards them.
+- A transaction that has prepared the namespace blocks the delete with
+  `ErrTxHeld`; retry once it completes. One that hasn't prepared yet aborts.
+- A fenced or revoked namespace has no owner that could delete it. Promote a
+  standby first.
+- After a timeout or a crash, run the same command again. If a step fails after
+  the delete is recorded, such as a broker that refuses to delete the streams,
+  the call returns the error with the placement marked `deleted`. The namespace
+  is gone all the same, and the owner repeats the step.
 
 ### Authority and fencing
 
@@ -707,7 +730,7 @@ jlite ctl [--socket PATH] [--namespace NS] COMMAND
 | Requests | `write FILE`, `read FILE`, `search LIMIT FILE` (`-` reads stdin) |
 | Waits | `wait-received TOKEN`, `wait-applied TOKEN` |
 | Inspection | `namespaces`, `status`, `metrics`, `placement`, `schema` |
-| Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby`, `change-policy FILE REV`, `create-namespace FILE` |
+| Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby`, `change-policy FILE REV`, `create-namespace FILE`, `delete-namespace REV` |
 | Ownership | `drain`, `switchover`, `fence-owner`, `revoke-owner`, `promote` |
 | Maintenance | `retry-open`, `change-schema FILE`, `add-stores FILE`, `remove-stores FILE` |
 | Transactions | `provision-transactions`, `transact FILE`, `transaction ID`, `await-transaction ID` |

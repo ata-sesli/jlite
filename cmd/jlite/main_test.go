@@ -268,6 +268,10 @@ func TestParseCtl(t *testing.T) {
 	if err := parseCtl([]string{"create-namespace", created}, &c); err != nil || c.Assignment == nil || c.Assignment.Namespace != "notes" || c.Assignment.Owner != "a" || len(c.Assignment.Replicas) != 1 || len(c.Assignment.Tracking) != 1 {
 		t.Fatalf("create-namespace: %+v %v", c, err)
 	}
+	c = command{}
+	if err := parseCtl([]string{"delete-namespace", "7"}, &c); err != nil || c.Revision != 7 || !c.longWait() {
+		t.Fatalf("delete-namespace: %+v %v", c, err)
+	}
 	invalid := map[string]struct {
 		args  []string
 		flags command
@@ -285,6 +289,7 @@ func TestParseCtl(t *testing.T) {
 		"policy file":   {[]string{"change-policy", stores, "7"}, command{}, "invalid policy JSON"},
 		"create file":   {[]string{"create-namespace", stores}, command{}, "invalid namespace JSON"},
 		"policy rev":    {[]string{"change-policy", policy, "0"}, command{}, "invalid assignment revision"},
+		"delete rev":    {[]string{"delete-namespace", "0"}, command{}, "invalid assignment revision"},
 	}
 	for name, tc := range invalid {
 		c := tc.flags

@@ -43,33 +43,48 @@ func (r *Runtime) rejoin(ctx context.Context, name string) error {
 	if err := r.detach(name); err != nil {
 		return err
 	}
-	dir := filepath.Join(r.dir, "namespaces", name)
-	if _, err := os.Lstat(dir); err == nil {
-		retired := filepath.Join(r.dir, "retired")
-		if err = os.MkdirAll(retired, 0700); err != nil {
-			return err
-		}
-		if err = os.Rename(dir, filepath.Join(retired, fmt.Sprintf("%s.%d", name, time.Now().UnixNano()))); err != nil {
-			return err
-		}
-		if err = errors.Join(engine.SyncDir(retired), engine.SyncDir(filepath.Dir(dir))); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := r.retireFiles(name); err != nil {
 		return err
 	}
-	// The holds' native prepares moved aside with the copy.
-	if err := r.controller.setHolds(name, nil); err != nil {
+	if err := r.controller.forget(name); err != nil {
 		return err
-	}
-	// The fence goes last: while it remains, the next reconcile repeats
-	// the rejoin.
-	for _, table := range []string{"replication_work", "promotion_work", "bootstrap_refresh", "standby_progress", "owner_fences"} {
-		if err := engine.ExecuteSQL(r.controller.db, "DELETE FROM "+table+" WHERE namespace=?", name); err != nil {
-			return err
-		}
 	}
 	r.metrics.rejoins.Add(1)
+	return nil
+}
+
+// retireFiles moves this node's closed copy of name, if it has one, to
+// retired/<namespace>.<time>.
+func (r *Runtime) retireFiles(name string) error {
+	dir := filepath.Join(r.dir, "namespaces", name)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	retired := filepath.Join(r.dir, "retired")
+	if err := os.MkdirAll(retired, 0700); err != nil {
+		return err
+	}
+	if err := os.Rename(dir, filepath.Join(retired, fmt.Sprintf("%s.%d", name, time.Now().UnixNano()))); err != nil {
+		return err
+	}
+	return errors.Join(engine.SyncDir(retired), engine.SyncDir(filepath.Dir(dir)))
+}
+
+// forget drops what this node recorded about a copy that moved aside: its
+// holds, whose native prepares moved with it, its lineage's work, and its
+// rows in the further tables. The fence goes last: while it remains, the next
+// reconcile repeats a rejoin.
+func (c *controller) forget(name string, further ...string) error {
+	if err := c.setHolds(name, nil); err != nil {
+		return err
+	}
+	for _, table := range append(further, "replication_work", "promotion_work", "bootstrap_refresh", "standby_progress", "owner_fences") {
+		if err := engine.ExecuteSQL(c.db, "DELETE FROM "+table+" WHERE namespace=?", name); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

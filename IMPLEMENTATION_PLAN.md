@@ -1129,10 +1129,11 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: tasks 1 to 5 are implemented; nothing else here is.** The user chose
+**Status: tasks 1 to 6 are implemented; nothing else here is.** The user chose
 these four items and their order on 2026-12-22, and approved the design of
-writes across members with its two decisions. Tasks 6 to 8 wait for the
-decisions listed after them.
+writes across members with its two decisions. On 2026-12-23 the user asked for
+tasks 6 and 7, which follow the recommendations listed after the tasks. Task 8
+waits for its decision.
 
 A *member* is main (keyed records and tables) or one bound store (object,
 vector or graph). A *spanning write* changes several members of one namespace.
@@ -1458,6 +1459,18 @@ the owner, for seed and created namespaces alike.
   offline and returns later; crash after each step; recreate is refused; other
   namespaces keep serving.
 
+*Done.* `DeleteNamespace` and `applyDeleted` are in `cluster/delete.go`, the tests
+in `cluster/delete_test.go`. The delete goes through `changePlacement`, which
+closes the writer before it stores the record, so it needs no separate drain; a
+namespace that is already drained can be deleted too. The `placements` row of the
+local controller is written last and marks the local cleanup as finished; until
+then every reconcile pass repeats it. A cleanup step that fails is
+`ErrNodeBlocked`, so it can't keep the node from starting. If a successor deletes
+a namespace before it recorded its share of an inherited transaction, it records
+that part as resolved without a commit token: no copy is left to read
+(`recordInheritedDeleted`). A fenced or revoked namespace has no owner and can't
+be deleted until a standby is promoted.
+
 **Task 7. Choose a replica for reads.** Outcome: a node without a copy can send
 reads to a standby. Nodes with a copy keep reading it, and the `owner` read
 policy keeps going to the owner.
@@ -1506,7 +1519,8 @@ stands for explicit settings.
 of `scripts/qualify-cluster.sh`, on one Fedora host. That doesn't establish
 multi-host behaviour.
 
-**Decisions needed before tasks 6 to 8.**
+**Decisions for tasks 6 to 8.** Tasks 6 and 7 follow the recommendations in 1 to 3;
+the fourth is open.
 
 1. Task 6: does a deleted namespace's data move to `retired/`, for the operator
    to remove, or is it erased at once? This plan recommends `retired/`.

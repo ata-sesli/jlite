@@ -40,7 +40,7 @@ func (t *txSite) begin(ctx context.Context, id zova.PreparedXID, batches map[str
 			return d, err
 		}
 		if fenced(p) {
-			return d, jlite.ErrOwnerFenced
+			return d, refusal(p)
 		}
 		d.Parts = append(d.Parts, txPart{Placement: p, Mutations: batches[name]})
 	}
@@ -139,6 +139,12 @@ func (t *txSite) stepLocked(ctx context.Context, key string) error {
 					if wrote, err := t.recordInherited(ctx, d, i, n, current); wrote || err != nil {
 						return err
 					}
+				}
+				continue
+			}
+			if current.Deleted {
+				if wrote, err := t.recordInheritedDeleted(ctx, d, i, current); wrote || err != nil {
+					return err
 				}
 				continue
 			}

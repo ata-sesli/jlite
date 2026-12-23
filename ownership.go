@@ -7,14 +7,17 @@ import (
 // Errors of ownership: authority confirmation, fencing, draining, standby
 // removal, promotion and forwarding.
 var (
-	ErrOwnerRevoked  = errors.New("ownership revoked: the commit was not confirmed and is not authoritative")
-	ErrUnconfirmed   = errors.New("local commit not confirmed: authoritative outcome unknown")
-	ErrOwnerFenced   = errors.New("owner fenced, namespace offline")
-	ErrDrainRequired = errors.New("drain the node or the namespace before fencing")
-	ErrDraining      = errors.New("node is draining")
-	ErrStandbyBehind = errors.New("standby has not confirmed application through the owner cut")
-	ErrCandidate     = errors.New("withdraw standby nomination before removal")
-	ErrNotPromotable = errors.New("namespace has no revoked owner cut to promote from")
+	ErrOwnerRevoked = errors.New("ownership revoked: the commit was not confirmed and is not authoritative")
+	ErrUnconfirmed  = errors.New("local commit not confirmed: authoritative outcome unknown")
+	ErrOwnerFenced  = errors.New("owner fenced, namespace offline")
+	// ErrNamespaceDeleted means the namespace was deleted for good. Its name
+	// cannot be used again.
+	ErrNamespaceDeleted = errors.New("namespace deleted")
+	ErrDrainRequired    = errors.New("drain the node or the namespace before fencing")
+	ErrDraining         = errors.New("node is draining")
+	ErrStandbyBehind    = errors.New("standby has not confirmed application through the owner cut")
+	ErrCandidate        = errors.New("withdraw standby nomination before removal")
+	ErrNotPromotable    = errors.New("namespace has no revoked owner cut to promote from")
 	// ErrOwnerUnreachable means a forwarded request was not delivered to the
 	// namespace owner, so it did not execute there.
 	ErrOwnerUnreachable = errors.New("namespace owner is unreachable")

@@ -55,6 +55,7 @@ var wireErrors = []struct {
 }{
 	{"invalid_request", jlite.ErrInvalidRequest}, {"request_conflict", jlite.ErrRequestConflict}, {"request_epoch", jlite.ErrRequestEpoch},
 	{"row_exists", jlite.ErrRowExists}, {"row_not_found", jlite.ErrRowNotFound}, {"unknown_namespace", jlite.ErrUnknownNamespace},
+	{"namespace_deleted", jlite.ErrNamespaceDeleted},
 	{"not_owner", jlite.ErrNotOwner}, {"not_assigned", jlite.ErrNotAssigned}, {"not_applied", jlite.ErrNotApplied},
 	{"node_closed", jlite.ErrNodeClosed}, {"node_blocked", jlite.ErrNodeBlocked}, {"draining", jlite.ErrDraining},
 	{"owner_fenced", jlite.ErrOwnerFenced}, {"ownership_epoch", jlite.ErrOwnershipEpoch}, {"placement_conflict", jlite.ErrPlacementConflict},
@@ -121,7 +122,7 @@ func (r *Runtime) currentPlacement(ctx context.Context, namespace string) (jlite
 	defer cancel()
 	p, err := r.Placement(ctx, namespace)
 	if err == nil && fenced(p) {
-		err = jlite.ErrOwnerFenced
+		err = refusal(p)
 	}
 	return p, err
 }

@@ -119,7 +119,7 @@ func (r *Runtime) fenceOwner(ctx context.Context, name string, expected uint64, 
 		return p, jlite.ErrNotOwner
 	}
 	if fenced(p) {
-		return p, jlite.ErrOwnerFenced
+		return p, refusal(p)
 	}
 	if expected != p.Revision {
 		return p, jlite.ErrPlacementConflict

@@ -190,7 +190,7 @@ func (t *txSite) validate(d txRecord) error {
 				return engine.ErrTxInvariant
 			}
 		}
-		if d.Decision == txCommit && p.PrepareToken == "" || d.Complete && !p.Resolved || p.Resolved && (d.Decision == "" || p.PrepareToken != "" && p.ResolutionToken == "") {
+		if d.Decision == txCommit && p.PrepareToken == "" || d.Complete && !p.Resolved || p.Resolved && (d.Decision == "" || p.PrepareToken != "" && p.ResolutionToken == "" && p.ResolutionGrant == nil) {
 			return engine.ErrTxInvariant
 		}
 	}
@@ -321,6 +321,10 @@ func (t *txSite) checkPartChange(ctx context.Context, d txRecord, a, b txPart) e
 		if active.Grant == nil || *active.Grant != *g {
 			// Another node took over since the caller read its placement.
 			return errTxConflict
+		}
+		// Only a deleted namespace has no cut that covers the resolution.
+		if b.PrepareToken != "" && b.ResolutionToken == "" && !active.Deleted {
+			return engine.ErrTxInvariant
 		}
 		if ref := transferOf(active, d.key()); ref != nil && ref.Stream != t.created {
 			return engine.ErrTxInvariant

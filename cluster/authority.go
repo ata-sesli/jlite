@@ -327,7 +327,7 @@ func (r *Runtime) RevokeOwner(ctx context.Context, name string, expected uint64)
 		return p, nil
 	}
 	if fenced(p) {
-		return p, jlite.ErrOwnerFenced
+		return p, refusal(p)
 	}
 	if p.Revision != expected {
 		return p, jlite.ErrPlacementConflict

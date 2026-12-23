@@ -45,7 +45,7 @@ type command struct {
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "change-policy", "create-namespace", "provision-transactions", "provision-changes", "transact", "await-transaction", "write", "change-schema", "add-stores", "remove-stores":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "change-policy", "create-namespace", "delete-namespace", "provision-transactions", "provision-changes", "transact", "await-transaction", "write", "change-schema", "add-stores", "remove-stores":
 		return true
 	}
 	return false
@@ -196,7 +196,7 @@ func applyNamespaceCommand(ctx context.Context, n *cluster.Runtime, c command) r
 	var r response
 	var err error
 	switch c.Operation {
-	case "placement", "fence-owner", "revoke-owner", "switchover", "promote", "nominate-standby", "withdraw-standby", "add-standby", "remove-standby", "change-policy":
+	case "placement", "fence-owner", "revoke-owner", "switchover", "promote", "nominate-standby", "withdraw-standby", "add-standby", "remove-standby", "change-policy", "delete-namespace":
 		err = applyPlacementCommand(ctx, n, c, &r)
 	case "status", "retry-open", "wait-received", "wait-applied":
 		err = applyStatusCommand(ctx, n, c, &r)
@@ -248,6 +248,8 @@ func applyPlacementCommand(ctx context.Context, n *cluster.Runtime, c command, r
 			return errors.New("policy required")
 		}
 		p, err = n.ChangePolicy(ctx, c.Namespace, *c.Policy, c.Revision)
+	case "delete-namespace":
+		p, err = n.DeleteNamespace(ctx, c.Namespace, c.Revision)
 	}
 	if p.Revision != 0 {
 		r.Placement = &p

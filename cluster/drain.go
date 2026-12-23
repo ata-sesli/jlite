@@ -102,6 +102,13 @@ func (r *Runtime) DrainNamespace(ctx context.Context, name string) error {
 	return nil
 }
 
+// draining reports whether the runtime or the namespace drains or drained.
+func (r *Runtime) draining(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.drained != nil || r.drains[name] != nil
+}
+
 // drainedFor reports whether the runtime or the namespace completed a drain.
 func (r *Runtime) drainedFor(name string) bool {
 	r.mu.RLock()

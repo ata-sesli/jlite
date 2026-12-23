@@ -269,7 +269,7 @@ namespace):
 
 Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. The writes across members are
 approved and implemented, also in transactions, and so are policy changes and
-creating a namespace. The rest is not started.
+creating and deleting a namespace. The rest is not started.
 
 - [x] Writes across members in the engine: one request changes main and stores
   atomically. `writer_span_test.go`.
@@ -294,6 +294,11 @@ creating a namespace. The rest is not started.
   (`TestCreateNamespaceInterrupted`), a missing broker permission
   (`TestCreateNamespaceDenied`), and a transaction, a subscription and a failover
   (`TestCreatedNamespaceFailover`).
-- [ ] Delete a namespace at runtime.
+- [x] Delete a namespace at runtime: under writes, with a standby offline, of a
+  seed namespace, and across a restart of all (`TestDeleteNamespace`), a crash
+  after each step (`TestDeleteNamespaceInterrupted`), a broker that refuses to
+  delete the streams (`TestDeleteNamespaceDenied`), and transactions that hold,
+  name or inherited the namespace (`TestDeleteNamespacePrepared`,
+  `TestDeleteNamespaceInherited`).
 - [ ] Choose a standby for forwarded reads by replication lag.
 - [ ] Policy presets.

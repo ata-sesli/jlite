@@ -189,7 +189,9 @@ func (r *Runtime) resolveRevoked(ctx context.Context, db *zova.DB, p jlite.Place
 }
 
 // inherited returns this node's writer and placement if it owns part p's
-// namespace in a later lineage than the one p pinned, else a nil node.
+// namespace in a later lineage than the one p pinned, else a nil node. A
+// deleted placement without a node means this node's later lineage deleted
+// the namespace.
 func (t *txSite) inherited(ctx context.Context, p txPart) (*Node, jlite.Placement, error) {
 	n, failure := t.r.node(p.Placement.Namespace)
 	if errors.Is(failure, jlite.ErrNotAssigned) || failure == nil && (n.writer == nil || n.epoch <= p.Placement.OwnershipEpoch) {
@@ -199,7 +201,10 @@ func (t *txSite) inherited(ctx context.Context, p txPart) (*Node, jlite.Placemen
 	if err != nil {
 		return nil, current, err
 	}
-	if current.Owner != t.r.cfg.NodeID || fenced(current) || current.Grant == nil || current.OwnershipEpoch <= p.Placement.OwnershipEpoch {
+	if current.Owner != t.r.cfg.NodeID || fenced(current) && !current.Deleted || current.Grant == nil || current.OwnershipEpoch <= p.Placement.OwnershipEpoch {
+		return nil, jlite.Placement{}, nil
+	}
+	if current.Deleted {
 		return nil, current, nil
 	}
 	if failure != nil {
@@ -219,13 +224,10 @@ func (t *txSite) inherited(ctx context.Context, p txPart) (*Node, jlite.Placemen
 // whether it wrote the record.
 func (t *txSite) recordInherited(ctx context.Context, d txRecord, i int, n *Node, current jlite.Placement) (bool, error) {
 	part := &d.Parts[i]
-	if d.Coordinator != t.r.cfg.NodeID && (d.Coordinator == part.Placement.Owner || d.Coordinator == current.Grant.Source) {
-		_, err := t.takeover(ctx, d.key(), d.revision)
-		return true, err
-	}
-	if d.Decision == "" {
-		// The coordinator aborts it: the pinned placement is superseded.
-		return false, nil
+	if wrote, err := t.takeInherited(ctx, d, i, current); wrote || err != nil || d.Decision == "" {
+		// The coordinator aborts an undecided one: the pinned placement is
+		// superseded.
+		return wrote, err
 	}
 	want := zova.PreparedOutcomeAborted
 	if d.Decision == txCommit {
@@ -250,6 +252,17 @@ func (t *txSite) recordInherited(ctx context.Context, d txRecord, i int, n *Node
 	grant := *current.Grant
 	part.Database, part.Resolved, part.ResolutionToken, part.ResolutionGrant = grant.Database, true, token, &grant
 	_, err = t.append(ctx, d)
+	return true, err
+}
+
+// takeInherited takes over an inherited transaction that the owner of its
+// part i, or the owner this node replaced, coordinated. It reports whether it
+// did.
+func (t *txSite) takeInherited(ctx context.Context, d txRecord, i int, current jlite.Placement) (bool, error) {
+	if d.Coordinator == t.r.cfg.NodeID || d.Coordinator != d.Parts[i].Placement.Owner && d.Coordinator != current.Grant.Source {
+		return false, nil
+	}
+	_, err := t.takeover(ctx, d.key(), d.revision)
 	return true, err
 }
 

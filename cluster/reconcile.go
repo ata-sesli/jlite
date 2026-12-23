@@ -158,6 +158,9 @@ func (r *Runtime) syncNamespace(name string) error {
 	if err != nil {
 		return err
 	}
+	if p.Deleted {
+		return r.applyPlacement(p)
+	}
 	if fenced(p) && p.Successor == r.cfg.NodeID {
 		// Only a terminal record naming this node can trigger promotion. A
 		// failed attempt leaves the namespace offline here, not the runtime.
@@ -247,6 +250,12 @@ func (r *Runtime) applyPlacement(p jlite.Placement) error {
 	}
 	if p.Revision < rev || p.Revision == rev && old != string(data) {
 		return jlite.ErrPlacementConflict
+	}
+	if p.Deleted {
+		if p.Revision == rev {
+			return nil
+		}
+		return r.applyDeleted(p, string(data))
 	}
 	host := p.Hosts(r.cfg.NodeID)
 	if p.Revision != rev {
@@ -349,14 +358,14 @@ func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) 
 	defer cancel()
 	refused := err
 	p, err := r.Placement(read, name)
-	if terminal && (err != nil || fenced(p) || p.Owner != r.cfg.NodeID) {
+	if terminal && !p.Deleted && (err != nil || fenced(p) || p.Owner != r.cfg.NodeID) {
 		return nil, refused
 	}
 	if err != nil {
 		return nil, err
 	}
 	if fenced(p) {
-		return nil, jlite.ErrOwnerFenced
+		return nil, refusal(p)
 	}
 	if n == nil && p.Owner == r.cfg.NodeID {
 		if n, err = r.awaitNode(ctx, name); err != nil {

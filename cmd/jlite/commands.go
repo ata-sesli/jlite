@@ -37,11 +37,13 @@ type command struct {
 	Limit    int                 `json:"limit,omitempty"`
 	Tables   []jlite.TableSpec   `json:"tables,omitempty"`
 	Stores   []jlite.StoreSpec   `json:"stores,omitempty"`
+	// Policy is set by "change-policy".
+	Policy *jlite.NamespacePolicy `json:"policy,omitempty"`
 }
 
 func (c command) longWait() bool {
 	switch c.Operation {
-	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "provision-transactions", "provision-changes", "transact", "await-transaction", "write", "change-schema", "add-stores", "remove-stores":
+	case "fence-owner", "revoke-owner", "switchover", "promote", "drain", "put", "delete", "add-standby", "remove-standby", "nominate-standby", "withdraw-standby", "change-policy", "provision-transactions", "provision-changes", "transact", "await-transaction", "write", "change-schema", "add-stores", "remove-stores":
 		return true
 	}
 	return false
@@ -177,7 +179,7 @@ func applyNamespaceCommand(ctx context.Context, n *cluster.Runtime, c command) r
 	var r response
 	var err error
 	switch c.Operation {
-	case "placement", "fence-owner", "revoke-owner", "switchover", "promote", "nominate-standby", "withdraw-standby", "add-standby", "remove-standby":
+	case "placement", "fence-owner", "revoke-owner", "switchover", "promote", "nominate-standby", "withdraw-standby", "add-standby", "remove-standby", "change-policy":
 		err = applyPlacementCommand(ctx, n, c, &r)
 	case "status", "retry-open", "wait-received", "wait-applied":
 		err = applyStatusCommand(ctx, n, c, &r)
@@ -224,6 +226,11 @@ func applyPlacementCommand(ctx context.Context, n *cluster.Runtime, c command, r
 		p, err = n.AddStandby(ctx, c.Namespace, c.Standby, c.Revision)
 	case "remove-standby":
 		p, err = n.RemoveStandby(ctx, c.Namespace, c.Standby, c.Revision)
+	case "change-policy":
+		if c.Policy == nil {
+			return errors.New("policy required")
+		}
+		p, err = n.ChangePolicy(ctx, c.Namespace, *c.Policy, c.Revision)
 	}
 	if p.Revision != 0 {
 		r.Placement = &p

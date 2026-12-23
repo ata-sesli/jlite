@@ -268,7 +268,8 @@ namespace):
 ## Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
 Design: "Phase 13" in `IMPLEMENTATION_PLAN.md`. The writes across members are
-approved and implemented, also in transactions. The rest is not started.
+approved and implemented, also in transactions, and so are policy changes. The
+rest is not started.
 
 - [x] Writes across members in the engine: one request changes main and stores
   atomically. `writer_span_test.go`.
@@ -283,7 +284,10 @@ approved and implemented, also in transactions. The rest is not started.
 - [x] Transactions whose writes span members of a namespace: restart
   (`TestSpanningTransaction`), switchover (`TestSuccessorPrepared/span`),
   failover (`TestFailoverPreparedSpan`) and the `transaction` drill.
-- [ ] Change a namespace's policy at runtime.
+- [x] Change a namespace's policy at runtime: under concurrent writes and across
+  a restart (`TestChangePolicy`), a switchover and a failover
+  (`TestChangePolicySuccessors`), and for forwarded requests
+  (`TestForwardFollowsPolicy`).
 - [ ] Create a namespace at runtime.
 - [ ] Delete a namespace at runtime.
 - [ ] Choose a standby for forwarded reads by replication lag.

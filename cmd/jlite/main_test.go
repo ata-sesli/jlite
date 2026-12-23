@@ -252,6 +252,14 @@ func TestParseCtl(t *testing.T) {
 			t.Fatalf("%s: %+v %v", op, c, err)
 		}
 	}
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(policy, []byte(`{"write":"applied","required_standbys":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := command{}
+	if err := parseCtl([]string{"change-policy", policy, "7"}, &c); err != nil || c.Revision != 7 || c.Policy == nil || *c.Policy != (jlite.NamespacePolicy{Write: "applied", RequiredStandbys: 1}) {
+		t.Fatalf("change-policy: %+v %v", c, err)
+	}
 	invalid := map[string]struct {
 		args  []string
 		flags command
@@ -266,6 +274,8 @@ func TestParseCtl(t *testing.T) {
 		"sequence":      {[]string{"get", "k", "x"}, command{}, "invalid minimum sequence"},
 		"arity":         {[]string{"status", "extra"}, command{}, "invalid control arguments"},
 		"file":          {[]string{"write", stores}, command{}, "invalid write JSON"},
+		"policy file":   {[]string{"change-policy", stores, "7"}, command{}, "invalid policy JSON"},
+		"policy rev":    {[]string{"change-policy", policy, "0"}, command{}, "invalid assignment revision"},
 	}
 	for name, tc := range invalid {
 		c := tc.flags

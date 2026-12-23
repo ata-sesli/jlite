@@ -110,23 +110,20 @@ func forwardable(err error) bool {
 	return (errors.Is(err, jlite.ErrNotOwner) || errors.Is(err, jlite.ErrNotAssigned)) && !errors.Is(err, jlite.ErrNodeBlocked)
 }
 
-// currentOwner names the owner and ownership epoch a forwarded request
+// currentPlacement names the owner and ownership epoch a forwarded request
 // must reach: the authoritative placement when managed, else the configuration.
-func (r *Runtime) currentOwner(ctx context.Context, namespace string) (string, uint64, error) {
+func (r *Runtime) currentPlacement(ctx context.Context, namespace string) (jlite.Placement, error) {
 	if r.cluster == nil {
 		a, err := r.cfg.Assignment(namespace)
-		return a.Owner, jlite.OwnershipEpoch, err
+		return jlite.Placement{Assignment: a, OwnershipEpoch: jlite.OwnershipEpoch}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
 	defer cancel()
 	p, err := r.Placement(ctx, namespace)
-	if err != nil {
-		return "", 0, err
+	if err == nil && fenced(p) {
+		err = jlite.ErrOwnerFenced
 	}
-	if fenced(p) {
-		return "", 0, jlite.ErrOwnerFenced
-	}
-	return p.Owner, p.OwnershipEpoch, nil
+	return p, err
 }
 
 // forward sends a request refused locally with cause to the current owner. A
@@ -144,15 +141,15 @@ func (r *Runtime) forward(ctx context.Context, cause error, call rpcCall) (rpcRe
 	} else {
 		namespace, epoch = call.Read.Namespace, &call.Read.OwnershipEpoch
 	}
-	var owner string
-	var current uint64
-	var err error
 	var refused notHosted
-	if errors.As(cause, &refused) {
-		owner, current = refused.owner, refused.epoch
-	} else if owner, current, err = r.currentOwner(ctx, namespace); err != nil {
-		return rpcReply{}, err
+	if !errors.As(cause, &refused) {
+		var err error
+		if refused.placement, err = r.currentPlacement(ctx, namespace); err != nil {
+			return rpcReply{}, err
+		}
 	}
+	p := refused.placement
+	owner := p.Owner
 	if owner == r.cfg.NodeID {
 		return rpcReply{}, cause
 	}
@@ -160,12 +157,11 @@ func (r *Runtime) forward(ctx context.Context, cause error, call rpcCall) (rpcRe
 		return rpcReply{}, fmt.Errorf("%w: %s: no broker connection", jlite.ErrOwnerUnreachable, owner)
 	}
 	if *epoch == 0 {
-		*epoch = current
+		*epoch = p.OwnershipEpoch
 	}
 	if _, ok := ctx.Deadline(); !ok {
-		a, _ := r.cfg.Assignment(namespace)
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.options.Broker.RequestTimeout+time.Duration(a.Policy.TimeoutMS)*time.Millisecond)
+		ctx, cancel = context.WithTimeout(ctx, r.options.Broker.RequestTimeout+time.Duration(p.Policy.TimeoutMS)*time.Millisecond)
 		defer cancel()
 	}
 	deadline, _ := ctx.Deadline()

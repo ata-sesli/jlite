@@ -351,7 +351,7 @@ func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) 
 		}
 	}
 	if n == nil || !p.Hosts(r.cfg.NodeID) {
-		return nil, notHosted{owner: p.Owner, epoch: p.OwnershipEpoch}
+		return nil, notHosted{p}
 	}
 	if n.epoch != p.OwnershipEpoch {
 		return nil, jlite.ErrOwnershipEpoch
@@ -363,11 +363,8 @@ func (r *Runtime) assignedNode(ctx context.Context, name string) (*Node, error) 
 }
 
 // notHosted refuses a request for a namespace this node holds no copy of,
-// naming the owner and epoch the placement gave.
-type notHosted struct {
-	owner string
-	epoch uint64
-}
+// carrying the placement it read.
+type notHosted struct{ placement jlite.Placement }
 
 func (notHosted) Error() string { return jlite.ErrNotAssigned.Error() }
 func (notHosted) Unwrap() error { return jlite.ErrNotAssigned }

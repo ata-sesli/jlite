@@ -5,14 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
-	"slices"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"jlite"
 	"jlite/internal/engine"
 )
 
-// Only the seed owner holds a placement without a grant.
+// Only the seed owner holds a placement without a grant. The policy can
+// differ from the seed's; Validate checks it against the current replicas.
 func (r *Runtime) checkPlacement(p jlite.Placement) error {
 	seed, err := r.cfg.Assignment(p.Namespace)
 	if err != nil {
@@ -22,7 +22,7 @@ func (r *Runtime) checkPlacement(p jlite.Placement) error {
 	if p.Grant != nil {
 		owner = p.Grant.Node
 	}
-	if p.Owner != owner || p.Policy != seed.Policy || engine.CanonicalSchema(p.Schema()) != engine.CanonicalSchema(seed.Schema()) {
+	if p.Owner != owner || p.Policy != p.Policy.Normalized() || engine.CanonicalSchema(p.Schema()) != engine.CanonicalSchema(seed.Schema()) {
 		return jlite.ErrIdentityMismatch
 	}
 	c := r.cfg
@@ -128,14 +128,30 @@ func (r *Runtime) RemoveStandby(ctx context.Context, name, node string, expected
 }
 
 func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected uint64, op standbyChange) (jlite.Placement, error) {
+	return r.changePlacement(ctx, name, expected, func(ctx context.Context, s jetstream.Stream, p *jlite.Placement) error {
+		return r.editMembership(ctx, s, p, node, op)
+	})
+}
+
+// ChangePolicy replaces the namespace's durability and read policy. It runs
+// on the owner. A write that still waits for standbys fails, with its
+// sequence, and its retry follows the new policy. Setting the policy the
+// namespace already has changes nothing.
+func (r *Runtime) ChangePolicy(ctx context.Context, name string, policy jlite.NamespacePolicy, expected uint64) (jlite.Placement, error) {
+	return r.changePlacement(ctx, name, expected, func(_ context.Context, _ jetstream.Stream, p *jlite.Placement) error {
+		p.Policy = policy.Normalized()
+		return nil
+	})
+}
+
+// changePlacement applies edit to the placement of a namespace this node
+// owns, if its revision is still expected and no transaction holds it.
+func (r *Runtime) changePlacement(ctx context.Context, name string, expected uint64, edit func(context.Context, jetstream.Stream, *jlite.Placement) error) (jlite.Placement, error) {
 	if r.cluster == nil {
 		return jlite.Placement{}, jlite.ErrStaticPlacement
 	}
 	if _, err := r.cfg.Assignment(name); err != nil {
 		return jlite.Placement{}, err
-	}
-	if !slices.Contains(r.cfg.Nodes, node) {
-		return jlite.Placement{}, jlite.ErrInvalidConfig
 	}
 	r.reconcile.Lock()
 	defer r.reconcile.Unlock()
@@ -164,9 +180,6 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 	if current.Owner != r.cfg.NodeID {
 		return current, jlite.ErrNotOwner
 	}
-	if node == current.Owner {
-		return current, jlite.ErrInvalidConfig
-	}
 	if expected != current.Revision {
 		return current, jlite.ErrPlacementConflict
 	}
@@ -191,8 +204,14 @@ func (r *Runtime) changeStandby(ctx context.Context, name, node string, expected
 		}
 	}
 	desired := current
-	if err = r.editMembership(ctx, s, &desired, node, op); err != nil {
+	if err = edit(ctx, s, &desired); err != nil {
 		return current, err
+	}
+	if err = r.checkPlacement(desired); err != nil {
+		return current, err
+	}
+	if reflect.DeepEqual(desired, current) {
+		return current, nil
 	}
 	// Stop admission and drain before CAS. On an ambiguous result the old
 	// writer stays closed until reconciliation reads the authoritative state.

@@ -1129,7 +1129,7 @@ Use Zova's [Gate S qualification](https://github.com/ata-sesli/zova/issues/370) 
 
 ### Phase 13 — Spanning writes, namespace lifecycle, read routing and presets
 
-**Status: tasks 1 to 3 are implemented; nothing else here is.** The user chose
+**Status: tasks 1 to 4 are implemented; nothing else here is.** The user chose
 these four items and their order on 2026-12-22, and approved the design of
 writes across members with its two decisions. Tasks 6 to 8 wait for the
 decisions listed after them.
@@ -1389,6 +1389,13 @@ changes.
 - Tests: raise and lower durability under concurrent writes; refuse a policy the
   replicas can't meet and a stale revision; the policy survives a restart, a
   switchover and a failover.
+
+*Done.* `changePlacement` is the shared function. As with a standby change, an
+admitted write finishes its commit, but not its wait for standbys: it returns
+`ErrNodeClosed` with its sequence, and its retry follows the new policy. Setting
+the current policy again writes no new revision. `forward` needed the placement
+that `reconcile.go` had read, so `notHosted` now carries it. The tests are in
+`cluster/policy_test.go`.
 
 **Task 5. Create a namespace at runtime.** Outcome:
 `Runtime.CreateNamespace(ctx, assignment)` and `ctl create-namespace FILE`, run

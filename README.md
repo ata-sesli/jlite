@@ -341,6 +341,10 @@ Set `policy` per namespace:
 The wait defaults to 3 seconds; `timeout_ms` sets 1–60,000. A failed or
 offline standby never lowers the required count.
 
+In a managed cluster, `ctl change-policy FILE REV` on the owner replaces the
+policy while the cluster runs ([Ownership](#ownership)). `FILE` holds the
+`policy` object above; fields you leave out get their defaults.
+
 | Read policy | Behaviour |
 |---|---|
 | `local` (default) | serve the local snapshot |
@@ -434,11 +438,20 @@ placement again before deciding whether to retry.
 | `remove-standby NODE REV` | `RemoveStandby` | Remove a standby; it keeps its files |
 | `nominate-standby NODE REV` | `NominateStandby` | Make a caught-up standby a candidate owner |
 | `withdraw-standby NODE REV` | `WithdrawStandby` | Remove the nomination |
+| `change-policy FILE REV` | `ChangePolicy` | Replace the durability and read policy |
 | `drain` | `Drain`, `DrainNamespace` | Stop new writes and finish accepted ones |
 | `switchover NODE REV` | `Switchover` | Hand a drained owner's namespace to a nominated standby |
 | `fence-owner REV` | `FenceOwner` | Retire a drained owner permanently. **The namespace goes offline.** |
 | `revoke-owner REV` | `RevokeOwner` | Revoke the owner from any node, without its cooperation. **The namespace goes offline.** |
 | `promote REV` | `Promote` | On a nominated standby, take over a revoked namespace |
+
+Adding or removing a standby and changing the policy briefly close the
+namespace on its owner. Commits in progress finish first. A write that is still
+waiting for standbys returns `ErrNodeClosed` with its `Sequence`; retry it with
+the same request ID, and it follows the new policy. `change-policy` refuses a
+policy that needs more standbys than the namespace has. The policy in the
+control stream then replaces the seed file's, also after a restart, a switchover
+or a failover.
 
 ### Authority and fencing
 
@@ -634,7 +647,7 @@ Unknown fields are rejected.
 | `nodes` | Allowed node names |
 | `cluster_id` | Opt in to managed placement; omit for a static cluster |
 | `namespaces[].namespace`, `owner`, `replicas` | Placement: owner and standbys |
-| `namespaces[].policy` | `read`, `write`, `required_standbys`, `timeout_ms` |
+| `namespaces[].policy` | `read`, `write`, `required_standbys`, `timeout_ms`; the initial policy in a managed cluster |
 | `namespaces[].stores`, `tables` | The initial schema |
 | `namespaces[].tracking` | Tables whose changes the owner publishes |
 | `namespaces[].restore` | A backup to create the namespace from |
@@ -664,7 +677,7 @@ jlite ctl [--socket PATH] [--namespace NS] COMMAND
 | Requests | `write FILE`, `read FILE`, `search LIMIT FILE` (`-` reads stdin) |
 | Waits | `wait-received TOKEN`, `wait-applied TOKEN` |
 | Inspection | `namespaces`, `status`, `metrics`, `placement`, `schema` |
-| Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby` |
+| Placement | `add-standby`, `remove-standby`, `nominate-standby`, `withdraw-standby`, `change-policy FILE REV` |
 | Ownership | `drain`, `switchover`, `fence-owner`, `revoke-owner`, `promote` |
 | Maintenance | `retry-open`, `change-schema FILE`, `add-stores FILE`, `remove-stores FILE` |
 | Transactions | `provision-transactions`, `transact FILE`, `transaction ID`, `await-transaction ID` |

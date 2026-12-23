@@ -61,6 +61,9 @@ const (
 func (r *Runtime) editMembership(ctx context.Context, s jetstream.Stream, p *jlite.Placement, node string, op standbyChange) error {
 	index := slices.Index(p.Replicas, node)
 	candidate := slices.IndexFunc(p.Candidates, func(c jlite.PromotionCandidate) bool { return c.Node == node })
+	if !slices.Contains(r.cfg.Nodes, node) || node == p.Owner {
+		return jlite.ErrInvalidConfig
+	}
 	if op == addReplica && index >= 0 || op != addReplica && index < 0 {
 		return jlite.ErrInvalidConfig
 	}
@@ -119,5 +122,5 @@ func (r *Runtime) editMembership(ctx context.Context, s jetstream.Stream, p *jli
 	default:
 		return jlite.ErrInvalidConfig
 	}
-	return r.checkPlacement(*p)
+	return nil
 }

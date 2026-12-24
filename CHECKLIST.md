@@ -144,8 +144,20 @@ namespace):
   `ctl read-snapshot`. "Cross-namespace snapshot reads" in
   `IMPLEMENTATION_PLAN.md`, `cluster/snapshot_test.go` and
   `TestSnapshotUnderFailures`.
-- [ ] Show that the snapshot tests notice a broken check: disable the comparison of
-  marks, the transaction rule and the authority check one at a time.
+- [x] Show that the snapshot tests notice a broken check: six variants, each with
+  one part of the check removed or misplaced, all fail a test. Two went unnoticed
+  until `TestSnapshotAppliedDuringCheck` and a revocation that only the chain
+  shows (`TestSnapshotLostOwner`) were added.
+- [x] Transaction workers receive the notifications they wait on
+  (`TestTransactionNotifications`). The subscription always failed, so they
+  worked on their timers alone.
+- [x] Adding and removing stores of a replicated namespace no longer gets stuck.
+  Handles kept a claim on a removed store's file, which refused the next removal
+  for good (`TestRemoveStoresWhileRead`, `TestRemoveStoresReplicatedWhileRead`).
+- [ ] Zova 88b643f: an unbind that leaves changes in a store's log damages the set.
+  `checkpointDeparted` checkpoints through a connection that has read nothing,
+  which SQLite reports as done without copying. jlite refuses such a removal with
+  Busy. Report it, and lift the refusal once Zova is fixed.
 - [ ] Measure snapshot retries and latency against the write rate (benchmark row
   17). The result decides whether owners pause writers for a snapshot.
 - [ ] Test a snapshot whose owner restarts between the rounds with a transaction
@@ -359,5 +371,9 @@ Design: "Phase 14" in `IMPLEMENTATION_PLAN.md`.
   drill. The order of the two steps is older than the embedded server. Options:
   report it as a status error; let a standby take over without the commit, which
   loses a commit that readers may have seen; publish before confirming.
+  Reproduced on December 24, 2026: confirmed cut 28, standby at 27, no takeover in
+  25 s. The share of time an owner has such a commit grows with the write rate:
+  0.5% at 1 write/s, 6.5% at 10, about 30% at 50, about 75% at 200, 99% at 900.
+  `TestSnapshotUnderFailures` lets the owner return and cuts it off again.
 - [ ] Reload certificates without a restart.
 - [ ] Add and remove nodes at runtime.

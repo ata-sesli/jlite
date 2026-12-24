@@ -1,7 +1,7 @@
 github.com/antithesishq/antithesis-sdk-go v0.8.0-default-no-op h1:1BOWQJweNyvZMlpAHXGLiZQn9S+QXGcz3xh94lC0w6E=
 github.com/antithesishq/antithesis-sdk-go v0.8.0-default-no-op/go.mod h1:FQyySiasQQM8735Ddel3MRojmy4dA1IqCeyJ5jmPMbI=
-github.com/ata-sesli/zova/bindings/go/v2 v2.0.0-20261221063750-88b643f0dc53 h1:K24wsfD8sYaey0qH6S/ZXmdbBIOA86xrlZmsQfNkIdA=
-github.com/ata-sesli/zova/bindings/go/v2 v2.0.0-20261221063750-88b643f0dc53/go.mod h1:O859ONhtZkeCHyeZqbAynhor0obEhGkTE7KGK/MQAQg=
+github.com/ata-sesli/zova/bindings/go/v2 v2.0.0-alpha.1 h1:1G5/Xx4+K0+LJefExVCc2l7mYbfBnRc3irDyMd7l9rE=
+github.com/ata-sesli/zova/bindings/go/v2 v2.0.0-alpha.1/go.mod h1:O859ONhtZkeCHyeZqbAynhor0obEhGkTE7KGK/MQAQg=
 github.com/google/go-tpm v0.9.8 h1:slArAR9Ft+1ybZu0lBwpSmpwhRXaa85hWtMinMyRAWo=
 github.com/google/go-tpm v0.9.8/go.mod h1:h9jEsEECg7gtLis0upRBQU+GhYVH6jMjrFxI8u6bVUY=
 github.com/klauspost/compress v1.20.0 h1:a3C1ke2ohxFymNlb2HWAHjDeKCI90scRskErZkR0ezA=

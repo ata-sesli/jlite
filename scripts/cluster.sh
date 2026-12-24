@@ -112,8 +112,9 @@ container() {
 
 case "${1:-}" in
   build)
-    # Run where Go and Zova are set up, such as the development container.
-    sh "$root/scripts/go.sh" build -o "$state/bin/jlite" ./cmd/jlite
+    # Run where Go and a C compiler are set up, such as the development container.
+    cd "$root"
+    go build -o "$state/bin/jlite" ./cmd/jlite
     ;;
   up)
     [ -x "$state/bin/jlite" ] || die "build the binary first: sh scripts/cluster.sh build"

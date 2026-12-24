@@ -154,7 +154,7 @@ namespace):
 - [x] Adding and removing stores of a replicated namespace no longer gets stuck.
   Handles kept a claim on a removed store's file, which refused the next removal
   for good (`TestRemoveStoresWhileRead`, `TestRemoveStoresReplicatedWhileRead`).
-- [ ] Zova 88b643f: an unbind that leaves changes in a store's log damages the set.
+- [ ] Zova 2.0.0-alpha.1: an unbind that leaves changes in a store's log damages the set.
   `checkpointDeparted` checkpoints through a connection that has read nothing,
   which SQLite reports as done without copying. jlite refuses such a removal with
   Busy. Report it, and lift the refusal once Zova is fixed.

@@ -1,17 +1,10 @@
 FROM docker.io/library/golang:1.27.1-bookworm AS build
 ENV GOTOOLCHAIN=local
-RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o /tmp/zig.tar.xz \
-    && echo '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  /tmp/zig.tar.xz' | sha256sum -c - \
-    && mkdir /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
-ENV PATH="/opt/zig:${PATH}"
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN test "$(go env GOVERSION)" = go1.27.1 && go mod download
-COPY scripts/setup-zova.sh scripts/zova.sh scripts/
-RUN sh scripts/setup-zova.sh
 COPY . .
-RUN sh scripts/go.sh build -o /out/jlite ./cmd/jlite
+RUN go build -o /out/jlite ./cmd/jlite
 
 FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

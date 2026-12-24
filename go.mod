@@ -3,7 +3,7 @@ module jlite
 go 1.27.1
 
 require (
-	github.com/ata-sesli/zova/bindings/go/v2 v2.0.0-20261221063750-88b643f0dc53
+	github.com/ata-sesli/zova/bindings/go/v2 v2.0.0-alpha.1
 	github.com/nats-io/nats-server/v2 v2.15.0
 	github.com/nats-io/nats.go v1.54.0
 	golang.org/x/sys v0.48.0

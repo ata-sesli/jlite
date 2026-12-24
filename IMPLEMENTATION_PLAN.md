@@ -1318,7 +1318,7 @@ no compatibility with older data or streams; subscribe rather than poll. Each
 task ends with vet, the full race suite, and its README and `CHECKLIST.md` items.
 
 ```bash
-./run.sh 'cd /src && sh scripts/go.sh vet ./... && sh scripts/go.sh test -race -count=1 -timeout 30m ./...'
+./run.sh 'cd /src && go vet ./... && go test -race -count=1 -timeout 30m ./...'
 ```
 
 Task 1 comes first; 2 and 3 need it. Tasks 4 to 8 don't need 1 to 3. Task 5

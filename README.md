@@ -44,19 +44,13 @@ path is `jlite`, so other modules use it through a `replace` directive.
 | Requirement | Version |
 |---|---|
 | Go | 1.27.1 |
-| Zig | 0.17.x, to build the Zova C library |
-| C compiler, curl | any recent |
-| Zova | commit [`88b643f`](https://github.com/ata-sesli/zova/commit/88b643f0dc537f7a4a9ce569315770db56b96f90) (2.0.0-alpha.1, format 16) |
+| C compiler | any recent GCC or Clang, for cgo |
+| Zova | [2.0.0-alpha.1](https://github.com/ata-sesli/zova/releases/tag/v2.0.0-alpha.1) (format 16), a Go module with precompiled libraries |
 | NATS | server 2.15.0 and Go client 1.54.0, built in as Go modules |
 
 ```sh
-sh scripts/setup-zova.sh                       # fetch, verify and build Zova into .local
-sh scripts/go.sh build -o .local/jlite ./cmd/jlite
+go build -o .local/jlite ./cmd/jlite
 ```
-
-`setup-zova.sh` checks the source archive's checksum. `scripts/go.sh` wraps
-`go` with the cgo flags and build tag that select that library; use it for
-every build and test.
 
 Linux/amd64 on Fedora, through the Podman development image, is the only
 tested platform. macOS and Windows are untested.
@@ -993,8 +987,8 @@ restored.
 ## Testing
 
 ```sh
-sh scripts/go.sh vet ./...
-sh scripts/go.sh test -race -count=1 ./...
+go vet ./...
+go test -race -count=1 ./...
 ```
 
 The race suite starts its own JetStream servers, including three-broker

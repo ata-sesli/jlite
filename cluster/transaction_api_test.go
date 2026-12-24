@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,6 +87,71 @@ func (l *lostRecords) Publish(ctx context.Context, subject string, data []byte, 
 	}
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+// The recovery worker has no deadline, and it still learns about decisions
+// from notifications instead of its fallback timer.
+func TestTransactionNotifications(t *testing.T) {
+	o, _ := threeBrokers(t)
+	replicatedControl(t, o, txConfig("owner"))
+	a := managedOpen(t, t.TempDir(), txConfig("owner"), o)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	testkit.Check(t, a.listenTx(ctx))
+	changed := a.txChanged.Wait()
+	testkit.Check(t, a.ProvisionTransactions(t.Context()))
+	js, err := a.controlBroker(t.Context())
+	testkit.Check(t, err)
+	_, err = js.Publish(t.Context(), txPrefix+"none", []byte("changed"))
+	testkit.Check(t, err)
+	select {
+	case <-changed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no notification")
+	}
+}
+
+// A schema or store change gets its turn while transactions keep holding its
+// namespace one after another.
+func TestSchemaChangeUnderTransactions(t *testing.T) {
+	o, _ := threeBrokers(t)
+	replicatedControl(t, o, txConfig("owner"))
+	txWorkerOff = false
+	a := managedOpen(t, t.TempDir(), txConfig("owner"), o)
+	b := managedOpen(t, t.TempDir(), txConfig("other"), o)
+	testkit.Check(t, a.ProvisionTransactions(t.Context()))
+	ctx, stop := context.WithCancel(t.Context())
+	var load sync.WaitGroup
+	defer load.Wait()
+	defer stop()
+	var committed atomic.Int64
+	for i := range 4 {
+		r := []*Runtime{a, b}[i%2]
+		load.Go(func() {
+			for ctx.Err() == nil {
+				if _, err := r.Transact(ctx, txRequest(jlite.NewTransactionID(), "value")); err == nil {
+					committed.Add(1)
+				}
+			}
+		})
+	}
+	stores := []jlite.StoreSpec{{Role: "graph"}}
+	for i := range 6 {
+		before := committed.Load()
+		for committed.Load() == before {
+			time.Sleep(time.Millisecond)
+		}
+		change := a.AddStores
+		if i%2 == 1 {
+			change = a.RemoveStores
+		}
+		limit, cancel := context.WithTimeout(ctx, 10*time.Second)
+		start := time.Now()
+		_, err := change(limit, "alpha", stores)
+		cancel()
+		t.Logf("change %d: %s, %d transactions, %v", i, time.Since(start).Round(time.Millisecond), committed.Load()-before, err)
+		testkit.Check(t, err)
+	}
 }
 
 // A record that gets no reply, as when the server leading the decision stream

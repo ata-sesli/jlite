@@ -174,6 +174,9 @@ func (r *Runtime) control(ctx context.Context, initial bool) (jetstream.Stream, 
 // subscribeControl fires b on each notification on the current control
 // connection. The subscription ends with that connection.
 func (r *Runtime) subscribeControl(ctx context.Context, subject string, b *engine.Broadcast) (*nats.Subscription, error) {
+	// The flush below requires a deadline, which a worker's context lacks.
+	ctx, cancel := context.WithTimeout(ctx, r.options.Broker.RequestTimeout)
+	defer cancel()
 	if _, err := r.controlBroker(ctx); err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -300,6 +301,48 @@ func TestSnapshotTransaction(t *testing.T) {
 		old = want
 		txProgress(t, d.key(), x.left, x.right)
 		snapshot("complete", old)
+	}
+}
+
+// A transaction that a namespace applies during its check shows there or in
+// its list of unresolved ones, never in neither.
+func TestSnapshotAppliedDuringCheck(t *testing.T) {
+	x := openFixedWith(t, txStoreConfig)
+	d, err := x.left.begin(t.Context(), newXID(), txBatch("new"))
+	testkit.Check(t, err)
+	_, err = x.left.decide(t.Context(), x.prepare(t, d.key()), txCommit)
+	testkit.Check(t, err)
+	// Alpha applied it and beta did not.
+	txAwait(t, x.left, d.key(), func(d txRecord) bool { return d.Parts[0].Resolved })
+
+	checking, applied := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	step := func(namespace string) {
+		if namespace == "beta" {
+			once.Do(func() {
+				close(checking)
+				<-applied
+			})
+		}
+	}
+	snapshotCheckStep.Store(&step)
+	t.Cleanup(func() { snapshotCheckStep.Store(nil) })
+	var got []jlite.ReadResult
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		got, err = x.b.ReadSnapshot(t.Context(), txKeys())
+	}()
+	select {
+	case <-checking:
+	case <-done:
+		t.Fatalf("beta was not checked: %q %v", txValues(got), err)
+	}
+	x.resolveBeta(t, d.key(), "new")
+	close(applied)
+	<-done
+	if err != nil || !slices.Equal(txValues(got), []string{"new", "new"}) {
+		t.Fatalf("applied during the check: %q %v", txValues(got), err)
 	}
 }
 

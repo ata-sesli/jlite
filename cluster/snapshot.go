@@ -160,6 +160,10 @@ func snapshotViews(reads []jlite.ReadRequest) ([]*snapshotView, error) {
 // snapshotStep lets tests act between the reads and their check.
 var snapshotStep atomic.Pointer[func(attempt int)]
 
+// snapshotCheckStep lets tests act inside an owner's check, between its two
+// looks at the namespace.
+var snapshotCheckStep atomic.Pointer[func(namespace string)]
+
 // collect fills the views so that all of them were current together at a
 // moment after the last read and before the first check: a view that a check
 // finds unchanged held at both ends.
@@ -332,6 +336,9 @@ func (r *Runtime) checkSnapshot(ctx context.Context, n *Node, call snapshotCall,
 	if call.Marks != nil {
 		members := call.Marks.Stores()
 		reply.Unresolved = n.unresolvedTx(members)
+		if f := snapshotCheckStep.Load(); f != nil {
+			(*f)(call.Namespace)
+		}
 		marks, err := n.writer.Marks(members)
 		if err != nil {
 			return err

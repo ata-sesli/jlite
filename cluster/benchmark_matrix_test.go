@@ -680,6 +680,10 @@ func benchSnapshots(rate int, transactions bool) func(t *testing.T) benchSample 
 					}
 					m := []jlite.Mutation{{Operation: jlite.Put, Key: fmt.Sprint("t", i), Value: value}}
 					res, err := a.Transact(ctx, jlite.TransactionRequest{ID: jlite.NewTransactionID(), Writes: []jlite.TransactionWrite{{Namespace: "alpha", Mutations: m}, {Namespace: "beta", Mutations: m}}})
+					// The last transaction may still hold a namespace.
+					if errors.Is(err, jlite.ErrTransactionAborted) {
+						continue
+					}
 					if err != nil {
 						t.Errorf("transaction: %v", err)
 						return

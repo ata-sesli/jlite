@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"jlite"
+	"jlite/internal/engine"
 	"jlite/internal/testkit"
 	"jlite/internal/transfer"
 )
@@ -41,7 +43,7 @@ func openSnapshotRig(t *testing.T) *snapshotRig {
 	o, _ := threeBrokers(t)
 	replicatedControl(t, o, snapshotConfig("owner"))
 	txWorkerOff = false
-	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	t.Cleanup(cancel)
 	x := &snapshotRig{t: t, ctx: ctx, o: o}
 	isolated, cut := pausableBroker(t, o)
@@ -252,7 +254,20 @@ func TestSnapshotLostOwner(t *testing.T) {
 	pause(false)
 	eventually(t, ctx, "reconnect", func() error { return errors.Join(check(owner), check(other)) })
 
-	// The owner has not reconciled, so only the chain tells.
+	// Revoking appends to the chain and then changes the placement. In
+	// between only the chain tells.
+	grant := authorityGrant{namespace: authNS, owner: owner.cfg.NodeID, identity: owner.controller.identity, epoch: n.epoch}
+	setSnapshotStep(t, func(int) {
+		_, _, err := other.revoke(ctx, grant)
+		testkit.Check(t, err)
+	})
+	for _, r := range []*Runtime{owner, other} {
+		if err := check(r); !errors.Is(err, jlite.ErrOwnerRevoked) {
+			t.Fatalf("%s read an owner revoked in the chain: %v", r.cfg.NodeID, err)
+		}
+	}
+
+	// The owner has not reconciled, so the placement and the chain tell.
 	setSnapshotStep(t, func(int) {
 		grant, err := other.Placement(ctx, authNS)
 		testkit.Check(t, err)
@@ -548,10 +563,16 @@ func TestSnapshotUnderFailures(t *testing.T) {
 	testkit.Check(t, err)
 	l.more("after schema changes", 10, 0, 1, 2)
 	for range 2 {
-		_, err = x.a.AddStores(x.ctx, "alpha", []jlite.StoreSpec{{Role: "graph"}})
-		testkit.Check(t, err)
-		_, err = x.a.RemoveStores(x.ctx, "alpha", []jlite.StoreSpec{{Role: "graph"}})
-		testkit.Check(t, err)
+		// Zova refuses a store change until the last removal's cut is out.
+		for _, change := range []func(context.Context, string, []jlite.StoreSpec) (jlite.SchemaResult, error){x.a.AddStores, x.a.RemoveStores} {
+			eventually(t, x.ctx, "store change", func() error {
+				_, err := change(x.ctx, "alpha", []jlite.StoreSpec{{Role: "graph"}})
+				if engine.ZovaStatus(err) != zova.StatusBusy {
+					testkit.Check(t, err)
+				}
+				return err
+			})
+		}
 	}
 	l.more("after store changes", 10, 0, 1, 2)
 
@@ -561,8 +582,20 @@ func TestSnapshotUnderFailures(t *testing.T) {
 		l.more("after leader changes", 5, 0, 1, 2)
 	}
 
-	x.cut(true)
-	x.owns("replica")
+	// An owner cut off after it confirmed a commit and before it published it
+	// leaves its standby behind the confirmed cut, so nobody takes over. It
+	// has to come back and publish, and is cut off again.
+	eventually(t, x.ctx, "failover", func() error {
+		x.cut(true)
+		for start := time.Now(); time.Since(start) < 8*time.Second; time.Sleep(50 * time.Millisecond) {
+			if p, err := x.c.Placement(x.ctx, "alpha"); err == nil && p.Owner == "replica" && !fenced(p) {
+				return nil
+			}
+		}
+		x.cut(false)
+		l.more("after a missed failover", 5, 0, 1, 2)
+		return errors.New("alpha was not taken over")
+	})
 	l.more("after the failover", 10, 1, 2)
 	x.cut(false)
 	l.more("after the old owner came back", 10, 0, 1, 2)

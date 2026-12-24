@@ -192,10 +192,31 @@ func (n *Node) unpublished() bool {
 	return err == nil && committed.HistoryID == n.link.base.History && committed.K > n.link.number
 }
 
+// restartProducer replaces the producer, whose handle otherwise keeps a claim
+// on the file of a store unbound while main's log could not be copied. If
+// that fails, the loop tries again. It does nothing on a closed link.
+func (l *replicationLink) restartProducer() error {
+	l.producerMu.Lock()
+	defer l.producerMu.Unlock()
+	if l.producer == nil {
+		return nil
+	}
+	_ = l.producer.close()
+	replacement, err := runNativeProducer(l.path)
+	if err != nil {
+		return err
+	}
+	l.producer = replacement
+	return nil
+}
+
 func (n *Node) publishNext(ctx context.Context) (bool, error) {
 	l := n.link
+	l.producerMu.Lock()
+	ended := l.producer.done
+	l.producerMu.Unlock()
 	select {
-	case <-l.producer.done:
+	case <-ended:
 		status, err := wStatus(n.writer)
 		if err != nil {
 			return false, err
@@ -203,13 +224,8 @@ func (n *Node) publishNext(ctx context.Context) (bool, error) {
 		if status.Invalidated || status.HistoryID != l.base.History {
 			return false, jlite.ErrIdentityMismatch
 		}
-		_ = l.producer.close()
-		replacement, err := runNativeProducer(l.path)
-		if err != nil {
-			return false, err
-		}
-		l.producer = replacement
-		return true, nil
+		err = l.restartProducer()
+		return err == nil, err
 	default:
 	}
 	w := n.writer

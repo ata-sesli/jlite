@@ -95,7 +95,11 @@ func (w *Writer) AddStores(stores []jlite.StoreSpec) (result jlite.SchemaResult,
 // main and the next open deletes it. An unbind that the commit did not
 // follow leaves the store in the schema but unbound, taking no writes; the
 // next try commits.
-func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResult, changed bool, err error) {
+//
+// release, unless nil, makes handles outside the writer give up unbound
+// stores. It runs before each unbind, if main's log could be copied: until
+// then a handle opened anew claims the file too, after a long wait.
+func (w *Writer) RemoveStores(stores []jlite.StoreSpec, release func() error) (result jlite.SchemaResult, changed bool, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err = w.available(); err != nil {
@@ -135,13 +139,8 @@ func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResu
 				return result, false, err
 			}
 		}
-		if slices.ContainsFunc(bound, func(e zova.StoreEntry) bool { return e.Role == storeRoles[st.Role] && e.Name == st.Name }) {
-			if err = w.db.UnbindNamedStore(storeRoles[st.Role], st.Name); err != nil {
-				return result, false, fmt.Errorf("unbind %s store %q: %w", st.Role, st.Name, err)
-			}
-		}
-		if err = w.detachStore(st); err != nil {
-			return result, false, fmt.Errorf("detach %s store %q: %w", st.Role, st.Name, err)
+		if err = w.unbindStore(st, bound, release); err != nil {
+			return result, false, err
 		}
 	}
 	target := current.next(kept, current.Tables)
@@ -154,27 +153,79 @@ func (w *Writer) RemoveStores(stores []jlite.StoreSpec) (result jlite.SchemaResu
 	return w.installSchema(target)
 }
 
-// detachStore makes the writer's other handles let go of the unbound store
-// st. A handle detaches one when it next begins a transaction, which an idle
-// handle never does, and Zova refuses the next unbind on a replicated set
-// while any handle has the last one's file. Reads that run finish first; the
-// next one opens the reader pool again. The caller holds w.mu.
-func (w *Writer) detachStore(st jlite.StoreSpec) error {
+// unbindStore unbinds st if bound lists it and makes the writer's other
+// handles let go of it. Reads that run finish first, and new ones wait until
+// it is done, then open the reader pool again. The caller holds w.mu.
+func (w *Writer) unbindStore(st jlite.StoreSpec, bound []zova.StoreEntry, release func() error) error {
 	w.readMu.Lock()
-	var err error
+	defer w.readMu.Unlock()
 	if w.readers != nil {
-		err = w.readers.Close()
+		err := w.readers.Close()
 		w.readers = nil
+		if err != nil {
+			return err
+		}
 	}
-	w.readMu.Unlock()
+	if i := slices.IndexFunc(bound, func(e zova.StoreEntry) bool { return e.Role == storeRoles[st.Role] && e.Name == st.Name }); i >= 0 {
+		copied, err := w.emptyLog(bound[i])
+		if err != nil {
+			return fmt.Errorf("unbind %s store %q: %w", st.Role, st.Name, err)
+		}
+		err = w.releaseStores()
+		if release != nil && copied {
+			err = errors.Join(err, release())
+		}
+		if err != nil {
+			return fmt.Errorf("unbind %s store %q: %w", st.Role, st.Name, err)
+		}
+		if err := w.db.UnbindNamedStore(storeRoles[st.Role], st.Name); err != nil {
+			return fmt.Errorf("unbind %s store %q: %w", st.Role, st.Name, err)
+		}
+	}
+	var err error
+	for _, c := range w.writers()[1:] {
+		c.mu.Lock()
+		if v := c.views[st]; c.db != nil && v != nil {
+			c.clearStmts()
+			err = errors.Join(err, v.view.Close())
+			delete(c.views, st)
+		}
+		c.mu.Unlock()
+	}
+	if err = errors.Join(err, w.releaseStores()); err != nil {
+		return fmt.Errorf("detach %s store %q: %w", st.Role, st.Name, err)
+	}
+	return nil
+}
+
+// emptyLog copies a store's log into its file and empties it. It fails with
+// StatusBusy while another handle reads the store: Zova would then unbind it
+// with changes left in the log, and could not open the set again. main
+// reports whether main's log was copied too.
+func (w *Writer) emptyLog(store zova.StoreEntry) (main bool, err error) {
+	members, err := w.db.Checkpoint(zova.CheckpointTruncate)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range members {
+		if m.Slot == store.Slot && m.Busy {
+			return false, &zova.Error{Status: zova.StatusBusy, Name: "ZOVA_BUSY", Message: "a handle still reads the store"}
+		}
+		main = main || m.Slot == 0 && !m.Busy
+	}
+	return main, nil
+}
+
+// releaseStores makes the store writers' and the spanning writer's handles
+// give up unbound stores. A handle detaches one when it next begins a
+// transaction, and keeps a claim on its file until a later begin finds
+// main's log copied past the removal. An idle handle never begins one, and
+// Zova refuses the next unbind on a replicated set while any handle has the
+// last one's file. The caller holds w.mu.
+func (w *Writer) releaseStores() (err error) {
 	for _, c := range w.writers()[1:] {
 		c.mu.Lock()
 		if c.db != nil {
-			if v := c.views[st]; v != nil {
-				c.clearStmts()
-				err = errors.Join(err, v.view.Close())
-				delete(c.views, st)
-			}
 			if e := c.db.Begin(); e != nil {
 				err = errors.Join(err, e)
 			} else {

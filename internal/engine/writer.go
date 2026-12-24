@@ -310,7 +310,8 @@ func (w *Writer) Reopen(fn func(db *zova.DB) error) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.clearStmts()
-	return fn(w.db)
+	// Reopening resets the timeout to Zova's default.
+	return errors.Join(fn(w.db), w.db.SetBusyTimeout(1000))
 }
 
 // Serving runs fn like Locked, with the schema, if the writer is available.

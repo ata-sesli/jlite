@@ -117,13 +117,13 @@ func TestSnapshotMarks(t *testing.T) {
 			testkit.Check(t, err)
 		}},
 		{"store removed and added back", 0, true, func() {
-			_, _, err := w.RemoveStores(extra)
+			_, _, err := w.RemoveStores(extra, nil)
 			testkit.Check(t, err)
 			_, _, err = w.AddStores(extra)
 			testkit.Check(t, err)
 		}},
 		{"read store removed", 2, true, func() {
-			_, _, err := w.RemoveStores([]jlite.StoreSpec{{Role: "vector", Name: "default"}})
+			_, _, err := w.RemoveStores([]jlite.StoreSpec{{Role: "vector", Name: "default"}}, nil)
 			testkit.Check(t, err)
 		}},
 	} {

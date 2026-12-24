@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	zova "github.com/ata-sesli/zova/bindings/go/v2"
 	"jlite"
 	"jlite/internal/testkit"
 )
@@ -395,7 +396,7 @@ func TestStoreAddedBack(t *testing.T) {
 		_, err := w.Get(r)
 		testkit.Check(t, err)
 	}
-	_, _, err := w.RemoveStores(media)
+	_, _, err := w.RemoveStores(media, nil)
 	testkit.Check(t, err)
 	_, _, err = w.AddStores(media)
 	testkit.Check(t, err)
@@ -437,9 +438,50 @@ func TestRemoveStoresIdleHandles(t *testing.T) {
 		t.Fatalf("stores %v", stores)
 	}
 	for _, remove := range [][]jlite.StoreSpec{stores[:2], stores[2:3]} {
-		_, _, err = w.RemoveStores(remove)
+		_, _, err = w.RemoveStores(remove, nil)
 		testkit.Check(t, err)
 		read()
+	}
+}
+
+// A store with changes in its log that another handle reads is not removed:
+// Zova would leave them there and refuse to open the set again. With an empty
+// log it is, but main's log cannot be copied, so idle handles keep a claim on
+// the store's file. Either way removals go on once the read is over.
+func TestRemoveStoresWhileRead(t *testing.T) {
+	for name, empty := range map[string]bool{"changes": false, "empty log": true} {
+		t.Run(name, func(t *testing.T) {
+			w, _ := txNamespace(t)
+			stores := w.LiveSchema().Stores
+			for _, st := range stores {
+				_, err := w.storeWriter(st)
+				testkit.Check(t, err)
+			}
+			if empty {
+				_, err := w.db.Checkpoint(zova.CheckpointTruncate)
+				testkit.Check(t, err)
+			}
+			reader, err := zova.Open(w.path)
+			testkit.Check(t, err)
+			testkit.Check(t, reader.Begin())
+			_, _, err = SelectInt(reader, "SELECT sequence FROM jlite_state")
+			testkit.Check(t, err)
+			_, _, err = w.RemoveStores(stores[:1], nil)
+			kept := slices.Equal(w.LiveSchema().Stores, stores)
+			if empty && (err != nil || kept) || !empty && (ZovaStatus(err) != zova.StatusBusy || !kept) {
+				t.Fatalf("removal during a read: %v, kept %v", err, kept)
+			}
+			testkit.Check(t, reader.Rollback())
+			testkit.Check(t, reader.Close())
+			for _, st := range stores[:2] {
+				_, _, err = w.RemoveStores([]jlite.StoreSpec{st}, nil)
+				testkit.Check(t, err)
+			}
+			testkit.Check(t, w.Close())
+			next, err := OpenWriter(w.path, w.namespace, w.cfg, jlite.DefaultWriterOptions(), nil, true)
+			testkit.Check(t, err)
+			testkit.Check(t, next.Close())
+		})
 	}
 }
 
@@ -466,7 +508,7 @@ func TestReadDuringStoreRemoval(t *testing.T) {
 	}
 	for range 300 {
 		w.mu.Lock()
-		err := w.detachStore(jlite.StoreSpec{Role: "object", Name: "removed"})
+		err := w.unbindStore(jlite.StoreSpec{Role: "object", Name: "removed"}, nil, nil)
 		w.mu.Unlock()
 		testkit.Check(t, err)
 	}

@@ -70,7 +70,8 @@ func (r *Runtime) AddStores(ctx context.Context, namespace string, stores []jlit
 // have applied the removal fail reads naming the store at once. Adding the same
 // store back fails until that cut. Like AddStores, the call returns after
 // confirmation and the namespace's acknowledgement policy, and waits out a
-// pending distributed transaction on the namespace. A call that fails after
+// pending distributed transaction on the namespace. It fails with Zova's Busy
+// while a handle still reads the store; retry it. A call that fails after
 // unbinding leaves the store taking no writes; retry it.
 func (r *Runtime) RemoveStores(ctx context.Context, namespace string, stores []jlite.StoreSpec) (jlite.SchemaResult, error) {
 	return r.changeMain(ctx, namespace, func(n *Node, w *engine.Writer) (jlite.SchemaResult, bool, error) {
@@ -78,8 +79,9 @@ func (r *Runtime) RemoveStores(ctx context.Context, namespace string, stores []j
 		if n.link != nil {
 			n.link.exports.Lock()
 			defer n.link.exports.Unlock()
+			return w.RemoveStores(stores, n.link.restartProducer)
 		}
-		return w.RemoveStores(stores)
+		return w.RemoveStores(stores, nil)
 	})
 }
 

@@ -22,7 +22,9 @@ func txNamespace(t *testing.T) (*Writer, string) {
 	t.Helper()
 	w, write := storeWriter(t, spanConfig())
 	w.managed = true // Only managed writes return a token.
-	testkit.Check(t, w.db.EnableReplication(zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure}))
+	testkit.Check(t, w.Reopen(func(db *zova.DB) error {
+		return db.EnableReplication(zova.ReplicationOptions{Policy: zova.ReplicationPolicyBackpressure})
+	}))
 	spanSetup(write)
 	s, err := w.db.ReplicationStatus()
 	testkit.Check(t, err)

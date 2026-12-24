@@ -213,3 +213,37 @@ func TestRemoveStoresReplicated(t *testing.T) {
 	testkit.Check(t, b.WaitApplied(ctx, ns, again.CommitToken))
 	readAll("after")
 }
+
+// Removals of a replicated namespace go on after one made while main was
+// read: Zova's producer then keeps a claim on the removed store's file, which
+// refuses the next removal.
+func TestRemoveStoresReplicatedWhileRead(t *testing.T) {
+	o, _ := threeBrokers(t)
+	replicatedControl(t, o, managedConfig("owner"))
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	a := managedOpen(t, t.TempDir(), managedConfig("owner"), o)
+	ns := testkit.Write().Namespace
+	stores := []jlite.StoreSpec{{Role: "object", Name: "media"}, {Role: "vector"}, {Role: "graph"}}
+	_, err := a.AddStores(ctx, ns, stores)
+	testkit.Check(t, err)
+
+	n, err := a.node(ns)
+	testkit.Check(t, err)
+	// A read refuses the removal of a store with changes in its log.
+	testkit.Check(t, n.writer.Locked(func(db *zova.DB) error {
+		_, err := db.Checkpoint(zova.CheckpointTruncate)
+		return err
+	}))
+	reader, err := zova.Open(n.link.path)
+	testkit.Check(t, err)
+	testkit.Check(t, reader.Begin())
+	testkit.QueryInt(t, reader, "SELECT sequence FROM jlite_state")
+	_, err = a.RemoveStores(ctx, ns, stores[:1])
+	testkit.Check(t, err)
+	testkit.Check(t, reader.Rollback())
+	testkit.Check(t, reader.Close())
+	_, err = a.RemoveStores(ctx, ns, stores[1:])
+	testkit.Check(t, err)
+	sendWrite(t, ctx, a, testkit.Write())
+}

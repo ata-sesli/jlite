@@ -66,8 +66,10 @@ type replicationLink struct {
 	binding                 replicationBinding
 	pending                 string
 	cursor, number          uint64
-	producer                *nativeProducer
-	standby                 *zova.Standby
+	// producerMu guards producer once the loop runs, and its restarts.
+	producerMu sync.Mutex
+	producer   *nativeProducer
+	standby    *zova.Standby
 	// readers serves standby reads. Reads share readMu; applying,
 	// installing a generation and closing hold it alone.
 	readers *zova.Pool
@@ -94,9 +96,12 @@ func (l *replicationLink) close() (err error) {
 	if l.nc != nil {
 		l.nc.Close()
 	}
+	l.producerMu.Lock()
 	if l.producer != nil {
 		err = l.producer.close()
+		l.producer = nil
 	}
+	l.producerMu.Unlock()
 	l.readMu.Lock()
 	if l.readers != nil {
 		err = errors.Join(err, l.readers.Close())

@@ -343,7 +343,7 @@ func TestSpanningWriteQueuedAcrossSchemaChange(t *testing.T) {
 	path, w := spanQueue(t, 100, jlite.DefaultWriterOptions())
 	row := jlite.Mutation{Operation: jlite.Insert, Table: "users", Row: testkit.Row(map[string]string{"id": "1", "name": `"Ada"`})}
 	stores := admitSpan(t, w, "vector", spanPut("vector")...)
-	if _, changed, err := w.RemoveStores([]jlite.StoreSpec{jlite.StoreOf("vector", "")}); err != nil || !changed {
+	if _, changed, err := w.RemoveStores([]jlite.StoreSpec{jlite.StoreOf("vector", "")}, nil); err != nil || !changed {
 		t.Fatalf("remove = %v %v", changed, err)
 	}
 	// These change other members, so the first batch ends here.
@@ -375,7 +375,7 @@ func TestSpanningWriteFollowsSchema(t *testing.T) {
 	w, write := spanWriter(t)
 	write("before", spanPut("before")...)
 	vector := []jlite.StoreSpec{jlite.StoreOf("vector", "")}
-	_, _, err := w.RemoveStores(vector)
+	_, _, err := w.RemoveStores(vector, nil)
 	testkit.Check(t, err)
 	write("without", spanPut("without")[:2]...)
 	rejected(t, w, "removed", spanPut("removed")...)

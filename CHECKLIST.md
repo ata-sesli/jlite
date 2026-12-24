@@ -353,8 +353,9 @@ Design: "Phase 14" in `IMPLEMENTATION_PLAN.md`.
   `transaction` drills of `scripts/qualify-cluster.sh` on them.
 - [ ] The `stall` drill on the self-contained containers. It runs only when named,
   because other programs on the same filesystem hang with it.
-- [ ] Build the image in `deploy/podman/Containerfile`. The drills mount the binary
-  instead.
+- [x] Build the image in `deploy/podman/Containerfile`. The drills mount the binary
+  instead. Built with Zova 2.0.0-alpha.1 on December 24, 2026; a container from
+  it stored and read a record.
 - [x] External servers keep passing the race suite.
 - [x] A standby no longer stops applying for a minute when the node that leads its
   acknowledgement stream goes away and leaves its report unanswered
@@ -375,5 +376,7 @@ Design: "Phase 14" in `IMPLEMENTATION_PLAN.md`.
   25 s. The share of time an owner has such a commit grows with the write rate:
   0.5% at 1 write/s, 6.5% at 10, about 30% at 50, about 75% at 200, 99% at 900.
   `TestSnapshotUnderFailures` lets the owner return and cuts it off again.
+  Recommended: publish before confirming, and let standbys hold a commit back
+  until the authority chain confirms it. That changes the replication order.
 - [ ] Reload certificates without a restart.
 - [ ] Add and remove nodes at runtime.

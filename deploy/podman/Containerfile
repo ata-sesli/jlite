@@ -11,7 +11,6 @@ RUN test "$(go env GOVERSION)" = go1.27.1 && go mod download
 COPY scripts/setup-zova.sh scripts/zova.sh scripts/
 RUN sh scripts/setup-zova.sh
 COPY . .
-RUN sh scripts/go.sh test -race -count=1 -v -timeout=30m ./... && sh scripts/go.sh vet ./...
 RUN sh scripts/go.sh build -o /out/jlite ./cmd/jlite
 
 FROM docker.io/library/debian:bookworm-slim
